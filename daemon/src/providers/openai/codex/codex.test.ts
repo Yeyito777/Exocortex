@@ -1197,6 +1197,45 @@ describe("Codex turns on the app-server", () => {
     });
   }
 
+  test.each(["initial replay", "steer replay", "completion only", "both frames", "different image", "empty start", "no initial"] as const)(
+    "one Codex user item can acknowledge at most one matching steer (%s)", async mode => {
+      const queue: QueuedInput[] = ["q1", "q2"].map(id => ({ id, timing: "steer", text: "go" }));
+      const prompt = { type: "userMessage", id: "u1", clientId: null, content: [{ type: "text", text: "go" }] };
+      const steer = { ...prompt, id: "u2", clientId: mode === "steer replay" ? null : "q2", content: [...prompt.content] as unknown[] };
+      if (mode === "different image") {
+        queue[0].images = [{ mediaType: "image/png", base64: "YQ==", sizeBytes: 1 }];
+        queue[1].images = [{ mediaType: "image/png", base64: "Yg==", sizeBytes: 1 }];
+        steer.clientId = null;
+        steer.content.push({ type: "image", url: "data:image/png;base64,Yg==" });
+      }
+      const frames: Notifications = [["turn/started", { turn: { id: "turn-1" } }]];
+      if (mode !== "no initial") frames.push(["item/started", { item: prompt }], ["item/completed", { item: prompt }]);
+      if (mode === "initial replay") frames.push(["item/started", { item: prompt }]);
+      else {
+        if (mode === "empty start") frames.push(["item/started", { item: { type: "userMessage", id: steer.id } }]);
+        else if (mode === "no initial") frames.push(["item/started", { item: { ...steer, clientId: null } }]);
+        else if (mode !== "completion only") frames.push(["item/started", { item: steer }]);
+        if (mode === "steer replay") frames.push(["item/started", { item: steer }]);
+        frames.push(["item/completed", { item: steer }]);
+      }
+      frames.push(["item/completed", { item: { type: "agentMessage", id: "m", text: "Done." } }],
+        ["turn/completed", { turn: { id: "turn-1", status: "completed" } }]);
+      const sent = useScriptedServer(frames);
+      const events: string[] = [];
+      await runCodexTurn("conv-receipts", [{ role: "user", content: "go" }], "gpt-6.3-astra", turnCallbacks([], {
+        onQueuedInput: async inputs => { events.push(...inputs.map(input => input.id)); return []; },
+        onText: text => { events.push(text); },
+      }), {
+        tools: toolDefs, workingDirectory: cwd, queuedInput: { pending: () => queue, subscribe: () => () => {} },
+      }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+      if (mode === "different image") {
+        const request = sent.find(entry => entry.method === "turn/steer" && entry.params.clientUserMessageId === "q2");
+        expect(request?.params.input).toMatchObject(steer.content);
+      }
+      const expected = mode === "initial replay" ? [] : [mode === "steer replay" ? "q1" : "q2"];
+      expect(events).toEqual([...expected, "Done."]);
+    });
+
   test("a next-turn message arriving during a command joins after its results", async () => {
     useFakeServer("steer");
     const queue: QueuedInput[] = [];

@@ -383,6 +383,7 @@ async function runTurn(
   const hostLifetime = new AbortController();
   const hostSignal = signal ? AbortSignal.any([signal, hostLifetime.signal]) : hostLifetime.signal;
   let sawUserMessage = false;
+  const userItems = new Map<string, "seen" | "taken">();
   /** Notifications held while a taken queued message is committed. */
   let backlog: { method: string; params: Json }[] | null = null;
   let lastError: Json | null = null;
@@ -418,13 +419,20 @@ async function runTurn(
       case "exocortex/serverExited":
         fail(new Error(`The Codex app-server exited mid-turn (code ${String(params.code)})${params.stderr ? `: ${String(params.stderr)}` : ""}`));
         return;
-      case "item/started": {
+      case "item/started":
+      case "item/completed": {
         const item = params.item as Json | undefined;
-        if (item?.type === "userMessage") {
-          // The initial prompt can have the same text as a pending steer.
+        if (item?.type === "userMessage" && (method === "item/started" || (typeof item.clientId === "string" && item.clientId))) {
+          // Never match repeated text twice. A completion can still carry
+          // the first explicit receipt for an otherwise anonymous start.
+          const id = typeof item.id === "string" && item.id;
+          const prior = id && userItems.get(id);
+          if (prior === "taken" || (prior === "seen" && !item.clientId)) return;
           const initial = !sawUserMessage && !item.clientId;
           sawUserMessage = true;
-          if (!initial && takeSteered(item)) return;
+          const taken = !initial && takeSteered(item);
+          if (id) userItems.set(id, taken ? "taken" : "seen");
+          if (taken) return;
         }
         break;
       }
@@ -466,8 +474,12 @@ async function runTurn(
     const clientId = typeof item.clientId === "string" ? item.clientId : null;
     let input = clientId ? steered.get(clientId) : undefined;
     if (!input && !clientId) {
-      const text = (Array.isArray(item.content) ? item.content as Json[] : []).filter(part => part.type === "text").map(part => String(part.text ?? "")).join("\n");
-      input = [...steered.values()].find(candidate => candidate.text === text);
+      const content = Array.isArray(item.content) ? item.content as Json[] : [];
+      const text = content.filter(part => part.type === "text").map(part => String(part.text ?? "")).join("\n");
+      const images = content.filter(part => part.type === "image").map(part => part.url);
+      input = [...steered.values()].find(candidate => candidate.text === text
+        && (candidate.images?.length ?? 0) === images.length
+        && (candidate.images ?? []).every((image, i) => images[i] === `data:${image.mediaType};base64,${image.base64}`));
     }
     if (!input) return false;
     steered.delete(input.id);
