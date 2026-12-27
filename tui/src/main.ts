@@ -2262,7 +2262,10 @@ function failPendingVoiceTranscription(
     state.cursorPos = recovery.length;
     state.pendingImages.push(...(submission.images ?? []));
   }
-  if (!alreadyReported) pushSystemMessage(state, `✗ Message not sent. Draft kept. ${reason}`, theme.error);
+  if (!alreadyReported) {
+    const kept = !visible && !submission.convId ? "Kept in this window." : "Draft kept.";
+    pushSystemMessage(state, `✗ Message not sent. ${kept} ${reason}`, theme.error);
+  }
   invalidateHistoryRenderCache(state);
   scheduleRender();
 }
