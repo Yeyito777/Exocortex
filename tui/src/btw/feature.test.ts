@@ -81,10 +81,12 @@ describe("/btw command", () => {
     state.inputBuffer = "/btw explain the latest answer";
     state.cursorPos = state.inputBuffer.length;
 
-    expect(tryCommand(state.inputBuffer, state)).toEqual({
+    const command = tryCommand(state.inputBuffer, state);
+    expect(command).toEqual({
       type: "btw_requested",
       query: "explain the latest answer",
     });
+    if (command?.type === "btw_requested") startBtwSession(state, new DaemonClient(() => {}), command.query);
     expect(state.inputBuffer).toBe("");
   });
 
@@ -115,6 +117,19 @@ describe("/btw command", () => {
       query: "can you clarify that?",
     });
     expect(state.btw?.sessionId).toBe("btw-1");
+  });
+
+  for (const busy of [true, false]) test(`keeps unsent question text when ${busy ? "an answer is running" : "no chat is open"}`, () => {
+    const state = createInitialState();
+    if (busy) {
+      state.convId = "conv-1";
+      state.btw = panelState();
+    }
+    state.inputBuffer = "/btw what about\nthe other case?";
+    const prompt = state.inputBuffer;
+    state.cursorPos = 18;
+    expect(tryCommand(prompt, state)).toEqual({ type: "handled" });
+    expect([state.inputBuffer, state.cursorPos]).toEqual([prompt, 18]);
   });
 
   test("does not replace an answer that is still running", () => {
@@ -802,14 +817,39 @@ describe("aside requests racing a peer", () => {
   }
 
   test("a new question requires an empty panel and a close targets the last reviewed turn", () => {
-    const { state, client, sent } = setup();
+    const { state, client, sent, receive } = setup();
     startBtwSession(state, client, "first", () => "btw-1");
+    receive({ type: "btw_mutation_settled", mutation: "start" });
     expect(sent[0]).toMatchObject({ type: "btw_query", requireAbsent: true });
     state.btw = panelState({ phase: "complete" });
     startBtwSession(state, client, "follow-up", () => "second");
     expect(sent.at(-1)).toMatchObject({ type: "btw_followup", turnId: "second", expectedTurnId: "btw-1" });
     closeBtwSession(state, client);
     expect(sent.at(-1)).toMatchObject({ type: "btw_close", sessionId: "btw-1", expectedTurnId: "second" });
+  });
+
+  for (const action of ["ask", "close"]) test(`a snapshot cannot let ${action} overwrite another unconfirmed question`, () => {
+    const { state, client, sent, receive, wire } = setup();
+    state.btw = panelState({ phase: "complete" });
+    startBtwSession(state, client, "where?", () => "mine");
+    const peer = panelState({ phase: "complete" });
+    handleEvent({ type: "btw_snapshot", convId: "conv-1", btw: { ...peer, phase: "complete" } }, state, client);
+    if (action === "ask") {
+      state.inputBuffer = "/btw still here?";
+      const command = tryCommand(state.inputBuffer, state);
+      if (command?.type === "btw_requested") startBtwSession(state, client, command.query, () => "next");
+    } else {
+      closeBtwSession(state, client);
+    }
+    expect(sent).toHaveLength(1);
+    expect(state.btw?.turns.map(t => t.id)).toEqual(["btw-1"]);
+    if (action === "ask") expect(state.inputBuffer).toBe("/btw still here?");
+    expect(wire.flushPendingCommands()).toMatchObject([{ type: "btw_followup", turnId: "mine", query: "where?" }]);
+    receive({ type: "btw_mutation_settled", mutation: "followup", turnId: "mine", refusal: "not sent" });
+    expect([...state.keptDrafts.keys()].map(m => m.text)).toEqual(["/btw where?"]);
+    startBtwSession(state, client, "still here?", () => "next");
+    expect(sent.at(-1)).toMatchObject({ type: "btw_followup", turnId: "next" });
+    expect(state.inputBuffer).toBe("");
   });
 
   test("a delayed close refusal cannot retire a newer close for the same session", () => {

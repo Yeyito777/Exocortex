@@ -817,6 +817,10 @@ export class DaemonClient {
     this.send({ type: "compact_conversation", reqId: turnRequestId(startedAt, ++this.nextReqId), convId, startedAt });
   }
 
+  pendingBtwQuestion(convId: string) {
+    return this.btwMutationReplay.pendingQuestion(convId);
+  }
+
   startBtw(convId: string, sessionId: string, query: string, startedAt: number): void {
     this.send({ type: "btw_query", requireAbsent: true, reqId: btwRequestId("query", sessionId), convId, sessionId, query, startedAt });
   }

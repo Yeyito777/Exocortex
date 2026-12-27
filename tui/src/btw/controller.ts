@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { RenderState } from "../state";
-import { focusPrompt } from "../state";
+import { focusPrompt, pushSystemMessage } from "../state";
+import { clearPrompt } from "../promptstate";
 import { appendStartingBtwFollowup, createStartingBtw } from "./state";
 
 export interface BtwDaemonActions {
+  pendingBtwQuestion?(convId: string): { sessionId: string; turnId: string } | undefined;
   startBtw(convId: string, sessionId: string, query: string, startedAt: number): void;
   followupBtw(convId: string, sessionId: string, turnId: string, query: string, startedAt: number, expectedTurnId?: string): void;
   closeBtw(convId: string, sessionId?: string, expectedTurnId?: string): void;
@@ -18,6 +20,13 @@ export function startBtwSession(
   now: () => number = Date.now,
 ): void {
   if (!state.convId) return;
+  // A peer or rollback snapshot may hide an unconfirmed local question.
+  // Keep its replay slot and the newly typed question until it settles.
+  if (daemon.pendingBtwQuestion?.(state.convId)) {
+    pushSystemMessage(state, "Waiting for the previous /btw question to be confirmed.", "muted");
+    return;
+  }
+  clearPrompt(state);
   const startedAt = now();
   if (state.btw?.sourceConvId === state.convId) {
     const turnId = createSessionId();
@@ -43,6 +52,11 @@ export function startBtwSession(
 export function closeBtwSession(state: RenderState, daemon: BtwDaemonActions): void {
   const session = state.btw;
   if (!session) return;
+  const pending = daemon.pendingBtwQuestion?.(session.sourceConvId);
+  if (pending && (pending.sessionId !== session.sessionId || pending.turnId !== session.turns.at(-1)?.id)) {
+    pushSystemMessage(state, "Waiting for the previous /btw question to be confirmed.", "muted");
+    return;
+  }
   if (state.chatFocus === "btw") focusPrompt(state);
   state.btw = null;
   daemon.closeBtw(session.sourceConvId, session.sessionId, session.turns.at(-1)?.id ?? session.sessionId);

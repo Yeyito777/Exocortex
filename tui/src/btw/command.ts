@@ -25,16 +25,13 @@ export const BTW_COMMAND: SlashCommand = {
     }
     if (!state.convId) {
       pushSystemMessage(state, "Open a conversation before using /btw.", "warning");
-      clearPrompt(state);
       return { type: "handled" };
     }
     if (state.btw && (state.btw.phase === "starting" || state.btw.phase === "running")) {
       pushSystemMessage(state, "Wait for the current /btw answer before asking a follow-up.", "muted");
-      clearPrompt(state);
       return { type: "handled" };
     }
 
-    clearPrompt(state);
     return { type: "btw_requested", query: remainder };
   },
 };

@@ -18,6 +18,12 @@ export class BtwMutationReplay {
     return this.unresolved.size;
   }
 
+  pendingQuestion(convId: string): { sessionId: string; turnId: string } | undefined {
+    const cmd = this.unresolved.get(convId)?.command;
+    if (!cmd || cmd.type === "btw_close") return;
+    return { sessionId: cmd.sessionId, turnId: cmd.type === "btw_followup" ? cmd.turnId : cmd.sessionId };
+  }
+
   record(command: ReplayableBtwCommand, sequence: number): void {
     // The TUI serializes BTW questions (a new follow-up is accepted only after the
     // prior turn settles), so at most one question mutation per conversation can
