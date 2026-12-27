@@ -165,7 +165,7 @@ export function elideFoldedWork(
   { newer, inProgress, wholeBlock, beforeBlock, remainingBytes }: {
     newer?: readonly DisplayEntry[]; inProgress?: boolean;
     /** Given when `entry` was read folded (HistoryWindowCandidate.folded): a block that stays in view, whole. */
-    wholeBlock?: (block: number) => Block;
+    wholeBlock?: (block: number, remainingBytes: number) => Block;
     /** Restore only blocks which could make the requested page. */
     beforeBlock?: number;
     remainingBytes?: number;
@@ -207,7 +207,7 @@ export function elideFoldedWork(
     if (block >= end || shown.has(block)) {
       if (wholeBlock && "elided" in source && source.elided) {
         blocks ??= entry.blocks.slice();
-        const whole = wholeBlock(block);
+        const whole = wholeBlock(block, remaining);
         blocks[block] = whole;
         if (remaining < Infinity) remaining -= serializedBytes(whole);
       }
@@ -282,9 +282,9 @@ export interface HistoryWindowCandidate {
   bytes?: number;
   /**
    * Set when the entry was read folded, every hidden block already elided:
-   * reads one of its blocks whole, for the few a folded client shows.
+   * reads the few blocks a folded client shows whole, newest first.
    */
-  wholeBlock?: (block: number) => Block;
+  wholeBlock?: (block: number, remainingBytes: number) => Block;
   /** Set when a user entry came without its images' bytes: reads them. */
   withImages?: () => DisplayEntry;
 }

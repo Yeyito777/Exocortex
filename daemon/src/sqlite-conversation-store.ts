@@ -300,6 +300,13 @@ interface DisplayReadOptions {
   tail?: { bytes: number; endBlock: number };
 }
 
+/** Estimate the next batch from the part just read. Skip small ranges
+ * and reassess after at most 32 parts, in either reading direction. */
+function displayBatchSize(remainingBytes: number, partBytes: number, partsLeft: number): number {
+  const count = Math.min(32, Math.ceil(remainingBytes / partBytes), Math.ceil(partsLeft));
+  return count >= 4 ? count : 0;
+}
+
 interface CheckpointReceipt {
   payload_json: string;
   sequence_floor: number;
@@ -1225,7 +1232,7 @@ export class SqliteConversationStore implements ConversationRepository {
     type PartRow = { part: number; first_block: number; json: string; hash: string };
     // A full part has its own checksum. A valid but stale copy must not
     // extend past the boundaries verified on the folded walk.
-    const foldedLengths = options.folded ? new Map<number, number>() : undefined;
+    const foldedParts = options.folded ? new Array<{ part: number; first: number; length: number }>() : undefined;
     let next: number | null = null;
     let bytes = 0;
     let full = false;
@@ -1245,7 +1252,7 @@ export class SqliteConversationStore implements ConversationRepository {
       : this.db.query<PartRow, [string, number, number, number]>(sql).all(...bound)) {
       const read = this.verifiedPart<Block[]>(row.entry_index, part);
       if (!Array.isArray(read)) throw broken("expected a block array");
-      if (foldedLengths) foldedLengths.set(part.part, read.length);
+      if (foldedParts) foldedParts.push({ part: part.part, first: part.first_block, length: read.length });
       else unpackBlocks(read);
       const end = part.first_block + read.length;
       if (next !== null ? end !== next : part.first_block >= endBlock || end < endBlock || end > blockCount) {
@@ -1259,23 +1266,37 @@ export class SqliteConversationStore implements ConversationRepository {
       full = tail !== undefined && bytes > tail.bytes;
     }
     if (blockCount > 0 && !full && next !== 0) throw broken("parts are missing");
-    // elideFoldedWork reveals blocks in order. Check the last part before
-    // asking SQLite: even a cached parse would fetch its full JSON every time.
-    let first = 0, whole: Block[] = [];
+    // elideFoldedWork asks newest first, the same order as the folded
+    // walk. Reuse the verified boundaries to seek each full part once.
+    let first = 0, whole: Block[] = [], cursor = 0, hintedUntil = 0, previousBytes = 0;
     return {
       entry: { ...entry, blocks },
-      ...(options.folded ? { wholeBlock: (block: number) => {
+      ...(foldedParts ? { wholeBlock: (block: number, remainingBytes: number) => {
         if (block >= first && block < first + whole.length) return whole[block - first]!;
+        const previous = cursor;
+        while (cursor < foldedParts.length && foldedParts[cursor]!.first > block) cursor++;
+        const header = foldedParts[cursor];
+        if (!header) throw broken("parts are missing");
+        // A jump to a prompt may reveal many adjacent rounds. Start asking
+        // for earlier parts only once the reader has crossed a boundary.
+        if (this.ahead && previousBytes && cursor === previous + 1 && cursor >= hintedUntil) {
+          const batch = displayBatchSize(remainingBytes, previousBytes, header.part + 1);
+          if (batch) {
+            this.ahead.displayParts(id, row.pinned, row.entry_index, false, { from: header.part + 1 - batch, count: batch });
+            hintedUntil = cursor + batch;
+          }
+        }
         const part = this.db.query<PartRow, [string, number, number, number]>(`
           SELECT part, first_block, full_json AS json, full_hash AS hash FROM display_parts
-          WHERE conversation_id=? AND pinned=? AND entry_index=? AND first_block<=? ORDER BY part DESC LIMIT 1
-        `).get(id, row.pinned, row.entry_index, block);
+          WHERE conversation_id=? AND pinned=? AND entry_index=? AND part=?
+        `).get(id, row.pinned, row.entry_index, header.part);
         if (!part) throw broken("parts are missing");
         const read = this.verifiedPart<Block[]>(row.entry_index, part);
         const offset = block - part.first_block;
-        if (!Array.isArray(read) || read.length !== foldedLengths?.get(part.part) || offset < 0 || offset >= read.length) {
+        if (!Array.isArray(read) || part.first_block !== header.first || read.length !== header.length || offset < 0 || offset >= read.length) {
           throw broken("full part does not match folded boundaries");
         }
+        previousBytes = part.json.length;
         whole = unpackBlocks(read);
         first = part.first_block;
         return whole[offset]!;
@@ -4006,8 +4027,8 @@ export class SqliteConversationStore implements ConversationRepository {
         if (this.ahead && next && number >= hintedUntil) {
           // Only after consuming a part. Estimate from its size how many
           // more fit both the requested range and this answer's budget.
-          const batch = Math.min(32, Math.ceil((Math.min(until, count) - from) / read.length), Math.ceil(remainingBytes / partBytes));
-          if (batch >= 4) {
+          const batch = displayBatchSize(remainingBytes, partBytes, (Math.min(until, count) - from) / read.length);
+          if (batch) {
             this.ahead.displayParts(id, 0, entry, folded, { from: number, count: batch });
             hintedUntil = number + batch;
           }

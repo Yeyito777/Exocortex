@@ -412,6 +412,32 @@ test("a folded backfill restores only the split reply rounds near its cursor", (
   }
 });
 
+test.skipIf(process.platform !== "linux")("revealing a split reply reads ahead toward the requested prompt, never past its cursor", () => {
+  const conv = createConversation("reveal-prompt", "anthropic", "claude-opus-5-5");
+  saveSplitReply(conv, 160, 8192);
+  store.db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+  const reader = new SqliteConversationStore({ path: store.path, readonly: true, readAhead: true });
+  const hint = spyOn(RowPages.prototype, "askDisplayParts");
+  try {
+    const beforeBlockIndex = 200;
+    const options = { beforeBlockIndex, byteBudget: 256, elideFoldedWork: true };
+    reader.loadDisplayPage(conv.id, 5, 1, options);
+    expect(hint.mock.calls.every(([, , folded]) => folded)).toBeTrue();
+    hint.mockClear();
+    const through = { ...options, throughUserIndex: 0 };
+    const page = reader.loadDisplayPage(conv.id, 5, 1, through)!;
+    expect(page.entries).toEqual(pageDisplayHistory(expected(conv), 5, 1, through).entries);
+    const full = hint.mock.calls.flatMap(([, ids, folded]) => folded ? [] : ids);
+    expect(full.length).toBeGreaterThan(1);
+    const later = store.db.query<{ rowid: number }, [number]>("SELECT rowid FROM display_parts WHERE first_block>=?").all(beforeBlockIndex);
+    expect(later.length).toBeGreaterThan(1);
+    expect(later.some(row => full.includes(row.rowid))).toBeFalse();
+  } finally {
+    hint.mockRestore();
+    reader.close();
+  }
+});
+
 test("a stale full part cannot cover the next folded part even with a valid checksum", () => {
   const conv = createConversation("reveal", "anthropic", "claude-opus-5-5");
   saveSplitReply(conv, 52, 620);
