@@ -12,7 +12,8 @@
  */
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { diskSettled } from "./disk-queue";
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import * as orchestrator from "./orchestrator";
 import { cancelChronoSchedule, chronoInternalsForTest, createChronoSchedule } from "./chrono-service";
 import { appendMessages, create, createFolder, deleteFolder, getQueuedMessages, getSummary, moveConversationToFolder, remove, removeQueuedMessageById, setSubagentPolicy } from "./conversations";
 import { getConversationActivityCounts, resetConversationActivityForTest, setBackgroundTaskActive, setSubagentActive } from "./conversation-activity";
@@ -36,12 +37,7 @@ const acceptTurn = async (...args: unknown[]) => {
 };
 const orchestrateSendMessage = mock(acceptTurn);
 const idleTurn = mock(async () => ({ ok: true, blocks: [], tokens: 0, durationMs: 0, endedAt: Date.now() }));
-mock.module("./orchestrator", () => ({
-  orchestrateSendMessage,
-  orchestrateReplayConversation: idleTurn,
-  orchestrateCompactConversation: idleTurn,
-  orchestrateGoalCycle: mock(async () => {}),
-}));
+let restoreOrchestrator: () => void;
 const { createHandler, setHeldNoticeTimingForTest } = await import("./handler");
 const { recoverInterruptedStreams } = await import("./restart-recovery");
 
@@ -92,6 +88,15 @@ beforeEach(() => {
     updatedAt: new Date().toISOString(), source: "oauth", authMode: null, accountId: "acct", idToken: null,
   });
   invalidateCredentialsCache("openai");
+  // A module mock can leave a cached handler calling the previous run's
+  // dispatch mock. Bind this test's dispatches to the loaded module instead.
+  const spies = [
+    spyOn(orchestrator, "orchestrateSendMessage").mockImplementation(orchestrateSendMessage),
+    spyOn(orchestrator, "orchestrateReplayConversation").mockImplementation(idleTurn),
+    spyOn(orchestrator, "orchestrateCompactConversation").mockImplementation(idleTurn),
+    spyOn(orchestrator, "orchestrateGoalCycle").mockImplementation(idleTurn),
+  ];
+  restoreOrchestrator = () => { for (const spy of spies) spy.mockRestore(); };
   orchestrateSendMessage.mockClear();
   resetPendingSubagentNotificationsForTest();
   resetConversationActivityForTest();
@@ -109,6 +114,7 @@ afterEach(() => {
   }
   resetPendingSubagentNotificationsForTest();
   resetConversationActivityForTest();
+  restoreOrchestrator();
 });
 
 describe("quiet subagent notices", () => {
