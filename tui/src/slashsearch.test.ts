@@ -3,6 +3,7 @@ import { createInitialState } from "./state";
 import { clearPreferredProvider } from "./preferences";
 import { tryCommand } from "./commands";
 import { applyInlineCommands } from "./inlineeffort";
+import { updateAutocomplete } from "./autocomplete";
 import { getPromptHighlightRanges } from "./prompthighlight";
 import { commandCompletions, inlineSlashCompletions, resolveSlashShorthands } from "./slashsearch";
 
@@ -135,6 +136,29 @@ describe("slash shorthand resolution", () => {
     expect(reads).toBe(0);
     // A suffix ending at the root's space can still introduce every target.
     expect(commandCompletions(state, "/ue ").filter(item => item.name.startsWith("/queue "))).toHaveLength(100);
+  });
+
+  test("an unmatched /queue prompt searches titles once but still completes a shorter token at the cursor", () => {
+    const state = fixture();
+    let reads = 0;
+    state.sidebar.conversations = [{
+      id: "job", get title() { reads++; return "Build task"; }, provider: "openai", model: "gpt-5.4", effort: "high", fastMode: false,
+      createdAt: 1, updatedAt: 1, messageCount: 0, marked: false, pinned: false, streaming: false, unread: false, sortOrder: 1,
+    }];
+    state.inputBuffer = "  /queue Build please check this";
+    state.cursorPos = state.inputBuffer.length;
+    updateAutocomplete(state);
+    expect(state.autocomplete).toBeNull();
+    expect(reads).toBe(1);
+
+    state.cursorPos = "  /queue Build".length;
+    updateAutocomplete(state);
+    expect(state.autocomplete?.matches[0]?.name).toBe("Build task");
+
+    state.inputBuffer += " /queue Bui";
+    state.cursorPos = state.inputBuffer.length;
+    updateAutocomplete(state);
+    expect(state.autocomplete?.matches[0]?.name).toBe("Build task");
   });
 
   test("a pasted /queue title matches as one phrase, even with thousands of words", () => {

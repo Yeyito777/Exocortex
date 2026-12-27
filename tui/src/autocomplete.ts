@@ -161,7 +161,11 @@ export function updateAutocomplete(state: RenderState): void {
 
   // Mid-message slash autocomplete: macros plus explicitly registered inline commands
   const slashToken = extractSlashToken(state.inputBuffer, state.cursorPos);
-  if (slashToken) {
+  // Both registries search the same sidebar for /queue. After the full
+  // command misses, only a different token or a shorter prefix can match.
+  const searchedQueue = slashToken?.start === firstNonWs && state.cursorPos === state.inputBuffer.length
+    && /^\/queue\s/.test(slashToken.token);
+  if (slashToken && !searchedQueue) {
     const matches = inlineSlashCompletions(state, slashToken.token);
     if (matches.length > 0) {
       state.autocomplete = {
