@@ -398,9 +398,20 @@ test("a queued prompt that joins a turn and cannot be stored stays queued; the m
   expect(requests).toHaveLength(1);
   expect(convStore.getQueuedMessages(id).map(entry => entry.text)).toEqual(["unlucky"]);
   expect(prompts(id)).toEqual(["first", "second"]);
-  allow();
-  answer = () => reply("done");
-  say("third");
+  // Once storage recovers the idle queue pump could start "unlucky"
+  // before the client socket delivers "third". This case needs the
+  // opposite ordering. Resume the real queue before the third turn ends.
+  const third = Promise.withResolvers<void>();
+  convStore.suspendQueuedMessageDelivery(id);
+  try {
+    allow();
+    answer = async () => { await third.promise; return reply("done"); };
+    const reqId = say("third");
+    expect((await client.wait(event => event.reqId === reqId, "the third prompt")).type).toBe("ack");
+  } finally {
+    convStore.resumeQueuedMessageDelivery(id);
+    third.resolve();
+  }
   await until(() => prompts(id).includes("unlucky") && convStore.getQueuedMessages(id).length === 0,
     () => `the queued prompt: ${JSON.stringify({ prompts: prompts(id), queued: convStore.getQueuedMessages(id), streaming: convStore.isStreaming(id), events: client.events.slice(-8) })}`);
   await idle(id);
