@@ -4319,18 +4319,25 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         const id = cmd.queueId || (cmd.convId && cmd.text ? queuedEntriesFor(cmd.convId).find(message => message.text === cmd.text)?.id : undefined);
         await queueEntryTaken(id);
         const entry = id ? convStore.getQueuedMessageById(id) : undefined;
-        const ok = !!entry && convStore.removeQueuedMessageById(entry.id);
+        let saving: Promise<unknown> | undefined;
+        const remove = () => {
+          const ok = !!entry && convStore.removeQueuedMessageById(entry.id);
+          // A queued child report also has a durable retry record. Cancel both
+          // copies before acknowledging, or a restart can bring the report back.
+          saving = Promise.all([convStore.queuedChangesStored(), id && withdrawQueuedSubagentNotification(id, entry?.subagentNotificationId)]);
+          return ok;
+        };
+        const ok = cmd.requirePresent ? entry && await convStore.tryChangeQueuedInput(entry.id, remove) : remove();
         if (!ok && cmd.requirePresent) {
           // A peer or a provider already took this entry. Settling its ID
           // would let the requester restore another copy into its draft.
           await convStore.queuedChangesStored();
-          server.sendTo(client, { type: "error", reqId: cmd.reqId, message: "This message is no longer queued." });
+          server.sendTo(client, { type: "error", reqId: cmd.reqId,
+            message: id && convStore.getQueuedMessageById(id) ? "This message is being delivered." : "This message is no longer queued." });
           server.sendTo(client, { type: "queue_updated", messages: queuedMessagesFor(client) });
           break;
         }
-        // A queued child report also has a durable retry record. Cancel both
-        // copies before acknowledging, or a restart can bring the report back.
-        await Promise.all([convStore.queuedChangesStored(), id && withdrawQueuedSubagentNotification(id, entry?.subagentNotificationId)]);
+        await saving;
         server.sendTo(client, { type: "ack", reqId: cmd.reqId, ...(cmd.convId ? { convId: cmd.convId } : {}) });
         if (cmd.queueId) {
           server.sendTo(client, { type: "queue_updated", messages: queuedMessagesFor(client), settledQueueIds: [cmd.queueId] });
@@ -4342,7 +4349,6 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       case "update_queued_message": {
         await queueEntryTaken(cmd.queueId);
         const existing = convStore.getQueuedMessageById(cmd.queueId);
-        rememberSentImages(existing?.convId, cmd.images);
         if (existing?.command) {
           const definition = queuedCommandDefinitions.get(existing.command.name);
           const validationError = cmd.images?.length
@@ -4360,12 +4366,19 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         const timing = cmd.timing === "steer" && existing &&
           (existing.automation || convStore.getPolicyMetadata(existing.convId)?.provider !== "openai")
           ? "next-turn" : cmd.timing;
-        const ok = !!existing && convStore.updateQueuedMessage(cmd.queueId, cmd.text, timing, cmd.images);
-        if (ok) {
+        let saving: Promise<void> | undefined;
+        const ok = existing && await convStore.tryChangeQueuedInput(cmd.queueId, () => {
+          if (!convStore.updateQueuedMessage(cmd.queueId, cmd.text, timing, cmd.images)) return false;
+          rememberSentImages(existing.convId, cmd.images);
           if (timing === "steer" && existing.source === "daemon") convStore.steerActiveTurn(existing.convId);
-          await convStore.queuedChangesStored();
+          saving = convStore.queuedChangesStored();
+          return true;
+        });
+        if (ok) {
+          await saving;
           server.sendTo(client, { type: "ack", reqId: cmd.reqId });
-        } else server.sendTo(client, { type: "error", reqId: cmd.reqId, message: `Queued message ${cmd.queueId} not found` });
+        } else server.sendTo(client, { type: "error", reqId: cmd.reqId,
+          message: convStore.getQueuedMessageById(cmd.queueId) ? "This message is being delivered." : `Queued message ${cmd.queueId} not found` });
         break;
       }
 

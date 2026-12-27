@@ -72,7 +72,7 @@ export {
   getQueuedMessages, getQueuedMessageById, listQueuedMessages, listInternalQueuedMessages, hasQueuedUserSteer, hasQueuedNextTurn, waitsForTurnEnd,
   storeTakenMessages, storingTakenMessage, pushQueuedMessage, pushGlobalIdleQueuedMessage, queuedMessageSettled, queuedChangesStored, steerGlobalIdleQueuedMessage, drainQueuedMessages,
   clearQueuedMessages, clearAllQueuedMessages, removeQueuedMessage, removeQueuedMessageById,
-  removeQueuedMessagesById, removeDeliveredMessages, queuedMessageDelivered, madeSinceStart, updateQueuedMessage, moveQueuedMessage,
+  removeQueuedMessagesById, removeDeliveredMessages, queuedMessageDelivered, madeSinceStart, updateQueuedMessage, moveQueuedMessage, tryChangeQueuedInput,
   persistQueuedMessagesSnapshot,
   suspendQueuedMessageDelivery, resumeQueuedMessageDelivery, isQueuedMessageDeliverySuspended,
   loadQueuedMessagesFromDisk, setQueuedMessagesChangedListener, observeQueuedMessages, setMessageQueuePersistenceFailureForTest,
@@ -1010,9 +1010,9 @@ const inMemory = {
   },
 };
 
-/** A turn can have accepted a queued notice into its live transcript while the writer still holds the queue entry. */
-export function hasAcceptedSubagentNotification(id: string, notificationId: string): boolean {
-  return messageQueue.hasTakenSubagentNotification(id, notificationId)
+/** An outstanding offer or a prompt still being stored can already belong to the old parent. */
+export function isSubagentNotificationInFlight(id: string, notificationId: string): boolean {
+  return messageQueue.isSubagentNotificationInFlight(id, notificationId)
     || conversations.get(id)?.messages.findLast(message => message.metadata?.subagentNotificationId === notificationId) !== undefined;
 }
 

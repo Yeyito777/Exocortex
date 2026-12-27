@@ -12,6 +12,7 @@ import { isFastMode, type FastMode } from "@exocortex/shared/messages";
 
 import { randomUUID } from "node:crypto";
 import type { ImageAttachment } from "./messages";
+import type { QueuedInputOffers } from "./providers/types";
 import type { QueueTiming, QueuedMessageInfo, QueueWaitTarget, UserMessageAutomation } from "./protocol";
 import * as persistence from "./persistence";
 
@@ -48,6 +49,8 @@ const deliverySuspended = new Set<string>();
 const arriving = new Map<string, Promise<void>>();
 /** A provider has already consumed the entry, even if preparing its prompt hasn't started a save yet. */
 const taken = new Map<string, Promise<void>>();
+/** Outstanding provider sends, before the provider tells us what it took. */
+const offersByConversation = new Map<string, QueuedInputOffers>();
 /** Entries whose prompt this daemon stored, by ID. */
 const delivered = new Set<string>();
 const startedAt = Date.now();
@@ -186,8 +189,10 @@ export async function storeTakenMessages<T>(inputs: readonly { id: string }[] | 
 
 export function storingTakenMessage(id: string): Promise<void> | undefined { return taken.get(id); }
 
-export function hasTakenSubagentNotification(convId: string, notificationId: string): boolean {
-  return taken.size > 0 && messages.some(entry => entry.convId === convId && entry.subagentNotificationId === notificationId && taken.has(entry.id));
+export function isSubagentNotificationInFlight(convId: string, notificationId: string): boolean {
+  const offers = offersByConversation.get(convId);
+  return (taken.size > 0 || !!offers) && messages.some(entry => entry.convId === convId &&
+    entry.subagentNotificationId === notificationId && (taken.has(entry.id) || offers?.has(entry.id)));
 }
 
 /** For an entry that is being added: resolves once it is stored or refused. */
@@ -203,9 +208,24 @@ export function setQueuedMessagesChangedListener(listener: QueueChangedListener 
 }
 
 /** Call `observer` after every change to what getQueuedMessages returns. Returns a function that stops it. */
-export function observeQueuedMessages(observer: () => void): () => void {
+export function observeQueuedMessages(observer: () => void, convId?: string, offers?: QueuedInputOffers): () => void {
   observers.add(observer);
-  return () => { observers.delete(observer); };
+  if (convId && offers) offersByConversation.set(convId, offers);
+  return () => {
+    observers.delete(observer);
+    if (convId && offers && offersByConversation.get(convId) === offers) offersByConversation.delete(convId);
+  };
+}
+
+/** Refuse stale edits, including a late cancellation after Stop or another turn. */
+export function tryChangeQueuedInput(id: string, change: () => boolean): boolean | Promise<boolean> {
+  const entry = messages.find(candidate => candidate.id === id);
+  if (!entry || taken.has(id)) return false;
+  const offers = offersByConversation.get(entry.convId);
+  if (!offers?.has(id)) return change();
+  return offers.withdraw?.(id, () =>
+    offersByConversation.get(entry.convId) === offers && messages.includes(entry) && !taken.has(id) && change()
+  ) ?? false;
 }
 
 /**

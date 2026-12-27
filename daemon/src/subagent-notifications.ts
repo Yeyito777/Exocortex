@@ -613,9 +613,9 @@ export function retargetSubagentNotifications(
   const moved: PendingSubagentNotification[] = [];
   for (const record of [...notifications.values()]) {
     if (record.childConvId !== childConvId || record.parentConvId !== fromParentId || skipIds.has(record.id)) continue;
-    // Queued delivery can already be writing the old parent's prompt. Like a
-    // direct delivery in skipIds, it is too late to recall and send elsewhere.
-    if (record.state === "ready" && convStore.hasAcceptedSubagentNotification(fromParentId, record.id)) continue;
+    // A provider can receive a queued prompt before its receipt reaches the
+    // transcript. Like a direct send in skipIds, leave delivery on that parent.
+    if (record.state === "ready" && convStore.isSubagentNotificationInFlight(fromParentId, record.id)) continue;
     const next = { ...record, parentConvId: toParentId, subagentMaxDepth, updatedAt: Date.now() };
     notifications.set(record.id, next);
     moved.push({ ...next });

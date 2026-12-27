@@ -698,6 +698,127 @@ test.each(["reparent", "withdraw"])("%s while a parent is storing its queued not
   expect(convStore.getQueuedMessages(manager)).toEqual([]);
 });
 
+test.each(["edit", "pullback", "legacy", "confirmed edit", "confirmed pullback"])(
+  "a pending provider offer cannot silently discard a queue change (%s)", async action => {
+    const { id, client } = await opened();
+    const queueId = crypto.randomUUID();
+    let response: Json | undefined;
+    const confirmed = action.startsWith("confirmed");
+    const editing = action.endsWith("edit");
+    const scripted: orchestrator.OrchestrationCallbacks = {
+      ...callbacks,
+      streamMessageFn: async (_provider, _messages, _model, stream, options) => {
+        const source = options!.queuedInput!;
+        const unsubscribe = source.subscribe(() => {}, {
+          has: offered => offered === queueId,
+          withdraw: confirmed ? async (_id, change) => change() : undefined,
+        });
+        try {
+          await convStore.pushQueuedMessage(id, "original", "next-turn", undefined, null, undefined, queueId);
+          const offered = source.pending();
+          if (editing) client.send({ type: "update_queued_message", reqId: "change", queueId, text: "corrected", timing: "next-turn" });
+          else client.send({ type: "unqueue_message", reqId: "change", queueId, ...(action !== "legacy" ? { requirePresent: true } : {}) });
+          response = await client.wait(event => event.reqId === "change", "the queue change");
+          // Already in transit to the provider. Only a confirmed withdrawal
+          // can stop this version from showing up in a late receipt.
+          if (!confirmed || editing) await stream.onQueuedInput!(confirmed ? source.pending() : offered);
+        } finally {
+          unsubscribe();
+        }
+        return reply("done");
+      },
+    };
+    const outcome = await orchestrator.orchestrateSendMessage(server, null, undefined, id, "second", ++clock, scripted);
+    expect(outcome.ok).toBe(true);
+    expect(response?.type).toBe(confirmed || action === "legacy" ? "ack" : "error");
+    const delivered = stored(id).filter(value => value === "original" || value === "corrected");
+    expect(delivered).toEqual(!confirmed ? ["original"] : editing ? ["corrected"] : []);
+    expect(convStore.getQueuedMessages(id)).toEqual([]);
+  });
+
+test("a pending withdrawal affects only its own entry and cannot change the queue after Stop", async () => {
+  const { id, client } = await opened();
+  const other = convStore.generateId();
+  ids.push(other);
+  convStore.create(other, "openai", "gpt-6.1-sol", "other");
+  const release = Promise.withResolvers<void>();
+  let started = false;
+  const unsubscribe = convStore.observeQueuedMessages(() => {}, id, {
+    has: entry => entry !== "second",
+    withdraw: async (_entry, change) => {
+      started = true;
+      await release.promise;
+      return change();
+    },
+  });
+  for (const chat of [id, other]) convStore.setActiveJob(chat, new AbortController(), ++clock);
+  try {
+    for (const key of ["offered", "second", "other"]) {
+      await convStore.pushQueuedMessage(key === "other" ? other : id, key, "next-turn", undefined, null, undefined, key);
+      client.send({ type: "update_queued_message", queueId: key, reqId: key, text: "edited", timing: "next-turn" });
+      if (key === "offered") {
+        await until(() => started || client.events.some(event => event.reqId === key), "the withdrawal request");
+        expect(started).toBe(true);
+      } else expect((await client.wait(event => event.reqId === key, "the unrelated edit")).type).toBe("ack");
+    }
+    unsubscribe();
+    release.resolve();
+    expect((await client.wait(event => event.reqId === "offered", "the stale edit")).type).toBe("error");
+    expect(convStore.getQueuedMessages(id).map(entry => entry.text)).toEqual(["offered", "edited"]);
+    expect(convStore.getQueuedMessages(other).map(entry => entry.text)).toEqual(["edited"]);
+  } finally {
+    release.resolve();
+    unsubscribe();
+    for (const chat of [id, other]) {
+      convStore.clearQueuedMessages(chat);
+      convStore.clearActiveJob(chat);
+    }
+  }
+});
+
+test.each(["no receipt", "refused prompt", "rejected before move"])("a report offered during reparent is delivered once (%s)", async mode => {
+  const { id } = await opened();
+  const child = convStore.generateId(), manager = convStore.generateId();
+  ids.push(child, manager);
+  for (const chat of [child, manager]) convStore.create(chat, "openai", "gpt-6.1-sol", "saves");
+  for (const chat of [id, manager]) convStore.setActiveJob(chat, new AbortController(), ++clock);
+  const runtime = getSubagentNotificationRuntime(server)!;
+  runtime.begin({ convId: id }, child, "report", ++clock, 1);
+  runtime.complete(child, { ok: true, blocks: [{ type: "text", text: "finished" }] });
+  await convStore.queuedChangesStored();
+  const [entry] = convStore.getQueuedMessages(id);
+  const rejected = mode === "rejected before move";
+  const unsubscribe = convStore.observeQueuedMessages(() => {}, id, { has: key => key === entry.id && !rejected });
+  try {
+    expect(runtime.retarget!(child, id, manager, 1)).toBe(rejected ? 1 : 0);
+    unsubscribe();
+    const recipient = rejected ? manager : id;
+    const [pending] = convStore.getQueuedMessages(recipient);
+    expect(pending.subagentNotificationId).toBe(entry.subagentNotificationId);
+    expect(convStore.getQueuedMessages(rejected ? id : manager)).toEqual([]);
+    convStore.clearActiveJob(recipient);
+    const deliver = () => orchestrator.orchestrateSendMessage(server, null, undefined, recipient, pending.text, ++clock, callbacks, undefined,
+      { queueEntryId: pending.id, subagentNotificationId: pending.subagentNotificationId, automation: pending.automation });
+    if (mode === "refused prompt") {
+      const allow = refuseMessages(path, "finished");
+      try { await expect(deliver()).rejects.toThrow("Could not save the message"); } finally { allow(); }
+      expect(convStore.getQueuedMessages(recipient)).toHaveLength(1);
+    }
+    expect((await deliver()).ok).toBe(true);
+    runtime.deliverReady(child);
+    await convStore.queuedChangesStored();
+    expect([...stored(id), ...stored(manager)].filter(value => value === entry.text)).toHaveLength(1);
+    expect([...convStore.getQueuedMessages(id), ...convStore.getQueuedMessages(manager)]).toEqual([]);
+  } finally {
+    unsubscribe();
+    removePendingSubagentNotificationsForConversation(child);
+    for (const chat of [id, manager]) {
+      convStore.clearQueuedMessages(chat);
+      convStore.clearActiveJob(chat);
+    }
+  }
+});
+
 test.each(["edit", "reparent", "withdraw by text", "pull back"])("%s after a provider took a queued report but before the prompt save starts", async action => {
   const { id, client } = await opened();
   const child = convStore.generateId(), manager = convStore.generateId();

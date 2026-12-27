@@ -1012,8 +1012,8 @@ async function orchestrateAdmittedAssistantTurn(
           return { id: entry.id, timing: inputTiming(entry), text, ...(entry.images ? { images: entry.images } : {}) };
         });
     },
-    subscribe(listener) {
-      const unsubscribe = convStore.observeQueuedMessages(listener);
+    subscribe(listener, offers) {
+      const unsubscribe = convStore.observeQueuedMessages(listener, convId, offers);
       queuedInputSubscriptions.add(unsubscribe);
       inputListeners.add(listener);
       return () => {
