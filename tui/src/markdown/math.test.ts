@@ -376,6 +376,21 @@ c &= d
 });
 
 describe("inline math in prose", () => {
+  test("copies literal private-use symbols alongside the original TeX", () => {
+    const symbols = "\uE100\uE1000\uE101\uE1001\uE101\uF8FF";
+    const lines = renderInlineMathLines(["**" + symbols + "** $x^2$ and \\(y\\)" + symbols]);
+    expect(lines.sources).toEqual([symbols + " $x^2$ and \\(y\\)" + symbols]);
+    expect(lines.lines).toEqual(["**" + symbols + "** x² and y" + symbols]);
+    // One formula drops out with the link's destination.
+    expect(renderInlineMathLines(["[route](https://example.test/a-\\(x\\)) $z$"]).sources).toEqual(["route $z$"]);
+  });
+
+  test("a long line copies the last formula even beyond the private-use character range", () => {
+    const input = "$x$ ".repeat(6144) + "$y$";
+    const rows = renderInlineMathLines([input]);
+    expect(rows.sources[0]?.slice(-7)).toBe("$x$ $y$");
+  });
+
   test("prices and shell arguments between formulas stay on their own lines and in the copy", () => {
     const line = "export X=$1 $2 $3; ".repeat(500);
     const rows = renderInlineMathLines([

@@ -386,7 +386,10 @@ interface InlineRender {
   sources: Array<string | null>;
 }
 
-const PLACEHOLDER_BASE = 0xE100;
+// Carry source indices through Markdown stripping (which can drop whole
+// link destinations). Double literal opening markers in the copy string,
+// so private-use symbols survive and the number of formulas is unbounded.
+const INLINE_PLACEHOLDER = /\uE100(?:\uE100|(\d+)\uE101)/g;
 
 function renderInline(text: string, nbsp: boolean): InlineRender {
   const { fragments, escapedDollars } = scanMath(text);
@@ -419,7 +422,7 @@ function renderInline(text: string, nbsp: boolean): InlineRender {
         mathSources.push([]);
       }
       rendered[rendered.length - 1] += part;
-      raw[raw.length - 1] += part;
+      raw[raw.length - 1] += part.replaceAll("\uE100", "\uE100\uE100");
     });
   };
 
@@ -427,7 +430,7 @@ function renderInline(text: string, nbsp: boolean): InlineRender {
   for (const fragment of fragments) {
     appendText(cursor, fragment.start);
     const sources = mathSources[mathSources.length - 1];
-    const placeholder = String.fromCodePoint(PLACEHOLDER_BASE + Math.min(sources.length, 0x17FF));
+    const placeholder = "\uE100" + sources.length + "\uE101";
     sources.push(text.slice(fragment.start, fragment.end).replace(/(?<!\s)\s*\n\s*/g, " "));
     rendered[rendered.length - 1] += inlineMath(fragment.tex, nbsp);
     raw[raw.length - 1] += placeholder;
@@ -439,7 +442,7 @@ function renderInline(text: string, nbsp: boolean): InlineRender {
     const math = mathSources[index];
     if (math.length === 0) return null;
     const plain = stripMarkdown(line).trim();
-    return plain.replace(/[-]/g, char => math[char.codePointAt(0)! - PLACEHOLDER_BASE] ?? char);
+    return plain.replace(INLINE_PLACEHOLDER, (_, id) => id === undefined ? "\uE100" : math[Number(id)]);
   });
   return { lines: rendered, sources };
 }
