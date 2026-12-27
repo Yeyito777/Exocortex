@@ -24,19 +24,26 @@ let blocksHere: typeof readHere;
 const reader = new PageReader(path, 10_000);
 usePageReaderForTest(reader);
 afterAll(stopPageReader);
-const silent = () => new Worker(URL.createObjectURL(new Blob(["postMessage({ ready: true }); onmessage = () => {}"], { type: "application/javascript" })));
+const silentUrl = URL.createObjectURL(new Blob(["postMessage({ ready: true }); onmessage = () => {}"], { type: "application/javascript" }));
+const silent = () => new Worker(silentUrl);
+afterAll(() => URL.revokeObjectURL(silentUrl));
 
-beforeEach(async () => {
+beforeEach(() => {
   readHere = spyOn(WriterConversationStore.prototype, "loadDisplayPage") as never;
   readHere.mockClear();
   blocksHere = spyOn(WriterConversationStore.prototype, "readDisplayBlocks") as never;
   blocksHere.mockClear();
   id = `pages-${next++}`;
+});
+
+// The ordering and retry cases need a 15-turn open and a 10-turn backfill.
+// Use all 60 turns and 360 tool calls for the page, block and legacy comparisons.
+async function storeChat(turns = 30, rounds = 2): Promise<void> {
   const conv = convStore.create(id, "anthropic", "claude-opus-5-5", "pages");
-  for (let turn = 0; turn < 60; turn++) {
+  for (let turn = 0; turn < turns; turn++) {
     const child = turn % 3 === 0 ? { metadata: { startedAt: turn, endedAt: turn, model: conv.model, tokens: 0, agentMessage: { fromConversationId: "pages-child" } } } : { metadata: null };
     conv.messages.push({ role: "user", content: `prompt ${turn}`, ...child as { metadata: null } });
-    for (let round = 0; round < 6; round++) conv.messages.push(
+    for (let round = 0; round < rounds; round++) conv.messages.push(
       { role: "assistant", metadata: null, content: [{ type: "text", text: `step ${turn}.${round} `.repeat(40) }, { type: "tool_use", id: `call-${turn}-${round}`, name: "Bash", input: { command: "x ".repeat(3000) } }] },
       { role: "user", metadata: null, content: [{ type: "tool_result", tool_use_id: `call-${turn}-${round}`, content: "done" }] });
     conv.messages.push({ role: "assistant", content: `answer ${turn}`, metadata: null });
@@ -44,31 +51,40 @@ beforeEach(async () => {
   convStore.markDirty(id, "messages");
   convStore.flush(id);
   await convStore.saved(id);
-});
-afterEach(() => { convStore.remove(id); });
+}
+afterEach(() => { if (convStore.hasConversation(id)) convStore.remove(id); });
 /** For the rest of the case. */
-function readWith(other: Partial<Pick<PageReader, "read" | "readBlocks">>): Disposable {
-  usePageReaderForTest({ stop() {}, read: request => (other.read ? other.read(request) : reader.read(request)), readBlocks: (chat, request) => (other.readBlocks ? other.readBlocks(chat, request) : reader.readBlocks(chat, request)) });
-  return { [Symbol.dispose]() { stopPageReader(); usePageReaderForTest(reader); } };
+function readWith(other: Partial<Pick<PageReader, "read" | "readBlocks" | "stop">>): Disposable {
+  const previous = usePageReaderForTest({
+    stop: () => other.stop?.(),
+    read: request => other.read ? other.read(request) : reader.read(request),
+    readBlocks: (chat, request) => other.readBlocks ? other.readBlocks(chat, request) : reader.readBlocks(chat, request),
+  });
+  return { [Symbol.dispose]() { stopPageReader(); usePageReaderForTest(previous ?? reader); } };
 }
 
 function client(...without: string[]) {
   const events: Event[] = [], calls: string[] = [];
+  const newest = Promise.withResolvers<void>(), pushed = Promise.withResolvers<void>();
   const target = { capabilities: new Set(CAPS.filter(cap => !without.includes(cap))), subscriptions: new Set<string>() };
   const handle = createHandler({
     sendWith: (_client: unknown, event: Event, field: string, items: Uint8Array) => { events.push({ ...event, [field]: JSON.parse(`[${new TextDecoder().decode(items)}]`) }); },
-    sendTo: (_client: unknown, event: Event) => { events.push(event); if (event.type === "conversation_loaded") calls.push("loaded"); return 0; },
+    sendTo: (_client: unknown, event: Event) => {
+      events.push(event);
+      if (event.type === "conversation_loaded") { calls.push("loaded"); newest.resolve(); }
+      if (event.type === "history_push") pushed.resolve();
+      return 0;
+    },
     broadcast() {}, sendToSubscribers() {}, sendToSubscribersExcept() {}, sendHistoryUpdatedToSubscribers() {},
     hasSubscribers: () => false, hasLegacyHistorySubscribers: () => false,
     subscribe(_client: unknown, convId: string) { calls.push("subscribe"); target.subscriptions.add(convId); },
     unsubscribe(_client: unknown, convId: string) { calls.push("unsubscribe"); target.subscriptions.delete(convId); },
   } as never);
-  const pushes = async (count = 1) => {
-    const all = () => events.filter(event => event.type === "history_push");
-    for (let i = 0; i < 2000 && all().length < count; i++) await Bun.sleep(5);
-    return all();
+  const pushes = async () => {
+    await pushed.promise;
+    return events.filter(event => event.type === "history_push");
   };
-  return { target, events, calls, pushes, send: (cmd: Command) => handle(target as never, cmd) as unknown as Promise<void> };
+  return { target, events, calls, pushes, newest: newest.promise, send: (cmd: Command) => handle(target as never, cmd) as unknown as Promise<void> };
 }
 const say = (content: string) => {
   convStore.get(id)!.messages.push({ role: "user", content, metadata: null });
@@ -78,6 +94,7 @@ const say = (content: string) => {
 const open = (more: object = {}) => ({ type: "load_conversation", convId: id, turns: 15, viewport, initialBackfill: { reqId: "older", turns: 10 }, ...more }) as Command;
 
 test("every kind of page is the one read here", async () => {
+  await storeChat(60, 6);
   const requests: Array<{ cmd: Command; without?: string[] }> = [
     { cmd: open() },
     { cmd: open({ viewport: { ...viewport, chat: false } }) },
@@ -105,6 +122,7 @@ test("every kind of page is the one read here", async () => {
 const hidden = (more: object = {}) => ({ type: "load_display_blocks", convId: id, reqId: "blocks", ranges: [{ entry: 119, start: 0, end: 30 }, { entry: 1, start: 1, end: 3 }], ...more }) as Command;
 
 test("hidden blocks are read there too, the same as here", async () => {
+  await storeChat(60, 6);
   const requests = [hidden(), hidden({ folded: true }), hidden({ maxBytes: 9_000 }), hidden({ convId: "none" })];
   const answers = async () => { const { send, events } = client(); for (const cmd of requests) await send(cmd); return events; };
   const there = await answers();
@@ -124,6 +142,7 @@ test("hidden blocks are read there too, the same as here", async () => {
 });
 
 test("hidden blocks of a chat that changes meanwhile are read again, in the end here", async () => {
+  await storeChat(60, 6);
   const { send, events } = client();
   let reads = 0;
   using _changing = readWith({ readBlocks: async (chat, request) => { const blocks = await reader.readBlocks(chat, request); if (++reads < 3) say("again"); return blocks; } });
@@ -136,6 +155,7 @@ test("hidden blocks of a chat that changes meanwhile are read again, in the end 
 });
 
 test("a chat that changes while it is read is read there again", async () => {
+  await storeChat();
   const { send, events } = client();
   const opened = send(open());
   say("said meanwhile");
@@ -145,6 +165,7 @@ test("a chat that changes while it is read is read there again", async () => {
 });
 
 test("a chat that never holds still is read here in the end", async () => {
+  await storeChat();
   using _changing = readWith({
     read: async request => { const pages = await reader.read(request); say("again"); return pages; },
   });
@@ -155,6 +176,7 @@ test("a chat that never holds still is read here in the end", async () => {
 });
 
 test("a save on its way to the disk is waited for without holding anyone up", async () => {
+  await storeChat();
   const disk = await stopDisk(path, 10_000);
   const { send, events } = client();
   say("not stored yet");
@@ -169,6 +191,7 @@ test("a save on its way to the disk is waited for without holding anyone up", as
 });
 
 test("the newest page does not wait for the older one, which is of the same snapshot", async () => {
+  await storeChat();
   const older = Promise.withResolvers<void>();
   using _slow = readWith({
     read: async request => {
@@ -176,11 +199,11 @@ test("the newest page does not wait for the older one, which is of the same snap
       return pages && { ...pages, older: Promise.all([pages.older, older.promise]).then(([page]) => page) };
     },
   });
-  const { send, events, calls } = client();
+  const { send, events, calls, newest } = client();
   const opened = send(open()), left = send({ type: "unsubscribe", convId: id });
-  while (!events.length) await Bun.sleep(5);
+  await newest;
   say("after the open");
-  await Bun.sleep(20);
+  await convStore.saved(id);
   expect(events.map(event => event.type)).toEqual(["conversation_loaded"]);
   expect(calls).toEqual(["loaded", "subscribe"]);
   older.resolve();
@@ -195,6 +218,7 @@ test("the newest page does not wait for the older one, which is of the same snap
 });
 
 test("a client that opens a chat and then asks for the sidebar gets the pong, the chat, the page before, the sidebar", async () => {
+  await storeChat();
   const { send, events } = client();
   await Promise.all([send(open()), send({ type: "ping" })]);
   const types = events.map(event => event.type);
@@ -203,6 +227,7 @@ test("a client that opens a chat and then asks for the sidebar gets the pong, th
 });
 
 test("what a client sends after an open takes effect after it", async () => {
+  await storeChat();
   const { send, calls } = client();
   await Promise.all([send(open()), send({ type: "unsubscribe", convId: id })]);
   expect(calls).toEqual(["loaded", "subscribe", "unsubscribe"]);
@@ -251,6 +276,7 @@ async function watching(more: object = {}) {
 afterAll(() => setHistoryPushDelayForTest(500));
 
 test("a watched copy waits for the save and its pages without holding anyone up", async () => {
+  await storeChat();
   const { events, pushes, copySeq } = await watching({ peek: true });
   const disk = await stopDisk(path, 10_000);
   say("a round");
@@ -264,6 +290,7 @@ test("a watched copy waits for the save and its pages without holding anyone up"
 });
 
 test("a chat whose save hangs holds up no other chat's update", async () => {
+  await storeChat();
   const { send, pushes } = await watching({ peek: true });
   const slow = id, other = `${id}-other`;
   convStore.create(other, "anthropic", "claude-opus-5-5", "pages");
@@ -280,6 +307,7 @@ test("a chat whose save hangs holds up no other chat's update", async () => {
 });
 
 test("a watched copy of a chat that keeps changing gets one push, the newest state", async () => {
+  await storeChat();
   const { events, pushes } = await watching({ peek: true });
   let changes = 0;
   using _changing = readWith({
@@ -299,6 +327,7 @@ test("a watched copy of a chat that keeps changing gets one push, the newest sta
 });
 
 test("a push has the pages an open would send, wherever they are read", async () => {
+  await storeChat();
   for (const read of [reader.read.bind(reader), async () => null]) {
     using _reads = readWith({ read });
     readHere.mockClear();
@@ -314,6 +343,7 @@ test("a push has the pages an open would send, wherever they are read", async ()
 });
 
 test("leaving a chat is answered at once and its copy follows, unless it was opened again meanwhile", async () => {
+  await storeChat();
   const { send, events, pushes, copySeq } = await watching();
   say("while it was open");
   await send({ type: "unsubscribe", convId: id });
@@ -333,6 +363,7 @@ test("leaving a chat is answered at once and its copy follows, unless it was ope
 });
 
 test("the history sent when a turn ends waits for its save without holding anyone up, and has the next turn's live part", async () => {
+  await storeChat();
   const events: Event[] = [];
   let open = false;
   const server = {
@@ -360,6 +391,7 @@ test("the history sent when a turn ends waits for its save without holding anyon
 afterAll(() => stopStoredReads());
 
 test("a legacy refresh streams the whole stored display without making paginated subscribers or the daemon read it all", async () => {
+  await storeChat(60, 6);
   const server = new DaemonServer("unused", () => {});
   const subscribe = (name: string, paged: boolean) => {
     const chunks: Buffer[] = [];
