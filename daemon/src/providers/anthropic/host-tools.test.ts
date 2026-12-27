@@ -10,6 +10,7 @@ import { claudeProcessPrompt, createHostToolServer, hostToolInstructions, hostTo
 import { getRegisteredTools, toolHint } from "../../tools/registry";
 import { isClaudeCodeHostTool } from "../../tools/claude-code";
 import { loadClaudeSdks } from "./sdk";
+import { takeHostToolAttachments } from "./host-tool-attachments";
 
 beforeAll(async () => { await loadClaudeSdks(); });
 
@@ -131,6 +132,29 @@ describe("Claude Code host tools", () => {
     const result = await client.callTool({ name: "chrono", arguments: { action: "list" }, _meta: { "claudecode/toolUseId": "toolu_1" } });
     expect(calls).toEqual([{ id: "toolu_1", name: "chrono", input: { action: "list" } }]);
     expect(result).toMatchObject({ content: [{ type: "text", text: "No Chrono schedules for this conversation." }], isError: false });
+  });
+
+  test.each(["before", "during"])("a turn ending %s dispatch cannot return a stale host reply or attachments", async when => {
+    const controller = new AbortController();
+    const calls: string[] = [];
+    const id = `late-${when}`;
+    const server = createHostToolServer([chronoDef], async () => ({
+      signal: controller.signal,
+      execute: async ([call]) => {
+        calls.push(call.id);
+        controller.abort();
+        return [{
+          toolCallId: call.id, toolName: call.name, output: "stale", isError: false,
+          attachments: [{ id: "plot", mediaType: "image/png", width: 1, height: 1, sizeBytes: 1 }],
+        }];
+      },
+    }))!;
+    const client = await connect(server);
+    if (when === "before") controller.abort();
+    const reply = await client.callTool({ name: "chrono", arguments: {}, _meta: { "claudecode/toolUseId": id } });
+    expect(calls).toEqual(when === "before" ? [] : [id]);
+    expect(reply).toMatchObject({ isError: true });
+    expect(takeHostToolAttachments(id)).toBeUndefined();
   });
 
   test("refuses tools outside the host set", async () => {

@@ -128,10 +128,10 @@ function createToolServer(
     } catch (error) {
       return textResult(error instanceof Error ? error.message : String(error), true);
     }
-    const [result] = await turn.execute(
-      [{ id, name, input: request.params.arguments ?? {} }],
-      turn.signal ? AbortSignal.any([turn.signal, extra.signal]) : extra.signal,
-    );
+    const signal = turn.signal ? AbortSignal.any([turn.signal, extra.signal]) : extra.signal;
+    if (signal.aborted) return textResult("The Claude Code tool call was interrupted.", true);
+    const [result] = await turn.execute([{ id, name, input: request.params.arguments ?? {} }], signal);
+    if (signal.aborted) return textResult("The Claude Code tool call was interrupted.", true);
     if (result?.attachments?.length) rememberHostToolAttachments(id, result.attachments);
     return result ? textResult(result.output, result.isError) : textResult(`${name} returned no result.`, true);
   });

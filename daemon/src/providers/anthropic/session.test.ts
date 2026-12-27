@@ -20,6 +20,7 @@ import {
 } from "./session";
 import type { ClaudeRelay } from "./relay-client";
 import type { RelayHello, RelayResumePoint } from "./relay-protocol";
+import type { HostToolBinding } from "./host-tools";
 import { claudeSessionDir } from "./session-reminders";
 import { createClaudeStreamState } from "./stream";
 
@@ -194,14 +195,16 @@ const cancelled: string[] = [];
 const changed: string[] = [];
 const failedMoves: Array<{ convId: string; reason: string }> = [];
 
-function open(): { convId: string; session: ClaudeCodeSession; runtime: () => FakeRuntime } {
+function open() {
   const convId = `claude-session-test-${Date.now()}-${convCounter++}`;
   let runtime: FakeRuntime | null = null;
-  const session = openClaudeCodeSession(convId, KEY, (input) => {
+  let bind!: () => Promise<HostToolBinding>;
+  const session = openClaudeCodeSession(convId, KEY, (input, binding) => {
+    bind = binding;
     runtime = new FakeRuntime(input);
     return runtime as unknown as ClaudeRuntime;
   });
-  return { convId, session, runtime: () => runtime! };
+  return { convId, session, runtime: () => runtime!, bind };
 }
 
 /** Stands in for a relay: records the bookkeeping the session reports. */
@@ -715,6 +718,64 @@ describe("Claude Code processes outliving a turn", () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  test.each(["success", "failure", "EOF"])("the end of a turn stops its host tools without aborting the caller (%s)", async end => {
+    const { session, runtime, bind } = open();
+    const controller = new AbortController();
+    const turn = session.run(createClaudeStreamState(callbacks(), "/work", "p1"), "go", async () => [], controller.signal);
+    const binding = await bind();
+    expect(binding.signal?.aborted).toBe(false);
+    if (end === "EOF") runtime().close();
+    else runtime().emit({ ...result("p1"), is_error: end === "failure" });
+    if (end === "success") await turn;
+    else await expect(turn).rejects.toThrow();
+    expect(binding.signal?.aborted).toBe(true);
+    expect(controller.signal.aborted).toBe(false);
+  });
+
+  test("requests from a stopped Claude turn cannot borrow the next turn's executor", async () => {
+    const { session, runtime, bind } = open();
+    const controller = new AbortController();
+    const turn = session.run(createClaudeStreamState(callbacks(), "/work", "p1"), "first", async () => [], controller.signal);
+    const first = await bind();
+    controller.abort("stop");
+    expect(first.signal?.reason).toBe("stop");
+    await expect(turn).rejects.toMatchObject({ name: "AbortError" });
+    const pending = bind().then(() => true, () => false);
+    const next = session.run(createClaudeStreamState(callbacks(), "/work", "p2"), "next", async () => [], undefined);
+    const during = bind().then(() => true, () => false);
+    runtime().emit(result("p1"), init);
+    await runtime().flush();
+    const current = await bind();
+    runtime().emit(text("a2", "OK."), result("p2"));
+    expect((await next).text).toBe("OK.");
+    expect(await Promise.all([pending, during])).toEqual([false, false]);
+    expect(current.signal?.aborted).toBe(true);
+  });
+
+  test("EOF stops host tools while a received answer waits for its input save", async () => {
+    const { session, runtime, bind } = open();
+    const save = Promise.withResolvers<ApiMessage[]>();
+    const queue = new FakeQueue();
+    queue.set({ id: "q", text: "report" });
+    const state = createClaudeStreamState({ ...callbacks(), onQueuedInput: () => save.promise }, "/work", "p1");
+    const turn = session.run(state, "go", async () => [], undefined, [], queue);
+    const binding = await bind();
+    runtime().emit(lifecycle("p1", "started"));
+    // The prompt reader and the output reader run independently.
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const uuid = String(sentInput(runtime())[0].uuid);
+    runtime().emit(lifecycle(uuid, "started"), text("a1", "OK."), answered("p1", uuid));
+    await runtime().flush();
+    runtime().close();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const aborted = binding.signal?.aborted;
+    const late = bind().then(() => true, () => false);
+    save.resolve([{ role: "user", content: "report" }]);
+    expect((await turn).text).toBe("OK.");
+    expect(aborted).toBe(true);
+    expect(await late).toBe(false);
   });
 
   test("a failed turn ends the process and its tasks", async () => {

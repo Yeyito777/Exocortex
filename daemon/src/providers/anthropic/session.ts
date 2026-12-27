@@ -600,6 +600,7 @@ function sameInput(a: QueuedInput, b: QueuedInput): boolean {
 interface Turn {
   state: ClaudeStreamState;
   binding: HostToolBinding | null;
+  hostLifetime: AbortController;
   /** The turn's queued next-turn messages, sent in once Claude Code has started the turn. */
   source: QueuedInputSource | null;
   input: TurnInput | null;
@@ -922,9 +923,13 @@ export class ClaudeCodeSession {
     return new Promise<StreamResult>((resolve, reject) => {
       const heartbeat = setInterval(() => state.callbacks.onActivity?.(), HEARTBEAT_INTERVAL_MS);
       const onAbort = () => this.abort(turn, signal?.reason);
+      // MCP runs independently of the SDK reader. Stop outstanding host
+      // calls when this turn ends, even if its caller is still alive.
+      const hostLifetime = new AbortController();
       const turn: Turn = {
         state,
-        binding: execute ? { execute, signal } : null,
+        hostLifetime,
+        binding: execute ? { execute, signal: signal ? AbortSignal.any([signal, hostLifetime.signal]) : hostLifetime.signal } : null,
         source: queued ?? null,
         wakeThrough,
         input: null,
@@ -934,6 +939,7 @@ export class ClaudeCodeSession {
           clearInterval(heartbeat);
           if (turn.receiptTimer) clearTimeout(turn.receiptTimer);
           signal?.removeEventListener("abort", onAbort);
+          hostLifetime.abort();
           if (result) resolve(result);
           else reject(error);
         },
@@ -1098,6 +1104,7 @@ export class ClaudeCodeSession {
       // there is no following frame, so a write failure is not masked by EOF.
       if (turn.backlog?.length || (this.heldExit && turn.backlog)) {
         turn.exit = { error };
+        turn.hostLifetime.abort();
         return;
       }
       // No more starts can arrive. Untaken entries stay queued. A started
@@ -1575,7 +1582,8 @@ export class ClaudeCodeSession {
 
   /** The turn a host tool call runs under; Claude Code can make one before its own turn is shown. */
   private turnBinding(): Promise<HostToolBinding> {
-    if (this.closed || this.heldExit) return Promise.reject(new Error("The Claude Code process closed."));
+    if (this.closed || this.heldExit || this.turn?.exit) return Promise.reject(new Error("The Claude Code process closed."));
+    if (this.discard) return Promise.reject(new Error("Claude Code is still interrupting the previous turn."));
     const current = this.turn?.binding;
     if (current) return Promise.resolve(current);
     return new Promise((resolve, reject) => {
