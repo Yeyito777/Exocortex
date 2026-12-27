@@ -812,6 +812,12 @@ async function orchestrateAdmittedAssistantTurn(
         if (cancelledAfterNotice) return cancelledAfterNotice;
       }
       const olderTarget = await findOlderChatTarget(conv, options.queueEntryId ? convStore.getQueuedMessageById(options.queueEntryId)?.replyTo : admittedReplyTo);
+      // An edit can race the archive reads. Admit only the version the
+      // writer accepted, including the original when the edit was refused.
+      if (options.queueEntryId) {
+        let edit;
+        while ((edit = convStore.queuedMessageEdit(options.queueEntryId))) await edit.catch(() => {});
+      }
       const cancelledAfterTarget = handoffCancelled();
       if (cancelledAfterTarget) return cancelledAfterTarget;
       // Admission yielded since this queue entry was selected: the user may
@@ -1002,7 +1008,7 @@ async function orchestrateAdmittedAssistantTurn(
   };
   const queuedInput: QueuedInputSource = {
     pending() {
-      return convStore.getQueuedMessages(convId)
+      return convStore.getQueuedMessages(convId, { forDelivery: true })
         .filter(entry => !convStore.waitsForTurnEnd(entry) && targetKnown(entry))
         .map((entry) => {
           offeredQueueEntries.set(entry.id, entry);
@@ -2156,7 +2162,7 @@ async function orchestrateAdmittedAssistantTurn(
       // Input the provider already took is committed as it was sent.
       const drained = (taken
         ? taken.map(takenQueueEntry)
-        : convStore.getQueuedMessages(convId).filter(message => steerOnly
+        : convStore.getQueuedMessages(convId, { forDelivery: true }).filter(message => steerOnly
           ? inputTiming(message) === "steer" : !convStore.waitsForTurnEnd(message)))
         .filter(message => {
           // Claim during selection so a repeated ID in one batch also
@@ -2228,7 +2234,8 @@ async function orchestrateAdmittedAssistantTurn(
 
       // Commit the accepted user prompts before removing their durable queue
       // copies or broadcasting them.
-      if (ac.signal.aborted || (!taken && drained.some(qm => !isDeepStrictEqual(convStore.getQueuedMessageById(qm.id), qm)))) {
+      if (ac.signal.aborted || (!taken && drained.some(qm =>
+        convStore.queuedMessageEdit(qm.id) || !isDeepStrictEqual(convStore.getQueuedMessageById(qm.id), qm)))) {
         return [];
       }
       const latestHuman = injectedStored.findLast(message => !message.metadata?.automation);

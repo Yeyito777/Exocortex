@@ -589,7 +589,8 @@ test("queue edits, moves and repeated cancellation only settle once stored", asy
     client.send({ type: "unqueue_message", reqId: "retry", queueId: id + ":a" });
     client.send({ type: "update_queued_message", reqId: "edit", queueId: id + ":b", text: "edited", timing: "message-end" });
     client.send({ type: "move_queued_message", reqId: "move", queueId: id + ":d", direction: "up" });
-    await until(() => convStore.getQueuedMessages(id).map(message => message.text).join() === "edited,d,c", "edits in memory");
+    await until(() => convStore.getQueuedMessages(id, { forDelivery: true }).map(message => message.text).join() === "d,c", "the move and pending edit");
+    expect(convStore.listQueuedMessages().filter(entry => entry.convId === id).map(entry => entry.text)).toEqual(["b", "d", "c"]);
     client.send({ type: "get_history_revisions", reqId: "barrier", convIds: [] });
     await client.wait(e => e.reqId === "barrier", "an unrelated answer");
     early = client.events.filter(e => e.type === "ack" || e.settledQueueIds?.includes(id + ":a"));
@@ -600,6 +601,77 @@ test("queue edits, moves and repeated cancellation only settle once stored", asy
   expect([...queued()]).toEqual(["edited", "d", "c"]);
   await finish();
   expect(early.map(e => e.reqId ?? e.type)).toEqual([]);
+});
+
+test.each(["saved", "refused", "later snapshot", "removed", "failed neighbour removal"])("only a stored edit can reach the model (%s)", async mode => {
+  const { id, client } = await opened();
+  convStore.setActiveJob(id, new AbortController(), ++clock);
+  await convStore.pushQueuedMessage(id, "other", "message-end", undefined, null, undefined, "neighbour");
+  await convStore.pushQueuedMessage(id, "original", "next-turn", undefined, null, undefined, "editing");
+  const refused = mode === "refused" || mode === "later snapshot";
+  // In the later snapshot the neighbour is gone, so it could save the refused edit.
+  const allow = refused ? refuseWrites(path, "INSERT ON queued_messages",
+    "instr(NEW.payload_json, 'corrected') AND EXISTS (SELECT 1 FROM queued_messages WHERE id = 'neighbour')") : undefined;
+  const offered: string[] = [];
+  const stop = convStore.observeQueuedMessages(() => {
+    offered.push(...convStore.getQueuedMessages(id, { forDelivery: true }).filter(entry => entry.id === "editing").map(entry => entry.text));
+  });
+  const disk = await stopDisk(path);
+  try {
+    client.send({ type: "update_queued_message", queueId: "editing", reqId: "change", text: "corrected", timing: "next-turn" });
+    client.send({ type: "get_history_revisions", reqId: "barrier", convIds: [] });
+    await client.wait(event => event.reqId === "barrier", "an unrelated answer");
+    expect(convStore.queuedMessageEdit("editing")).toBeDefined();
+    expect(convStore.getQueuedMessages(id).map(entry => entry.text)).toEqual(["other", "original"]);
+    if (mode === "failed neighbour removal") {
+      convStore.setMessageQueuePersistenceFailureForTest(new Error("refused removal"));
+      try { expect(() => convStore.removeQueuedMessageById("neighbour")).toThrow("refused removal"); }
+      finally { convStore.setMessageQueuePersistenceFailureForTest(null); }
+    }
+    if (mode === "later snapshot") convStore.removeQueuedMessageById("neighbour");
+    if (mode === "removed") convStore.removeQueuedMessageById("editing");
+    expect(offered).toEqual([]);
+    disk.release();
+    const response = await client.wait(event => event.reqId === "change", "the edit");
+    expect(response.type).toBe(refused ? "error" : "ack");
+    await convStore.allStored();
+    const expected = mode === "removed" ? [] : [refused ? "original" : "corrected"];
+    expect(offered).toEqual(expected);
+    expect(convStore.getQueuedMessages(id).filter(entry => entry.id === "editing").map(entry => entry.text)).toEqual(expected);
+    expect(persistence.loadQueuedMessages().filter(entry => entry.id === "editing").map(entry => entry.text)).toEqual(expected);
+    expect(queued().has("other")).toBe(mode !== "later snapshot");
+  } finally {
+    disk.release();
+    allow?.();
+    stop();
+    convStore.clearQueuedMessages(id);
+    convStore.clearActiveJob(id);
+  }
+});
+
+test.each(["edit", "pullback"])("a second %s during an edit waits only on that entry", async action => {
+  const { id, client } = await opened();
+  convStore.setActiveJob(id, new AbortController(), ++clock);
+  const queueId = "editing";
+  await convStore.pushQueuedMessage(id, "original", "next-turn", undefined, null, undefined, queueId);
+  const disk = await stopDisk(path);
+  try {
+    client.send({ type: "update_queued_message", queueId, reqId: "first", text: "first edit", timing: "next-turn" });
+    if (action === "edit") client.send({ type: "update_queued_message", queueId, reqId: "second", text: "second edit", timing: "message-end" });
+    else client.send({ type: "unqueue_message", queueId, reqId: "second", requirePresent: true });
+    client.send({ type: "get_history_revisions", reqId: "barrier", convIds: [] });
+    await client.wait(event => event.reqId === "barrier", "an unrelated answer");
+    expect(client.events.some(event => event.reqId === "first" || event.reqId === "second")).toBe(false);
+    disk.release();
+    for (const key of ["first", "second"]) expect((await client.wait(event => event.reqId === key, "the queue change")).type).toBe("ack");
+    const expected = action === "edit" ? ["second edit"] : [];
+    expect([...queued()]).toEqual(expected);
+    expect(convStore.getQueuedMessages(id).map(entry => entry.text)).toEqual(expected);
+  } finally {
+    disk.release();
+    convStore.clearQueuedMessages(id);
+    convStore.clearActiveJob(id);
+  }
 });
 
 test("only the client that removed an entry can pull it back into a draft", async () => {

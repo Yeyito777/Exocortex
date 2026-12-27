@@ -47,6 +47,9 @@ const observers = new Set<() => void>();
 const deliverySuspended = new Set<string>();
 /** Entries added whose save is under way. A turn may take one already: what it does is stored behind them. */
 const arriving = new Map<string, Promise<void>>();
+/** Keep edits out of delivery until their replacement is actually stored. */
+interface QueueEdit { before: QueuedMessage; after: QueuedMessage; stored?: Promise<void> }
+const editing = new Map<string, QueueEdit>();
 /** A provider has already consumed the entry, even if preparing its prompt hasn't started a save yet. */
 const taken = new Map<string, Promise<void>>();
 /** Outstanding provider sends, before the provider tells us what it took. */
@@ -81,17 +84,15 @@ function durableMessages(entries: QueuedMessage[]): QueuedMessage[] {
   return entries.some(entry => isEphemeralConversation(entry.convId)) ? entries.filter(entry => !isEphemeralConversation(entry.convId)) : entries;
 }
 
-function cloneMessages(): QueuedMessage[] {
-  return messages.map(cloneEntry);
-}
-
 /**
  * Apply a mutation, save the queue file and tell listeners. `memoryOnly`: it
  * changes only an ephemeral conversation's entries, which are not in the file
  * (one a restart handed over exists before the file is loaded).
  */
 function mutateAndCommit<T>(mutation: () => T, memoryOnly = false): T {
-  const previous = cloneMessages();
+  // Mutations replace or reorder entries, never edit them in place. Preserve
+  // their identity on rollback so an unrelated pending edit still owns its row.
+  const previous = messages.slice();
   let result: T;
   try {
     result = mutation();
@@ -113,7 +114,13 @@ let pendingSnapshot: Promise<void> | null | undefined;
 
 function saveQueue(): Promise<void> | undefined {
   if (persistenceFailureForTest) throw persistenceFailureForTest;
-  const saving = pendingSnapshot = persistence.saveQueuedMessages(durableMessages(messages));
+  // Other entries can change during a save. Every later snapshot must also
+  // carry the proposed edit until its own write succeeds or is withdrawn.
+  const durable = durableMessages(messages);
+  const saving = pendingSnapshot = persistence.saveQueuedMessages(editing.size ? durable.map(entry => {
+    const edit = editing.get(entry.id);
+    return edit?.before === entry ? edit.after : entry;
+  }) : durable);
   if (saving) void saving.then(
     () => { if (pendingSnapshot === saving) pendingSnapshot = undefined; },
     () => { if (pendingSnapshot === saving) pendingSnapshot = null; },
@@ -195,8 +202,13 @@ export function isSubagentNotificationInFlight(convId: string, notificationId: s
     entry.subagentNotificationId === notificationId && (taken.has(entry.id) || offers?.has(entry.id)));
 }
 
-/** For an entry that is being added: resolves once it is stored or refused. */
-export function queuedMessageSettled(id: string): Promise<void> | undefined { return arriving.get(id)?.catch(() => {}); }
+/** The writer's receipt for an edit whose delivery is still gated. */
+export function queuedMessageEdit(id: string): Promise<void> | undefined { return editing.get(id)?.stored; }
+
+/** For an entry being added or edited: resolves once it is stored or refused. */
+export function queuedMessageSettled(id: string): Promise<void> | undefined {
+  return (arriving.get(id) ?? queuedMessageEdit(id))?.catch(() => {});
+}
 
 function notifyObservers(): void {
   for (const observer of [...observers]) observer();
@@ -219,6 +231,8 @@ export function observeQueuedMessages(observer: () => void, convId?: string, off
 
 /** Refuse stale edits, including a late cancellation after Stop or another turn. */
 export function tryChangeQueuedInput(id: string, change: () => boolean): boolean | Promise<boolean> {
+  const prior = queuedMessageEdit(id);
+  if (prior) return prior.catch(() => {}).then(() => tryChangeQueuedInput(id, change));
   const entry = messages.find(candidate => candidate.id === id);
   if (!entry || taken.has(id)) return false;
   const offers = offersByConversation.get(entry.convId);
@@ -262,11 +276,14 @@ export function listInternalQueuedMessages(): QueuedMessage[] {
   return messages.map(cloneEntry);
 }
 
-/** Stream-relative entries for one conversation, in FIFO order. */
-export function getQueuedMessages(convId: string): QueuedMessage[] {
+/**
+ * Stream-relative entries in FIFO order. An entry being edited still counts
+ * for status, deduplication and handoff, but cannot join a running turn yet.
+ */
+export function getQueuedMessages(convId: string, { forDelivery = false } = {}): QueuedMessage[] {
   if (deliverySuspended.has(convId)) return [];
   return messages
-    .filter(entry => entry.convId === convId && entry.source === "daemon")
+    .filter(entry => entry.convId === convId && entry.source === "daemon" && (!forDelivery || !editing.has(entry.id)))
     .map(cloneEntry);
 }
 
@@ -277,11 +294,11 @@ export function waitsForTurnEnd(entry: Pick<QueuedMessage, "timing">): boolean {
 
 /** Any pending input for this turn can be taken at its next tool boundary. */
 export function hasQueuedNextTurn(convId: string): boolean {
-  return getQueuedMessages(convId).some(entry => !waitsForTurnEnd(entry));
+  return getQueuedMessages(convId, { forDelivery: true }).some(entry => !waitsForTurnEnd(entry));
 }
 
 export function hasQueuedUserSteer(convId: string): boolean {
-  return getQueuedMessages(convId).some(entry => entry.timing === "steer" && !entry.automation);
+  return getQueuedMessages(convId, { forDelivery: true }).some(entry => entry.timing === "steer" && !entry.automation);
 }
 
 export function suspendQueuedMessageDelivery(convId: string): void {
@@ -411,7 +428,7 @@ export function queuedMessageDelivered(id: string, createdAt: number | undefined
 
 /** Force the current in-memory queue snapshot to the durable queue file. */
 export function persistQueuedMessagesSnapshot(): void {
-  void persistence.saveQueuedMessages(durableMessages(messages));
+  void saveQueue();
 }
 
 /** Remove the first ordinary queue entry with matching text. */
@@ -422,6 +439,7 @@ export function removeQueuedMessage(convId: string, text: string): boolean {
 
 /** Hand a ready plain `/queue` entry to its conversation's active turn as a steer. */
 export function steerGlobalIdleQueuedMessage(id: string): boolean {
+  if (editing.has(id)) return false;
   const index = messages.findIndex(entry => entry.id === id && entry.source === "global-idle" && !entry.command);
   if (index === -1) return false;
   const { convId, text, images, createdAt, automation, replyTo } = messages[index];
@@ -443,14 +461,35 @@ export function updateQueuedMessage(
   timing: QueueTiming,
   images?: ImageAttachment[],
 ): boolean {
-  const entry = messages.find(candidate => candidate.id === id);
-  if (!entry) return false;
-  mutateAndCommit(() => {
-    entry.text = text;
-    entry.timing = entry.source === "global-idle" ? "message-end" : timing;
-    if (images?.length) entry.images = images;
-    else delete entry.images;
-  }, isEphemeralConversation(entry.convId));
+  const before = messages.find(candidate => candidate.id === id);
+  if (!before || editing.has(id)) return false;
+  const after: QueuedMessage = { ...before, text, timing: before.source === "global-idle" ? "message-end" : timing };
+  if (images?.length) after.images = images;
+  else delete after.images;
+  const edit: QueueEdit = { before, after };
+  editing.set(id, edit);
+  const finish = (stored: boolean) => {
+    editing.delete(id);
+    const index = messages.indexOf(before);
+    if (index === -1) return; // A simultaneous removal wins.
+    if (stored) messages[index] = after;
+    changed();
+  };
+  let saving: Promise<void> | undefined;
+  try { if (!isEphemeralConversation(before.convId)) saving = saveQueue(); }
+  catch (error) { editing.delete(id); throw error; }
+  if (!saving) finish(true);
+  else {
+    edit.stored = saving.then(() => finish(true), async error => {
+      finish(false);
+      // A snapshot already following this one can still contain the refused
+      // edit. Restore just this entry while keeping other pending changes.
+      if (pendingSnapshot !== null && messages.includes(before)) await saveQueue();
+      throw error;
+    });
+    void edit.stored.catch(() => {});
+    notifyObservers();
+  }
   return true;
 }
 
@@ -475,7 +514,7 @@ export function moveQueuedMessage(id: string, direction: "up" | "down"): boolean
 
 /** Drain ordinary stream-relative entries, optionally by timing. */
 export function drainQueuedMessages(convId: string, timing?: QueueTiming): QueuedMessage[] {
-  const drained = messages.filter(entry => entry.source === "daemon"
+  const drained = messages.filter(entry => entry.source === "daemon" && !editing.has(entry.id)
     && entry.convId === convId
     && (timing === undefined || entry.timing === timing));
   if (drained.length === 0) return [];

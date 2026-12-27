@@ -2029,7 +2029,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   ]);
 
   const dispatchQueuedMessage = async (entry: DurableQueueEntry): Promise<void> => {
-    if (dispatchingQueueIds.has(entry.id) || dispatchingConversationIds.has(entry.convId)) return;
+    if (dispatchingQueueIds.has(entry.id) || dispatchingConversationIds.has(entry.convId) || convStore.queuedMessageEdit(entry.id)) return;
     if (convStore.isQueuedMessageDeliverySuspended(entry.convId)) return;
     if ((queueRetryAfter.get(entry.id) ?? 0) > Date.now()) return;
     dispatchingQueueIds.add(entry.id);
@@ -4369,13 +4369,13 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         let saving: Promise<void> | undefined;
         const ok = existing && await convStore.tryChangeQueuedInput(cmd.queueId, () => {
           if (!convStore.updateQueuedMessage(cmd.queueId, cmd.text, timing, cmd.images)) return false;
-          rememberSentImages(existing.convId, cmd.images);
-          if (timing === "steer" && existing.source === "daemon") convStore.steerActiveTurn(existing.convId);
-          saving = convStore.queuedChangesStored();
+          saving = convStore.queuedMessageEdit(cmd.queueId);
           return true;
         });
         if (ok) {
           await saving;
+          rememberSentImages(existing.convId, cmd.images);
+          if (timing === "steer" && existing.source === "daemon") convStore.steerActiveTurn(existing.convId);
           server.sendTo(client, { type: "ack", reqId: cmd.reqId });
         } else server.sendTo(client, { type: "error", reqId: cmd.reqId,
           message: convStore.getQueuedMessageById(cmd.queueId) ? "This message is being delivered." : `Queued message ${cmd.queueId} not found` });
