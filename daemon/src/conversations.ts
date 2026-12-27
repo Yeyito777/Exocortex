@@ -175,6 +175,44 @@ const conversationCacheLru = new Map<string, true>();
 const conversationCacheFileBytes = new Map<string, number>();
 let conversationCacheTotalFileBytes = 0;
 
+// SQLite's content_bytes counts message content only. A native checkpoint
+// or the provider data of one reply can also hold megabytes of opaque text.
+// Count string lengths in the JSON we already hold, without serializing it
+// again on the main thread. For non-ASCII text this is a lower bound.
+function retainedTextSize(value: unknown): number {
+  if (typeof value === "string") return value.length;
+  if (!value || typeof value !== "object") return 0;
+  if (ArrayBuffer.isView(value)) return value.byteLength;
+  let size = 0;
+  for (const child of Array.isArray(value) ? value : Object.values(value)) size += retainedTextSize(child);
+  return size;
+}
+
+const extraCacheSizes = new WeakMap<StoredMessage[], {
+  length: number; last?: StoredMessage; providerBytes: number;
+  context?: Conversation["activeContext"]; checkpointBytes: number;
+}>();
+
+/** Appends only add new provider data. Edits invalidate the estimate in markDirty. */
+function extraCacheSize({ messages, activeContext }: Conversation): number {
+  let known = extraCacheSizes.get(messages);
+  if (!known || known.length > messages.length || (known.length && messages[known.length - 1] !== known.last)) {
+    known = { length: 0, providerBytes: 0, checkpointBytes: 0 };
+    extraCacheSizes.set(messages, known);
+  }
+  for (let i = known.length; i < messages.length; i++) {
+    const data = messages[i].providerData;
+    if (data) known.providerBytes += retainedTextSize(data);
+  }
+  known.length = messages.length;
+  known.last = messages.at(-1);
+  if (activeContext !== known.context) {
+    known.checkpointBytes = retainedTextSize(activeContext);
+    known.context = activeContext;
+  }
+  return known.providerBytes + known.checkpointBytes;
+}
+
 function cachedFileSize(id: string): number {
   if (isEphemeralConversation(id)) return 0;
   try {
@@ -182,7 +220,8 @@ function cachedFileSize(id: string): number {
     const conv = conversations.get(id);
     const window = conv ? archiveWindow(conv.messages) : null;
     // Charge materialized bodies and the small descriptor, not archive rows.
-    return window ? Math.max(0, bytes - window.archivedBytes) + (window.sparse ? 4096 : window.prefixSequence * 512) : bytes;
+    const content = window ? Math.max(0, bytes - window.archivedBytes) + (window.sparse ? 4096 : window.prefixSequence * 512) : bytes;
+    return content + (conv && persistence.isSqliteConversationStore() ? extraCacheSize(conv) : 0);
   } catch {
     return 0;
   }
@@ -2634,7 +2673,10 @@ export function markDirty(id: string, mode: "auto" | "messages" = "auto"): void 
   invalidateRender(id);
   contextAttributionDirty.delete(id);
   const conv = conversations.get(id);
-  if (conv) countedMessages.delete(conv.messages);
+  if (conv) {
+    countedMessages.delete(conv.messages);
+    extraCacheSizes.delete(conv.messages);
+  }
   if (mode === "messages") messageContentDirty.add(id);
   dirty.add(id);
 }

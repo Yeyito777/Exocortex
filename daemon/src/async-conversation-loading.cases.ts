@@ -38,6 +38,42 @@ test("startup repairs duplicate sort orders without loading the conversations", 
   expect(convStore.loadFromDisk().deduplicatedSortOrders).toBe(0);
 });
 
+test("native checkpoints and appended provider data count toward the resident cache limit", async () => {
+  const checkpoint = seed();
+  const chat = persistence.load(checkpoint)!;
+  const opaque = "x".repeat(16_384);
+  chat.activeContext = {
+    ...chat.activeContext!,
+    messages: [{ role: "assistant", content: [], providerData: { openai: { compactionItems: [{ encryptedContent: opaque }] } } }],
+  };
+  persistence.save(chat);
+  persistence.settleSaves();
+  const cache = convStore.conversationCacheInternalsForTest;
+  cache.evictClean();
+  const other = "cache-reasoning";
+  ids.push(other);
+  try {
+    const loaded = (await convStore.getAsync(checkpoint))!;
+    expect(archiveWindow(loaded.messages)?.sparse).toBeDefined();
+    const tail = convStore.create(other, "openai", "gpt-6.1-sol");
+    convStore.appendMessages(other, [{
+      role: "assistant", content: "answer", metadata: null,
+      providerData: { openai: { reasoningItems: [{ id: "item", encryptedContent: opaque, summaries: [] }] } },
+    }]);
+    persistence.settleSaves();
+    cache.setLimits({ maxEntries: 8, maxFileBytes: 24_576 });
+    expect(cache.snapshot().ids).toEqual([other]);
+    expect(cache.snapshot().fileBytes).toBeGreaterThanOrEqual(opaque.length);
+    delete tail.messages.at(-1)!.providerData;
+    convStore.markDirty(other, "messages");
+    convStore.flush(other);
+    persistence.settleSaves();
+    expect(cache.snapshot().fileBytes).toBeLessThan(opaque.length);
+    expect((await convStore.getAsync(checkpoint))!.activeContext).toEqual(chat.activeContext);
+    expect(cache.snapshot().ids).toEqual([other, checkpoint]);
+  } finally { cache.resetLimits(); }
+});
+
 test("a chat's unread changes leave other rows alone and resume in marking order", async () => {
   const a = "unread-a", b = "unread-b", c = "unread-c";
   for (const id of [a, b, c]) {
