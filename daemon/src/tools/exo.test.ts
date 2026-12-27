@@ -712,6 +712,9 @@ describe("minimal native exo", () => {
     });
   });
 
+  test("abort survives slow and refused writes", () =>
+    runSqliteCases(join(import.meta.dir, "exo-abort.cases.ts"), 6, { stores: ["writer"] }), 60_000);
+
   test("abort targets exactly one conversation and rejects self/missing targets", async () => {
     const h = harness();
     const p = parent();

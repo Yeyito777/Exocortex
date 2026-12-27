@@ -1,11 +1,14 @@
 /** Native delegation only. Administration uses the daemon's JSON-lines IPC. */
 import { latestClaudeModel, latestSizeModel } from "./delegation-models";
 import { hasConfiguredCredentials } from "./auth";
-import { listDeferredChronoSleeps } from "./chrono-service";
+import { chronoSaved, listDeferredChronoSleeps } from "./chrono-service";
+import { diskSettled } from "./disk-queue";
+import { liveTurnsPath } from "./restart-markers";
+import { refreshRestartRecoverableJobs } from "./streaming";
 import { cancelSuspendedTurn } from "./suspended-turns";
 import {
   acknowledgeSubagentNotification, cancelRunningSubagentNotifications, listPendingSubagentNotifications, markSubagentNotificationsAsked,
-  canFinishSubagentAdmission, markSubagentNotificationsReported, prepareSubagentReport, runningSubagentNotification, runningSubagentNotificationId,
+  canFinishSubagentAdmission, markSubagentNotificationsReported, pendingSubagentNotificationsStored, prepareSubagentReport, runningSubagentNotification, runningSubagentNotificationId,
 } from "./subagent-notifications";
 import { agentMessageHeader } from "@exocortex/shared/messages";
 import { isRealUserMessage } from "./messages";
@@ -181,6 +184,9 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
   const track = (parentId: string, childId: string, active: boolean, details?: { title: string; startedAt: number }) => {
     if (setSubagentActive(parentId, childId, active, details)) broadcastConversationUpdated(server, parentId);
   };
+  // A second abort can arrive before the first cancellation is stored, or
+  // after its write failed. In both cases the sleeper is already gone in memory.
+  let unsavedSleepStop: symbol | undefined;
   /**
    * Stop a conversation's turn (live or suspended) and pause an active goal.
    * Automated input already queued for it (a parent's message, a
@@ -194,7 +200,10 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
     for (const record of cancelRunningSubagentNotifications(convId)) {
       if (record.state === "held" && record.trackAsSubagent) track(record.parentConvId, convId, false);
     }
-    const automated = convStore.getQueuedMessages(convId).filter(entry => entry.automation).map(entry => entry.id);
+    // Delivery can be suspended during an unwind. Those entries still exist on disk.
+    const automated = convStore.listInternalQueuedMessages()
+      .filter(entry => entry.convId === convId && entry.source === "daemon" && entry.automation)
+      .map(entry => entry.id);
     if (automated.length > 0) convStore.removeQueuedMessagesById(automated);
     // Results of its own subagents that were ready but not yet delivered.
     for (const record of listPendingSubagentNotifications({ state: "ready" })) {
@@ -215,6 +224,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
     }
     // A turn suspended in a long chrono sleep/wait has no job to abort.
     const endedSuspended = cancelSuspendedTurn(server, convId);
+    if (endedSuspended) unsavedSleepStop = Symbol();
     controller?.abort();
     return controller || admitting || endedSuspended ? "aborted" : pausing ? "paused" : "idle";
   };
@@ -568,6 +578,19 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
           const descendants = activeSubagentDescendants(convId);
           for (const descendant of [...descendants].reverse()) abortConversation(descendant);
           const status = abortConversation(convId);
+          const sleepStop = unsavedSleepStop;
+          // Signal the whole tree before waiting. A successful abort must not
+          // leave any of its queued work, reports or sleepers to start it again.
+          try {
+            await Promise.all([
+              convStore.queuedChangesStored(), pendingSubagentNotificationsStored(),
+              diskSettled(liveTurnsPath(), refreshRestartRecoverableJobs),
+              sleepStop && chronoSaved({ retryFailed: true }),
+            ]);
+            if (sleepStop === unsavedSleepStop) unsavedSleepStop = undefined;
+          } catch (error) {
+            throw new Error(`Stop requested, but could not save it for restart: ${error instanceof Error ? error.message : String(error)}`);
+          }
           return result({
             conversation_id: convId, status,
             ...(descendants.length > 0 ? { aborted_subagents: descendants } : {}),

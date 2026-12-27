@@ -804,10 +804,12 @@ test.each(["another task", "another question", "no change", "refused"])("a repor
   try {
     const disk = await stopDisk(path);
     const report = exo.execute({ message: { conversation: "parent", text: "first answer" } }, child);
+    let stopping: ReturnType<typeof exo.execute> | undefined;
     try {
       await until(() => convStore.getQueuedMessages(id).length === 1, "the report waiting for storage");
       if (change === "another task") {
-        expect((await exo.execute({ abort: child }, id)).isError).toBe(false);
+        stopping = exo.execute({ abort: child }, id);
+        await until(() => convStore.getActiveJob(child)?.signal.aborted === true, "stop of the first task");
         convStore.clearActiveJob(child);
         runtime.begin({ convId: id }, child, "replacement", ++clock, 1);
         convStore.setActiveJob(child, new AbortController(), ++clock);
@@ -817,6 +819,7 @@ test.each(["another task", "another question", "no change", "refused"])("a repor
     } finally {
       disk.release();
     }
+    if (stopping) expect((await stopping).isError).toBe(false);
     expect((await report).isError).toBe(change === "refused");
     convStore.clearActiveJob(child);
     runtime.complete(child, { ok: true, blocks: [{ type: "text", text: "later answer" }] });

@@ -230,6 +230,10 @@ function save(): void {
   });
 }
 
+export function pendingSubagentNotificationsStored(): Promise<void> {
+  return diskSettled(pendingSubagentNotificationsPath(), save);
+}
+
 export function listPendingSubagentNotifications(
   options: { childConvId?: string; state?: PendingSubagentNotification["state"] } = {},
 ): PendingSubagentNotification[] {

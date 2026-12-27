@@ -135,14 +135,19 @@ export function appendFileSoon(
   run(path, queue);
 }
 
-/** Everything asked for so far, on this path or all, is in its file. Throws the path's last error. */
-export async function diskSettled(path?: string): Promise<void> {
+/**
+ * Everything asked for so far, on this path or all, is in its file. Throws the path's last error.
+ * A repeated command may have nothing left to change in memory after a failed
+ * save. It can reissue its current snapshot here, only for a prior failure.
+ */
+export async function diskSettled(path?: string, retryFailed?: () => void): Promise<void> {
   if (path === undefined) {
     while ([...queues.values()].some(queue => queue.running)) await Promise.all([...queues.values()].map(queue => queue.running));
     return;
   }
   const queue = queues.get(path);
   if (!queue) return;
+  if (!queue.running && queue.error) retryFailed?.();
   while (queue.running) await queue.running;
   if (queue.error) throw queue.error;
 }

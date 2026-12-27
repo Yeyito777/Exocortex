@@ -210,8 +210,8 @@ function persist(): void {
 }
 
 /** Resolves once every change so far is saved, rejects when it could not be. Await it before telling anyone a wake is scheduled. */
-export function chronoSaved(): Promise<void> {
-  return diskSettled(statePath());
+export function chronoSaved({ retryFailed = false } = {}): Promise<void> {
+  return diskSettled(statePath(), retryFailed ? persist : undefined);
 }
 
 /** Earliest time the timer may fire again after a failed processing pass. */

@@ -202,8 +202,12 @@ export function setRestartRecoverableJobsListener(listener: ((convIds: string[])
   restartRecoverableJobsListener = listener;
 }
 
+export function refreshRestartRecoverableJobs(): void {
+  restartRecoverableJobsListener?.([...restartRecoverableJobs]);
+}
+
 function noteRestartRecoverableJobs(changed: boolean): void {
-  if (changed) restartRecoverableJobsListener?.([...restartRecoverableJobs]);
+  if (changed) refreshRestartRecoverableJobs();
 }
 
 export function setActiveJob(
