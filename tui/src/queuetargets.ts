@@ -7,16 +7,6 @@ import { folderById } from "./sidebar/state";
 
 const FOLDER_ICON = "📁";
 
-export interface QueueTargetCandidate {
-  type: "conversation" | "folder";
-  id: string;
-  label: string;
-  completionName: string;
-  aliases: string[];
-  desc: string;
-  waitTarget: QueueWaitTarget;
-}
-
 function nonEmptyLabel(value: string | null | undefined, fallback: string): string {
   const trimmed = value?.trim();
   return trimmed ? trimmed : fallback;
@@ -50,22 +40,26 @@ function conversationLocation(state: RenderState, folderId: string | null | unde
 
 type TargetFilter = (form: string) => boolean;
 
-function conversationCandidates(state: RenderState, keep?: TargetFilter): QueueTargetCandidate[] {
+function newestConversationFirst(a: ConversationSummary, b: ConversationSummary): number {
+  return b.updatedAt - a.updatedAt || b.createdAt - a.createdAt || a.id.localeCompare(b.id);
+}
+
+function compareFolders(a: FolderSummary, b: FolderSummary): number {
+  return a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
+}
+
+function conversationCandidates(state: RenderState, keep?: TargetFilter): CompletionItem[] {
   const conversations = keep
     ? state.sidebar.conversations.filter(conv => keep(conversationTitle(conv)) || keep(conv.id.trim()))
     : [...state.sidebar.conversations];
   return conversations
-    .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt || a.id.localeCompare(b.id))
+    .sort(newestConversationFirst)
     .map((conv) => {
       const title = conversationTitle(conv);
       return {
-        type: "conversation" as const,
-        id: conv.id,
-        label: title,
-        completionName: title,
-        aliases: uniqueStrings([title, conv.id]),
+        name: title,
         desc: `in ${conversationLocation(state, conv.folderId)}`,
-        waitTarget: { type: "conversation" as const, convId: conv.id, label: title },
+        aliases: uniqueStrings([title, conv.id]),
       };
     });
 }
@@ -87,10 +81,10 @@ function folderConversationCounts({ sidebar }: RenderState): Map<string, number>
   return totals;
 }
 
-function folderCandidates(state: RenderState, keep?: TargetFilter): QueueTargetCandidate[] {
+function folderCandidates(state: RenderState, keep?: TargetFilter): CompletionItem[] {
   let counts: Map<string, number> | undefined;
   return [...state.sidebar.folders]
-    .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
+    .sort(compareFolders)
     .flatMap((folder) => {
       const label = folderLabel(state, folder);
       const completionName = `${FOLDER_ICON} ${label}`;
@@ -98,64 +92,59 @@ function folderCandidates(state: RenderState, keep?: TargetFilter): QueueTargetC
       counts ??= folderConversationCounts(state);
       const childCount = counts.get(folder.id) ?? 0;
       return {
-        type: "folder" as const,
-        id: folder.id,
-        label,
-        completionName,
-        aliases: uniqueStrings([label, folder.name, folder.id]),
+        name: completionName,
         desc: `${childCount} conversation${childCount === 1 ? "" : "s"}`,
-        waitTarget: { type: "folder" as const, folderId: folder.id, label },
+        aliases: uniqueStrings([label, folder.name, folder.id]),
       };
     });
 }
 
 /** Filter before sorting conversations, resolving locations and counting each folder's children. */
-export function queueTargetCandidates(state: RenderState, keep?: TargetFilter): QueueTargetCandidate[] {
+export function queueTargetCompletionItems(state: RenderState, keep?: TargetFilter): CompletionItem[] {
   // Conversations intentionally come first, newest to oldest.  Duplicate titles
   // are common, so both autocomplete and name resolution prefer the freshest
   // matching conversation unless the user explicitly selects/types the folder icon.
   return [...conversationCandidates(state, keep), ...folderCandidates(state, keep)];
 }
 
-export function queueTargetCompletionItems(state: RenderState, keep?: TargetFilter): CompletionItem[] {
-  return queueTargetCandidates(state, keep).map((candidate) => ({
-    name: candidate.completionName,
-    desc: candidate.desc,
-    aliases: candidate.aliases,
-  }));
-}
-
 function isBoundary(text: string, index: number): boolean {
   return index >= text.length || /\s/.test(text[index]);
 }
 
-function candidateForms(candidate: QueueTargetCandidate): string[] {
-  return uniqueStrings([candidate.completionName, candidate.label, ...candidate.aliases])
-    .sort((a, b) => b.length - a.length);
-}
-
-interface PrefixMatch {
-  target: QueueWaitTarget;
-  length: number;
-  candidateIndex: number;
-}
-
-function bestQueueTargetPrefixMatch(state: RenderState, text: string): PrefixMatch | null {
+/** Resolve a typed target on every prompt paint. Keep the popup's tie order
+ * without sorting matches, looking up their locations or counting children. */
+function bestQueueTargetPrefixMatch(state: RenderState, text: string): { target: QueueWaitTarget; length: number } | null {
   const lower = text.toLowerCase();
-  const matches: PrefixMatch[] = [];
-  const candidates = queueTargetCandidates(state, form => lower.startsWith(form.toLowerCase()) && isBoundary(text, form.length));
-  for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
-    const candidate = candidates[candidateIndex];
-    for (const form of candidateForms(candidate)) {
-      if (!lower.startsWith(form.toLowerCase())) continue;
-      if (!isBoundary(text, form.length)) continue;
-      matches.push({ target: candidate.waitTarget, length: form.length, candidateIndex });
-      break;
+  const matches = (form: string) => form.length > 0 && form.length <= lower.length
+    && isBoundary(text, form.length) && lower.startsWith(form.toLowerCase());
+  let length = 0;
+  let conversation: ConversationSummary | undefined;
+  for (const conv of state.sidebar.conversations) {
+    const title = conversationTitle(conv);
+    const id = conv.id.trim();
+    let size = matches(title) ? title.length : 0;
+    // As in uniqueStrings, an ID identical to the title after case folding
+    // is one form even if lowercasing changes its length.
+    if (id.length > size && matches(id) && id.toLowerCase() !== title.toLowerCase()) size = id.length;
+    if (size && (size > length || (size === length && conversation && newestConversationFirst(conv, conversation) < 0))) {
+      conversation = conv;
+      length = size;
     }
   }
-  if (matches.length === 0) return null;
-  matches.sort((a, b) => b.length - a.length || a.candidateIndex - b.candidateIndex);
-  return matches[0];
+  let folder: FolderSummary | undefined;
+  for (const item of state.sidebar.folders) {
+    const label = folderLabel(state, item);
+    for (const form of uniqueStrings([`${FOLDER_ICON} ${label}`, label, item.name, item.id])) {
+      if (!matches(form)) continue;
+      if (form.length > length || (form.length === length && folder && compareFolders(item, folder) < 0)) {
+        folder = item;
+        length = form.length;
+      }
+    }
+  }
+  if (folder) return { target: { type: "folder", folderId: folder.id, label: folderLabel(state, folder) }, length };
+  if (conversation) return { target: { type: "conversation", convId: conversation.id, label: conversationTitle(conversation) }, length };
+  return null;
 }
 
 export interface QueueTargetAtMatch {

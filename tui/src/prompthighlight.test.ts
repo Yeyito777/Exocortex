@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import type { ConversationSummary, FolderSummary, ProviderInfo } from "./messages";
 import { clearPreferredProvider } from "./preferences";
 import { highlightPromptInput } from "./prompthighlight";
+import { matchQueueTargetAfterCommand } from "./queuetargets";
 import { createInitialState } from "./state";
 import { theme } from "./theme";
 
@@ -161,6 +162,25 @@ describe("prompt highlighting", () => {
       `${theme.command}/queue Build logs${theme.reset} read these ${theme.command}/fast on${theme.reset}`,
     ]);
     expect(reads).toBe(0);
+  });
+
+  test("resolving duplicate /queue titles and longer folder names skips popup descriptions", () => {
+    const state = createInitialState();
+    let folderReads = 0;
+    state.sidebar.conversations = Array.from({ length: 200 }, (_, i) => ({
+      ...conversation(String(i), "Build", { updatedAt: i % 127 }),
+      get folderId() { folderReads++; return "folder"; },
+    }));
+    state.sidebar.folders = [folder("folder", "Build"), folder("logs", "Build logs")];
+    const resolve = (text: string) => matchQueueTargetAfterCommand(state, "/queue " + text, 6);
+    expect(resolve("Build reply")).toEqual({
+      target: { type: "conversation", convId: "126", label: "Build" }, end: 12,
+    });
+    expect(resolve("Build logs reply")).toEqual({
+      target: { type: "folder", folderId: "logs", label: "Build logs" }, end: 17,
+    });
+    expect(resolve("📁 Build reply")?.target).toEqual({ type: "folder", folderId: "folder", label: "Build" });
+    expect(folderReads).toBe(0);
   });
 
   test("highlights /queue folder targets selected with the folder icon", () => {
