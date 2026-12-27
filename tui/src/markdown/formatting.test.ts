@@ -1,8 +1,23 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import * as links from "../links";
 import { formatMarkdown, formatMarkdownChunksWithLinks, stripMarkdown } from "./formatting";
 import { inlineLinkAt } from "../links";
 
 describe("markdown inline code formatting", () => {
+  test("a long unmatched run uses its longest matching suffix without retrying each tick", () => {
+    const ticks = "`".repeat(4096);
+    const lookup = spyOn(links, "inlineLinkAt");
+    try {
+      const source = "**literal " + ticks + "a`b`` end**";
+      const expected = "literal " + ticks.slice(2) + "a`b end";
+      expect(formatMarkdown(source, "X").plain).toBe(expected);
+      expect(lookup.mock.calls.length).toBeLessThan(10);
+      expect(stripMarkdown("before " + ticks + " after")).toBe("before " + ticks + " after");
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
   test("supports triple-backtick inline code spans without mangling content", () => {
     const input = "foo ```js bar ``` baz";
 

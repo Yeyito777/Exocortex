@@ -80,9 +80,9 @@ function findClosingInRange(src: string, from: number, marker: string, end: numb
   let i = from;
   while (i < end) {
     if (src[i] === '`') {
-      const ticks = countRun(src, i, '`');
-      const codeEnd = findCodeSpanCloseInRange(src, i + ticks, ticks, end);
-      if (codeEnd >= 0) { i = codeEnd + ticks; continue; }
+      const span = codeSpanAt(src, i, end);
+      i = span.close < 0 ? span.from : span.close + span.ticks;
+      continue;
     }
     if (i > from && i + marker.length <= end && src.startsWith(marker, i)) return i;
     i++;
@@ -90,19 +90,23 @@ function findClosingInRange(src: string, from: number, marker: string, end: numb
   return -1;
 }
 
-function findCodeSpanCloseInRange(src: string, from: number, ticks: number, end: number): number {
-  if (ticks < 1 || from >= end) return -1;
-  let i = from;
-  while (i < end) {
-    if (src[i] !== '`') {
-      i++;
-      continue;
-    }
+// If the full run doesn't close, the scanner treats its first tick as
+// literal and tries again. Find the longest suffix that closes in one pass.
+function codeSpanAt(src: string, start: number, end: number) {
+  const length = countRun(src, start, '`');
+  const from = start + length;
+  let ticks = 0;
+  let close = -1;
+  for (let i = src.indexOf('`', from); i >= 0 && i < end;) {
     const closeTicks = countRun(src, i, '`');
-    if (closeTicks === ticks && i > from && i + closeTicks <= end) return i;
-    i += closeTicks;
+    if (closeTicks <= length && closeTicks > ticks && i + closeTicks <= end) {
+      ticks = closeTicks;
+      close = i;
+      if (ticks === length) break;
+    }
+    i = src.indexOf('`', i + closeTicks);
   }
-  return -1;
+  return { from, ticks, close };
 }
 
 /** Emit a run per visual row, skipping separators used only for parsing. */
@@ -177,17 +181,19 @@ function scanStyledTokens(
     }
 
     // Try inline code spans with 1+ backticks (leaf node — content not recursed)
+    let searchFrom = i + 1;
     if (src[i] === '`') {
-      const ticks = countRun(src, i, '`');
-      const close = findCodeSpanCloseInRange(src, i + ticks, ticks, end);
+      const { from, ticks, close } = codeSpanAt(src, i, end);
       if (close >= 0) {
-        emitText(src, i + ticks, close, owner, withStyle(style, { code: true }), out);
+        if (i < from - ticks) emitText(src, i, from - ticks, owner, style, out);
+        emitText(src, from, close, owner, withStyle(style, { code: true }), out);
         i = close + ticks;
         continue;
       }
+      searchFrom = from;
     }
 
-    opener.lastIndex = i + 1;
+    opener.lastIndex = searchFrom;
     const next = Math.min(end, opener.exec(src)?.index ?? end);
     emitText(src, i, next, owner, style, out);
     i = next;
