@@ -1312,6 +1312,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       return turn;
     },
     beginParentNotification: notificationRuntime.begin,
+    recordStreamStop: convId => acceptStreamStop({ type: "abort", convId, reason: "user" }),
     completeParentNotification: notificationRuntime.complete,
     retargetNotifications: notificationRuntime.retarget,
     cannotStart: (provider) => {

@@ -47,6 +47,8 @@ export interface ExocortexToolRuntimeDependencies {
     asked?: boolean): unknown;
   /** Point a reparented child's unsent notices at its new parent (subagent-notifications retarget). */
   retargetNotifications?(childConvId: string, fromParentId: string, toParentId: string, subagentMaxDepth: number | null): number;
+  /** Retract a prepared replay or stop an adopted session while its handoff is still identifiable. */
+  recordStreamStop?(convId: string): void;
   completeParentNotification?(childConvId: string, outcome: AssistantTurnOutcome): void;
   notifyParent?(parentConvId: string, childConvId: string, task: string, outcome: AssistantTurnOutcome): void;
   cannotStart?(provider: ProviderId): string | null;
@@ -199,6 +201,9 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
       if (record.parentConvId === convId) acknowledgeSubagentNotification(record.id);
     }
     const controller = convStore.getActiveJob(convId);
+    const admitting = convStore.isStreamHandoffActive(convId);
+    // Drop reports first. A parent's own Stop must not produce a stopped notice.
+    deps.recordStreamStop?.(convId);
     if (!controller) convStore.clearStreamHandoff(convId);
     const pausing = convStore.getIndexedSummary(convId)?.goal?.status === "active";
     if (pausing) {
@@ -211,7 +216,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
     // A turn suspended in a long chrono sleep/wait has no job to abort.
     const endedSuspended = cancelSuspendedTurn(server, convId);
     controller?.abort();
-    return controller || endedSuspended ? "aborted" : pausing ? "paused" : "idle";
+    return controller || admitting || endedSuspended ? "aborted" : pausing ? "paused" : "idle";
   };
   /** Queue an automated note from `senderId`; a busy receiver takes it at its next tool boundary. */
   const queueNote = async (convId: string, text: string, senderId: string) => {

@@ -491,6 +491,16 @@ for (const interrupted of [false, true]) {
   });
 }
 
+function holdColdLoad(child: string) {
+  const gate = Promise.withResolvers<void>();
+  const get = convStore.getAsync;
+  const load = spyOn(convStore, "getAsync").mockImplementation(async id => {
+    if (id === child) await gate.promise;
+    return get(id);
+  });
+  return { gate, load };
+}
+
 for (const [origin, successor] of [
   ["boot recovery", "sleeping task"], ["detached send", "owner turn"], ["parent message", "task"],
   ["parent message", "held report"], ["parent message", "none"],
@@ -500,12 +510,7 @@ for (const [origin, successor] of [
     const server = { broadcast() {}, sendTo() {}, sendToSubscribers() {} } as never;
     const handle = createHandler(server);
     const exo = getExocortexToolRuntime(server)!;
-    const gate = Promise.withResolvers<void>();
-    const get = convStore.getAsync;
-    const load = spyOn(convStore, "getAsync").mockImplementation(async id => {
-      if (id === child) await gate.promise;
-      return get(id);
-    });
+    const { gate, load } = holdColdLoad(child);
     const credentials = spyOn(auth, "hasConfiguredCredentials").mockReturnValue(true);
     const send = spyOn(orchestrator, "orchestrateSendMessage");
     try {
@@ -555,3 +560,67 @@ for (const [origin, successor] of [
     }
   });
 }
+
+test("exo abort closes the adopted process during cold child recovery", async () => {
+  const parent = crypto.randomUUID(), child = crypto.randomUUID();
+  const server = { broadcast() {}, sendToSubscribers() {} } as never;
+  const handle = createHandler(server);
+  const { gate, load } = holdColdLoad(child);
+  const stopped = mock(() => {});
+  const session = spyOn(claude, "getClaudeCodeSession").mockReturnValue({ close: stopped } as unknown as claude.ClaudeCodeSession);
+  const replay = spyOn(orchestrator, "orchestrateReplayConversation");
+  try {
+    for (const id of [parent, child]) convStore.create(id, "openai", "gpt-5.5", "fixture");
+    writeInterruptedTurns(new Map([[child, { turnId: "adopted" }]]));
+    expect(recoverInterruptedStreams(server, [child])).toEqual([child]);
+    expect(convStore.isStreamHandoffActive(child)).toBe(true);
+    const result = await getExocortexToolRuntime(server)!.execute({ abort: child }, parent);
+    expect(stopped).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(result.output).status).toBe("aborted");
+    expect(convStore.isStreaming(child)).toBe(false);
+    gate.resolve();
+    expect((await replay.mock.results[0].value as orchestrator.AssistantTurnOutcome).error).toBe("Turn handoff cancelled.");
+  } finally {
+    convStore.clearStreamHandoff(child);
+    gate.resolve();
+    session.mockRestore();
+    replay.mockRestore();
+    load.mockRestore();
+    await handle.stop();
+    clearInterruptedStreamIds();
+    for (const id of [child, parent]) convStore.remove(id);
+  }
+});
+
+test("exo abort of a child and its descendants retracts prepared restarts without a stopped notice", async () => {
+  const parent = crypto.randomUUID(), child = crypto.randomUUID(), grandchild = crypto.randomUUID(), unrelated = crypto.randomUUID();
+  const server = { broadcast() {}, sendToSubscribers() {} } as never;
+  const handle = createHandler(server);
+  try {
+    for (const id of [parent, child, grandchild, unrelated]) convStore.create(id, "openai", "gpt-5.5", "fixture");
+    for (const [from, to] of [[parent, child], [child, grandchild]]) {
+      beginPendingSubagentNotification({ convId: from }, to, "task", 100, 1);
+      setSubagentActive(from, to, true, { title: "task", startedAt: 100 });
+    }
+    for (const id of [child, grandchild, unrelated]) convStore.setActiveJob(id, new AbortController(), 100);
+    beginDaemonShutdown("restart");
+    await prepareCatchableShutdownForReplay(0);
+    expect(readInterruptedStreamIds().sort()).toEqual([child, grandchild, unrelated].sort());
+    const result = await getExocortexToolRuntime(server)!.execute({ abort: child }, parent);
+    expect(JSON.parse(result.output)).toMatchObject({ status: "aborted", aborted_subagents: [grandchild] });
+    expect(readInterruptedStreamIds()).toEqual([unrelated]);
+    expect(reloadPendingSubagentNotifications()).toEqual([]);
+    expect((await prepareCatchableShutdownForReplay(0)).convIds).toEqual([unrelated]);
+  } finally {
+    resetDaemonShutdownModeForTest();
+    setSubagentActive(parent, child, false);
+    setSubagentActive(child, grandchild, false);
+    await handle.stop();
+    resetPendingSubagentNotificationsForTest();
+    clearInterruptedStreamIds();
+    for (const id of [grandchild, child, parent, unrelated]) {
+      convStore.clearActiveJob(id);
+      convStore.remove(id);
+    }
+  }
+});
