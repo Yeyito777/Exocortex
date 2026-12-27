@@ -3,6 +3,8 @@ import { appendMessages, backgroundActiveTool, clearActiveToolBackgrounder, clea
 import { conversationCacheInternalsForTest, flushAll, getAsync, getCached, saved } from "./conversations";
 import { archiveWindow } from "./conversation-window";
 import * as loader from "./conversation-loader";
+import * as convStore from "./conversations";
+import { createDetachedTurnError } from "./abort";
 import { isSqliteConversationStore, latestArchivedToolBlock, load as loadPersisted } from "./persistence";
 import { withoutChatId } from "./chat-id-test-helpers";
 import { orchestrateCompactConversation, orchestrateGoalCycle, orchestrateReplayConversation, orchestrateSendMessage, type OrchestrationCallbacks } from "./orchestrator";
@@ -884,6 +886,41 @@ describe("instant steering", () => {
       }
     });
   }
+
+  test("a provider detaching during a queued prompt write cannot roll back the saved prefix", async () => {
+    const convId = id("detach-during-receipt");
+    create(convId, "anthropic", "claude-opus-5-5");
+    let receipt: Promise<unknown> | undefined;
+    const fakeStream: typeof streamMessage = async (_provider, _messages, _model, stream, options) => {
+      await pushQueuedMessage(convId, "accepted", "next-turn", undefined, undefined, undefined, "detached");
+      const writing = Promise.withResolvers<void>();
+      const original = saved;
+      const save = spyOn(convStore, "saved").mockImplementationOnce(async id => {
+        writing.resolve();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        return original(id);
+      });
+      try {
+        receipt = stream.onQueuedInput!(options!.queuedInput!.pending());
+        await Promise.race([writing.promise, receipt]);
+      } finally { save.mockRestore(); }
+      // The relay detaches immediately and the pending write completes later.
+      beginDaemonShutdown("restart");
+      getActiveJob(convId)!.abort("daemon-restart");
+      throw createDetachedTurnError();
+    };
+    try {
+      const outcome = await orchestrateSendMessage(server() as never, null, undefined, convId, "start", Date.now(), callbacks(fakeStream));
+      expect(outcome.daemonRestart).toBe(true);
+      const history = loadPersisted(convId)!.messages;
+      expect(history.flatMap(row => row.metadata?.queueEntryId ?? [])).toEqual(["detached"]);
+      expect(history.map(row => row.role)).toEqual(["user", "user", "system"]);
+      expect(getQueuedMessages(convId)).toEqual([]);
+    } finally {
+      resetDaemonShutdownModeForTest();
+      await receipt;
+    }
+  });
 
   test("a failed hash lookup releases the whole batch for another provider receipt", async () => {
     const convId = id("provider-input-retry");

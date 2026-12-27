@@ -437,6 +437,9 @@ export async function runAgentLoop(
         for (const message of messages) diagnosticsSubmittedMessages.add(message);
         break;
       } catch (error) {
+        // A relay can detach during a queued prompt write. Let its receipt
+        // update the recovery snapshot before the caller salvages this turn.
+        if (applyingInput) await applyingInput;
         if (isStreamPreemptedError(error) && !options.signal?.aborted) break;
         if (roundEmittedOutput || retriedAfterContextError || !callbacks.compactContext || !isContextWindowError(error)) throw error;
         retriedAfterContextError = true;
