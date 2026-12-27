@@ -39,6 +39,20 @@ describe("prompt j/k move by display rows", () => {
   // One logical line wrapped into three 10-column rows.
   const wrapped = "0123456789abcdefghijKLMNOPQRST";
 
+  test.each(["👍🏽", "👩‍💻"])("a wrapped row never starts on part of %s", glyph => {
+    const state = prompt("aaa" + glyph + "x", 0, "normal", 5);
+    const view = getInputLines(state.inputBuffer, 0, 5, 3, 0, state);
+    expect(view.lines).toEqual(["aaa", glyph + "x"]);
+    keys(state, "jx");
+    expect(state.inputBuffer).toBe("aaax");
+  });
+
+  test("j skips the rest of a cluster wider than a row", () => {
+    const state = prompt("👩‍💻x", 0, "normal", 2);
+    keys(state, "jx");
+    expect(state.inputBuffer).toBe("👩‍💻");
+  });
+
   test("k and j step through a wrapped line's rows, keeping the column", () => {
     const state = prompt(wrapped, 25, "normal", 10);
     keys(state, "k");

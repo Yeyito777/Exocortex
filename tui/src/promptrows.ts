@@ -1,7 +1,7 @@
 /** Shared hard wrap and cursor placement for the chat and instruction editors. */
 import { chatOffset, projectPrompt } from "./chatrefs";
 import type { RenderState } from "./state";
-import { nextGraphemeEnd, previousGraphemeStart } from "./graphemes";
+import { graphemeStartAtOrAfter, nextGraphemeEnd, previousGraphemeStart } from "./graphemes";
 import { sliceByWidthFrom, termWidth } from "./textwidth";
 import { SIDEBAR_WIDTH } from "./sidebar/layout";
 
@@ -79,7 +79,17 @@ export function moveCursorVerticalByRows(
   if (pos >= row.end && row.end > row.start && (continues || normalMode)) {
     pos = previousGraphemeStart(buffer, row.end);
   }
-  return { cursor: pos, curswant: desiredCol, moved: true };
+  // On a terminal narrower than a single cluster, a continuation can
+  // consist of only part of it. Never give an edit that interior offset.
+  const start = graphemeStartAtOrAfter(buffer, pos);
+  if (direction > 0 && (pos < row.start || start < pos)) {
+    pos = nextGraphemeEnd(buffer, start);
+    if (normalMode && buffer[pos] === "\n") pos++;
+    if (normalMode && pos === buffer.length && buffer[pos - 1] !== "\n") pos = start;
+  } else {
+    pos = start;
+  }
+  return { cursor: pos, curswant: desiredCol, moved: pos !== cursor };
 }
 
 /**
@@ -132,9 +142,21 @@ export function promptDisplayRows(buffer: string, maxWidth: number): PromptRow[]
 function wrapPromptRows(buffer: string, maxWidth: number, lineStart: number, rows: PromptRow[], limit = buffer.length): PromptRow[] {
   for (const line of buffer.slice(lineStart, limit).split("\n")) {
     let rel = 0;
+    let splitUntil = 0;
     do {
       const [chunkEnd] = sliceByWidthFrom(line, rel, maxWidth);
-      const end = chunkEnd > rel || line.length === 0 ? chunkEnd : nextGraphemeEnd(line, rel);
+      let end = chunkEnd > rel || line.length === 0 ? chunkEnd : nextGraphemeEnd(line, rel);
+      // A terminal can count a modifier or the second half of a ZWJ
+      // emoji as another glyph. Wrap the whole cluster onto the next
+      // row when possible. Split only clusters wider than a full row.
+      // sliceByWidthFrom already pairs flags. Seeking inside a long
+      // run of regional indicators recounts it from the start each time.
+      const next = line.codePointAt(end);
+      if (end >= splitUntil && next !== undefined && (next < 0x1f1e6 || next > 0x1f1ff)) {
+        const start = graphemeStartAtOrAfter(line, end);
+        if (start > rel) end = start;
+        else splitUntil = nextGraphemeEnd(line, end);
+      }
       rows.push({ start: lineStart + rel, end: lineStart + end });
       rel = end;
     } while (rel < line.length);
