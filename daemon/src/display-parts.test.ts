@@ -9,7 +9,7 @@ import { splitStoredDisplay } from "./display-splitting";
 import { PART_BYTES } from "./display-parts";
 import { pageDisplayHistory, type HistoryWindowOptions } from "./history-pagination";
 import { pagedUserFingerprint } from "./message-fingerprint";
-import { createConversation, isRealUserMessage, type Conversation, type StoredMessage } from "./messages";
+import { createConversation, currentReplayHistoryPrefix, isRealUserMessage, type Conversation, type StoredMessage } from "./messages";
 import { SqliteConversationStore } from "./sqlite-conversation-store";
 import { openEmptyTestStore } from "./sqlite-store-test-helper";
 import { summarizeTool } from "./tools/registry";
@@ -318,6 +318,46 @@ function saveSplitReply(conv: Conversation, rounds: number, size: number, charac
   conv.messages.push({ role: "assistant", content: "ok", metadata: null });
   store.save(conv);
 }
+
+test("an appended reply or tool result needs no prompt or replay prefix counts", () => {
+  const conv = createConversation("counts", "anthropic", "claude-opus-5-5");
+  conv.messages.push({ role: "user", content: "first", metadata: null });
+  store.save(conv);
+  const queries = spyOn(store.db, "query");
+  const counts = () => queries.mock.calls.filter(([sql]) => /COUNT\(\*\).*FROM messages/is.test(sql));
+  try {
+    conv.messages.push(
+      { role: "assistant", content: [{ type: "tool_use", id: "tool", name: "Bash", input: { command: "true" } }], metadata: null },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "tool", content: "done" }], metadata: null },
+    );
+    store.appendMessages(conv, 1);
+    expect(counts()).toHaveLength(0);
+    conv.messages.push({ role: "assistant", content: "result", metadata: null }, { role: "user", content: "next", metadata: null });
+    store.appendMessages(conv, 3);
+    expect(counts()).toHaveLength(1);
+    expect(counts()[0]![0]).toContain("is_real_user");
+    expect(counts()[0]![0]).not.toContain("is_replay_history");
+  } finally { queries.mockRestore(); }
+  expect(store.loadDisplayPage(conv.id, 5)!.entries).toEqual(expected(conv));
+});
+
+test("a prompt appended after compaction still uses the absolute replay position", () => {
+  const conv = createConversation("compacted", "openai", "gpt-5.6-sol");
+  conv.messages.push({ role: "user", content: "first", metadata: null }, { role: "assistant", content: "answer", metadata: null });
+  const { historyCount, hash } = currentReplayHistoryPrefix(conv.messages);
+  conv.activeContext = {
+    version: 1, kind: "openai_native", provider: "openai", model: conv.model,
+    messages: [{ role: "assistant", content: [], providerData: { openai: { compactionItems: [{ encryptedContent: "opaque" }] } } }],
+    transcriptHistoryCount: historyCount, transcriptPrefixHash: hash,
+    compactionHistoryCount: historyCount, compactionPrefixHash: hash,
+    windowId: "compacted:1", windowNumber: 1, compactedAt: 123, compactionCount: 1,
+  };
+  store.save(conv);
+  conv.messages.push({ role: "user", content: "next", metadata: null });
+  store.appendMessages(conv, 2);
+  const prompts = store.loadDisplayPage(conv.id, 5)!.entries.filter(entry => entry.type === "user");
+  expect(prompts.map(prompt => prompt.contextCheckpoint?.editable)).toEqual([false, true]);
+});
 
 test("a folded split reply fetches each revealed display part only once per page", () => {
   const conv = createConversation("reveal", "anthropic", "claude-opus-5-5");

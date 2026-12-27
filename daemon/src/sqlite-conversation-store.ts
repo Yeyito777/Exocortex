@@ -3042,14 +3042,18 @@ export class SqliteConversationStore implements ConversationRepository {
     const openRow = continues ? this.db.query<ProjectionRow, [string, number]>(`${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index=?`).get(conv.id, total - 1) : null;
     if (continues && openRow?.type !== "ai") return false;
     const open = openRow ? this.openDisplayEntry(conv.id, openRow) : null;
-    const counts = this.db.query<{ users: number; replay: number }, [string, number, string, number]>(`
-      SELECT (SELECT COUNT(*) FROM messages WHERE conversation_id=? AND is_real_user=1 AND sequence<?) AS users,
-             (SELECT COUNT(*) FROM messages WHERE conversation_id=? AND is_replay_history=1 AND sequence<?) AS replay
-    `).get(conv.id, sequence, conv.id, sequence)!;
+    // Only prompts have an index and an editability flag. That flag
+    // depends on the replay position only after a compaction boundary.
+    const users = appended.filter(isRealUserMessage);
+    const replay = users.length && editableStart != null && editableStart > 0
+      ? this.db.query<{ n: number }, [string, number]>(
+          "SELECT COUNT(*) AS n FROM messages WHERE conversation_id=? AND is_replay_history=1 AND sequence<?",
+        ).get(conv.id, sequence)!.n
+      : 0;
     const { entries } = buildDisplayData(conv.id, conv.provider, conv.model, conv.effort, conv.fastMode, appended, conv.lastContextTokens, summarizeTool, {
       includeToolOutputs: false,
       includeUnwindFingerprints: false,
-      replayHistoryPrefixCount: counts.replay,
+      replayHistoryPrefixCount: replay,
       editableUserHistoryStart: editableStart,
       ...(open ? { openTurn: { metadata: open.metadata, canMergeNextAssistant: results } } : {}),
     });
@@ -3059,8 +3063,11 @@ export class SqliteConversationStore implements ConversationRepository {
       if (continued?.type !== "ai") throw new Error(`Display continuation mismatch while indexing ${conv.id}`);
       if (continued.blocks.length || !isDeepStrictEqual(continued.metadata, open.metadata)) open.append(continued);
     }
-    let userIndex = counts.users;
-    const users = appended.filter(isRealUserMessage);
+    let userIndex = users.length
+      ? this.db.query<{ n: number }, [string, number]>(
+          "SELECT COUNT(*) AS n FROM messages WHERE conversation_id=? AND is_real_user=1 AND sequence<?",
+        ).get(conv.id, sequence)!.n
+      : 0;
     for (const entry of entries) {
       if (entry.type !== "user") { this.insertDisplayEntry(conv.id, 0, index++, null, entry); continue; }
       const source = users.shift();
