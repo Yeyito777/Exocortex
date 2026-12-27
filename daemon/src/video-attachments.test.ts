@@ -16,24 +16,12 @@ import {
 import { attach } from "./tools/attach";
 import { describeVideo, formatVideoDuration } from "@exocortex/shared/video";
 
-let dir: string;
 const haveFfmpeg = videoToolsAvailable();
 
 function ffmpeg(args: string[]): void {
-  const proc = Bun.spawnSync(["ffmpeg", "-v", "error", "-y", ...args], { timeout: 20_000 });
+  const proc = Bun.spawnSync(["ffmpeg", "-v", "error", "-y", "-filter_threads", "1", ...args], { timeout: 20_000 });
   if (proc.exitCode !== 0) throw new Error(proc.stderr.toString());
 }
-
-beforeAll(() => {
-  dir = mkdtempSync(join(tmpdir(), "exo-video-attach-"));
-  if (!haveFfmpeg) return;
-  ffmpeg(["-f", "lavfi", "-i", "testsrc2=size=160x120:rate=25:duration=1", "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
-    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", join(dir, "clip.mp4")]);
-  ffmpeg(["-f", "lavfi", "-i", "testsrc2=size=64x48:rate=5:duration=0.6", join(dir, "anim.gif")]);
-  ffmpeg(["-f", "lavfi", "-i", "color=c=red:size=8x8:duration=0.1", "-frames:v", "1", join(dir, "still.gif")]);
-}, 30_000);
-
-afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 describe("sniffVideoContainer", () => {
   const ftyp = (brand: string) => Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from(`ftyp${brand}`, "latin1"), Buffer.alloc(8)]);
@@ -106,15 +94,33 @@ test("durations and descriptions read the same for the model and the TUI", () =>
 });
 
 describe.skipIf(!haveFfmpeg)("storing videos", () => {
+  let dir: string;
+  beforeAll(() => {
+    dir = mkdtempSync(join(tmpdir(), "exo-video-attach-"));
+    ffmpeg([
+      "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=25:duration=1",
+      "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+      "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=5:duration=0.6",
+      "-f", "lavfi", "-i", "color=c=red:size=8x8:duration=0.1",
+      "-map", "0:v", "-map", "1:a", "-threads:v", "1", "-c:v", "libx264", "-preset", "ultrafast",
+      "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", join(dir, "clip.mp4"),
+      "-map", "2:v", join(dir, "anim.gif"),
+      "-map", "3:v", "-frames:v", "1", join(dir, "still.gif"),
+    ]);
+  }, 30_000);
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
   test("audio is identified by content, kept byte-for-byte, exported and given a waveform", async () => {
-    // Some 40 program starts: one after another they take 20 s on a busy machine.
-    await Promise.all(([
+    const formats = [
       ["wav", "audio/wav"], ["mp3", "audio/mpeg"], ["m4a", "audio/mp4"], ["aac", "audio/aac"],
       ["flac", "audio/flac"], ["opus", "audio/ogg"], ["webm", "audio/webm"], ["aiff", "audio/aiff"],
-    ] as const).map(async ([ext, mediaType]) => {
-      const path = join(dir, "tone." + ext);
-      ffmpeg(["-f", "lavfi", "-i", "sine=frequency=440:duration=1", path]);
-      const bytes = readFileSync(path);
+    ] as const;
+    // Encode the tone in every container in one process. Each still goes
+    // through the real probe, waveform generator and export path.
+    ffmpeg(["-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+      ...formats.flatMap(([ext]) => ["-map", "0:a", join(dir, "tone." + ext)])]);
+    await Promise.all(formats.map(async ([ext, mediaType]) => {
+      const bytes = readFileSync(join(dir, "tone." + ext));
       const unnamed = join(dir, `no-extension-${mediaType.replace("/", "-")}`);
       writeFileSync(unnamed, bytes);
       const ref = await storeAttachmentFile(unnamed);
