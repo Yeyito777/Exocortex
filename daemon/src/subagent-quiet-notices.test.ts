@@ -43,7 +43,18 @@ const acceptTurn = async (...args: unknown[]) => {
 const orchestrateSendMessage = mock(acceptTurn);
 const idleTurn = mock(async () => ({ ok: true, blocks: [], tokens: 0, durationMs: 0, endedAt: Date.now() }));
 let restoreOrchestrator: () => void;
-const { createHandler, setHeldNoticeTimingForTest } = await import("./handler");
+const { createHandler: startHandler, setHeldNoticeTimingForTest } = await import("./handler");
+const handlers = new Set<ReturnType<typeof startHandler>>();
+function createHandler(server: Parameters<typeof startHandler>[0]) {
+  const handler = startHandler(server);
+  handlers.add(handler);
+  const stop = handler.stop;
+  handler.stop = () => {
+    handlers.delete(handler);
+    return stop();
+  };
+  return handler;
+}
 const { recoverInterruptedStreams } = await import("./restart-recovery");
 
 const IDS: string[] = [];
@@ -107,7 +118,8 @@ beforeEach(() => {
   resetConversationActivityForTest();
   setHeldNoticeTimingForTest({ sweepMs: 20, releaseDelayMs: 5 });
 });
-afterEach(() => {
+afterEach(async () => {
+  for (const handler of handlers) await handler.stop();
   clearProviderAuth("openai");
   invalidateCredentialsCache("openai");
   setHeldNoticeTimingForTest(null);
@@ -364,6 +376,23 @@ describe("quiet subagent notices", () => {
     expect(getConversationActivityCounts(top).subagentCount).toBe(0);
     runtime.releaseHeld!();
     await Bun.sleep(40);
+    expect(noticesTo(top)).toHaveLength(1);
+  });
+
+  test.each(["stopped", "replaced"])("a %s handler's delayed sweep cannot release a held notice", async mode => {
+    const { top, child, grandchild, runtime, handle, server: s } = family();
+    setSubagentActive(child, grandchild, true, { title: "lane", startedAt: 2 });
+    runtime.complete(child, text("Waiting."));
+    expect(held(child)).toHaveLength(1);
+    if (mode === "stopped") await handle.stop();
+    else createHandler(s as never);
+    setSubagentActive(child, grandchild, false);
+    // Run the exact callback that could already be waiting on the event loop.
+    runtime.releaseHeld!(child);
+    expect(held(child)).toHaveLength(1);
+    expect(noticesTo(top)).toEqual([]);
+    if (mode === "stopped") createHandler(s as never);
+    getSubagentNotificationRuntime(s)!.releaseHeld!(child);
     expect(noticesTo(top)).toHaveLength(1);
   });
 

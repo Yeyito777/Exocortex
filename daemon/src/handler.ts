@@ -1251,7 +1251,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
    * record leaves "held" before delivery, and a newer turn replaces it.
    */
   const releaseHeldNotifications = (childConvId?: string): void => {
-    if (getDaemonShutdownMode() || !startup.recovered) return;
+    // A task-ended timeout can already be pending when this handler is stopped or replaced.
+    if (stopHeldNoticeWatch !== stopThisWatch || getDaemonShutdownMode() || !startup.recovered) return;
     const held = listPendingSubagentNotifications({ childConvId, state: "held" });
     for (const convId of new Set(held.map((record) => record.childConvId))) {
       if (convStore.isStreaming(convId) || convStore.getActiveJob(convId) || hasPendingDeferredChronoSleep(convId)) continue;
@@ -1287,7 +1288,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   const stopTaskWatch = onConversationTaskEnded((ownerId) => scheduleHeldRelease(ownerId));
   const heldSweep = setInterval(() => releaseHeldNotifications(), heldSweepMs);
   heldSweep.unref?.();
-  stopHeldNoticeWatch = () => { stopTaskWatch(); clearInterval(heldSweep); };
+  const stopThisWatch = () => { stopTaskWatch(); clearInterval(heldSweep); };
+  stopHeldNoticeWatch = stopThisWatch;
 
   const retargetParentNotifications = (childConvId: string, fromParentId: string, toParentId: string, subagentMaxDepth: number | null): number => {
     const moved = retargetSubagentNotifications(childConvId, fromParentId, toParentId, subagentMaxDepth, deliveringNotificationIds);
@@ -5521,6 +5523,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     startScratchpads: () => scratchpads.start(),
     stop: async () => {
       startup.stop();
+      if (stopHeldNoticeWatch === stopThisWatch) {
+        stopThisWatch();
+        stopHeldNoticeWatch = null;
+      }
       await shutdownAppConversations();
       stopAppApi();
       stopPresence();
