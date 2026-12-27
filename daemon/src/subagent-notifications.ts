@@ -83,6 +83,8 @@ export interface PendingSubagentNotification {
   text?: string;
   /** Only the queued copy survived. Without its original text we cannot rule out an edit. */
   textFromQueue?: true;
+  /** An owner edit superseded the work log. Only this queue row may send it. */
+  editedQueueId?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -225,6 +227,7 @@ function normalizeRecord(raw: unknown): PendingSubagentNotification | null {
     state: record.state,
     ...(record.state !== "running" ? { text: record.text! } : {}),
     ...(record.state === "ready" && record.textFromQueue === true ? { textFromQueue: true as const } : {}),
+    ...(record.state === "ready" && typeof record.editedQueueId === "string" && record.editedQueueId ? { editedQueueId: record.editedQueueId } : {}),
     createdAt: Number(record.createdAt),
     updatedAt: Number(record.updatedAt),
   };
@@ -292,6 +295,33 @@ export function isEditedQueuedNotice(entry: QueuedMessage): boolean {
   ensureLoaded();
   const record = notifications.get(entry.subagentNotificationId);
   return !record || !!record.textFromQueue || entry.text !== record.text || entry.timing !== "next-turn" || !!entry.images?.length;
+}
+
+const savingEdits = new WeakMap<PendingSubagentNotification, Promise<void>>();
+
+/** A crash after a queue removal but before its acknowledgement must never
+ * restore a superseded work log. Store only the queue identity here. */
+export function recordNoticeEdit(entry: QueuedMessage): Promise<void> | undefined {
+  if (!entry.subagentNotificationId) return;
+  ensureLoaded();
+  const record = notifications.get(entry.subagentNotificationId);
+  if (!record || record.state !== "ready" || record.parentConvId !== entry.convId) return;
+  const previous = record.editedQueueId;
+  const id = isEditedQueuedNotice(entry) ? entry.id : undefined;
+  if (id === previous) return savingEdits.get(record);
+  if (id) record.editedQueueId = id;
+  else delete record.editedQueueId;
+  save();
+  const stored = diskSettled(pendingSubagentNotificationsPath()).catch(error => {
+    if (notifications.get(record.id) === record && record.editedQueueId === id) {
+      if (previous) record.editedQueueId = previous;
+      else delete record.editedQueueId;
+      save();
+    }
+    throw new Error(`Could not save the edited report receipt: ${error}`);
+  }).finally(() => { if (savingEdits.get(record) === stored) savingEdits.delete(record); });
+  savingEdits.set(record, stored);
+  return stored;
 }
 
 export function listPendingSubagentNotifications(
@@ -826,7 +856,11 @@ export async function prepareNoticeTransfer(entries: readonly { subagentNotifica
     }
     save();
   };
-  for (const record of records) record.transferTo = to;
+  for (const record of records) {
+    // The move preflight already verified the unedited prompt.
+    delete record.editedQueueId;
+    record.transferTo = to;
+  }
   try {
     save();
     await diskSettled(pendingSubagentNotificationsPath());
@@ -1012,6 +1046,7 @@ function restoreNoticeRecipients(): void {
     if (!uncertain.has(id)) continue;
     const intent = record.transferTo;
     if (intent) {
+      delete record.editedQueueId;
       delete record.transferTo;
       changed = true;
     }
@@ -1161,6 +1196,22 @@ export async function resolveUncertainNotifications(ids: Iterable<string> = unce
       }
       uncertain.delete(id);
       return;
+    }
+    if (record.editedQueueId && !convStore.queuedMessageEdit(record.editedQueueId)) {
+      const row = convStore.getQueuedMessageById(record.editedQueueId, { includeTrash: true });
+      const exact = row?.subagentNotificationId === id && row.convId === record.parentConvId;
+      if (!exact && !record.transferTo && !convStore.listInternalQueuedMessages({ includeTrash: true }).some(entry => entry.subagentNotificationId === id)) {
+        // Explicit removal, delivery or permanent discard got to disk first.
+        acknowledgeSubagentNotification(id);
+        uncertain.delete(id);
+        return;
+      }
+      // A correction back to the original may have committed before the
+      // file caught up. A replacement row owns its own receipt, too.
+      if (!exact || !isEditedQueuedNotice(row)) {
+        delete record.editedQueueId;
+        save();
+      }
     }
     const reports = record.pendingReports?.filter(report => restoredReports.has(report));
     const received = (parent: string) => convStore.askOffThread("hasMessageMetadata", parent, { subagentNotificationId: id }, { since: record.childStartedAt });

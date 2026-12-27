@@ -125,6 +125,39 @@ afterEach(async () => {
   }
 });
 
+test("expiry protects an older daemon's edited report before purging its queue", async () => {
+  const notices = await import("./subagent-notifications");
+  const disk = await import("./disk-queue");
+  const { client } = await asApp();
+  const convId = await createApp(client, { lifetime: "temporary", idleTtlMs: 60_000 });
+  const child = convStore.generateId();
+  const report = notices.beginPendingSubagentNotification({ convId }, child, "Task", 1, null);
+  notices.settlePendingSubagentNotifications(child, { ok: true, blocks: [{ type: "text", text: "Private work log." }] });
+  await notices.pendingSubagentNotificationsStored();
+  const entry = await convStore.pushQueuedMessage(convId, "Edited report.", "message-end", undefined, null, report.id);
+  registry.getAppRecord(convId)!.lastActivityAt = Date.now() - 120_000;
+  const settle = disk.diskSettled;
+  const receipt = spyOn(disk, "diskSettled").mockImplementationOnce(async () => { throw new Error("receipt refused"); });
+  try {
+    expect(await appApi.sweepExpiredAppConversations()).not.toContain(convId);
+    expect(convStore.hasConversation(convId)).toBe(true);
+    expect(convStore.getQueuedMessageById(entry.id)?.text).toBe("Edited report.");
+    let protectedId: string | undefined;
+    receipt.mockImplementationOnce(async (...args) => {
+      await settle(...args);
+      protectedId = notices.listPendingSubagentNotifications({ childConvId: child })[0]?.editedQueueId;
+    });
+    expect(await appApi.sweepExpiredAppConversations()).toContain(convId);
+    expect(protectedId).toBe(entry.id);
+    await notices.pendingSubagentNotificationsStored();
+    expect(notices.listPendingSubagentNotifications({ childConvId: child })).toEqual([]);
+    expect(convStore.getQueuedMessageById(entry.id)).toBeUndefined();
+  } finally {
+    receipt.mockRestore();
+    notices.acknowledgeSubagentNotification(report.id);
+  }
+});
+
 describe("several clients on one conversation", () => {
   const owner = (convId: string) => appApi.appConversationOwner(convId);
 

@@ -41,6 +41,7 @@ import type { AttachAppConversationCommand, ClientCapabilitiesCommand, EndAppSes
 import type { ConnectedClient, DaemonServer } from "./server";
 import type { Block, ProviderId, ModelId, StoredMessage } from "./messages";
 import * as convStore from "./conversations";
+import { isEditedQueuedNotice, recordNoticeEdit } from "./subagent-notifications";
 import {
   appConversationExpiresAt,
   ephemeralConversationsSurviveRestart,
@@ -766,6 +767,27 @@ export async function endAppConversation(convId: string, reason: AppConversation
     log("warn", `app-api: could not read ${convId} before deleting it: ${error instanceof Error ? error.message : String(error)}`);
   }
   if (getAppRecord(convId) !== record) return false;
+  // A report edited by an earlier daemon may lack its receipt. Preserve
+  // that protection before a permanent purge can remove its only queue row.
+  for (;;) {
+    const writes: Promise<void>[] = [];
+    for (const entry of convStore.getQueuedMessages(convId)) {
+      if (!entry.subagentNotificationId) continue;
+      const edit = convStore.queuedMessageEdit(entry.id);
+      const pending = edit?.catch(() => {}) ?? (isEditedQueuedNotice(entry) ? recordNoticeEdit(entry) : undefined);
+      if (pending) writes.push(pending);
+    }
+    if (!writes.length) break;
+    try { await Promise.all(writes); }
+    catch (error) {
+      // A failed expiry can retry on the next sweep. A foreground
+      // deletion must tell its caller why this conversation survived.
+      if (reason === "deleted") throw error;
+      log("warn", `app-api: deferred ending ${convId} (${reason}): ${error}`);
+      return false;
+    }
+    if (getAppRecord(convId) !== record) return false;
+  }
   // Loading history yields to commands and turn starts. Only purge if still idle.
   if (reason === "expired" && (record.lastActivityAt !== lastActivityAt ||
       convStore.isStreaming(convId) || appToolBroker.pendingCount(convId) > 0)) return false;

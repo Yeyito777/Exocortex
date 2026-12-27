@@ -97,6 +97,7 @@ import {
   resolveUncertainNotifications,
   listPendingSubagentNotifications,
   isEditedQueuedNotice,
+  recordNoticeEdit,
   markSubagentNotificationsAsked,
   registerSubagentNotificationRuntime,
   releaseHeldSubagentNotifications,
@@ -4503,6 +4504,12 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         // entry with identical text must not be removed if the first was taken.
         const id = cmd.queueId || (cmd.convId && cmd.text ? queuedEntriesFor(cmd.convId).find(message => message.text === cmd.text)?.id : undefined);
         await queueEntryTaken(id);
+        // A legacy pullback can race an edit while the initial lookup
+        // yields. Classify the actual report version before removing it.
+        let changing;
+        if (!cmd.requirePresent && id && convStore.getQueuedMessageById(id)?.subagentNotificationId) {
+          while ((changing = convStore.queuedMessageEdit(id))) await changing.catch(() => {});
+        }
         let entry = id ? convStore.getQueuedMessageById(id) : undefined;
         if (id && !entry && convStore.getQueuedMessageById(id, { includeTrash: true })) {
           throw new Error("This queued report is in the trash. Restore its conversation first.");
@@ -4523,14 +4530,14 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         let saving: Promise<unknown> | undefined;
         let changed = !!entry && !!cmd.requirePresent && queueChanged(entry, cmd);
         const remove = () => {
-          if (entry && cmd.requirePresent) {
+          if (entry && (cmd.requirePresent || isEditedQueuedNotice(entry))) {
             const current = convStore.getQueuedMessageById(entry.id);
             if (!current) return false;
             if (queueChanged(current, cmd)) {
               changed = true;
               return false;
             }
-            const pullback = convStore.pullBackQueuedMessage(entry.id, () => withdrawQueuedSubagentNotification(current.id, current));
+            const pullback = convStore.pullBackQueuedMessage(entry.id, () => withdrawQueuedSubagentNotification(current.id, current), recordNoticeEdit);
             if (!pullback) return false;
             saving = pullback;
             return true;
@@ -4591,7 +4598,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             changed = true;
             return false;
           }
-          if (!convStore.updateQueuedMessage(cmd.queueId, cmd.text, timing, cmd.images)) return false;
+          if (!convStore.updateQueuedMessage(cmd.queueId, cmd.text, timing, cmd.images, recordNoticeEdit)) return false;
           saving = convStore.queuedMessageEdit(cmd.queueId);
           return true;
         });

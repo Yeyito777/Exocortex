@@ -1884,6 +1884,143 @@ describe("quiet subagent notices", () => {
     }
   });
 
+  test.each(["legacy", "strict", "pre-upgrade", "preflight refused", "removal refused", "edit refused", "receipt refused",
+    "changed id", "old row", "pending move", "withdraw then move", "move then edit"])(
+    "the edited queue row owns its report across an interrupted withdrawal (%s)", async mode => {
+      const { top, child, runtime, server: s, handle } = family();
+      const other = mkId("next-recipient");
+      create(other, "openai", "gpt-5.4", other);
+      for (const id of [top, other]) setActiveJob(id, new AbortController(), Date.now());
+      runtime.complete(child, text("Original work log."));
+      await queuedChangesStored();
+      await pendingSubagentNotificationsStored();
+      const [entry] = getQueuedMessages(top);
+      const { updateQueuedMessage } = await import("./message-queue");
+      const disk = await import("./disk-queue");
+      const path = pendingSubagentNotificationsPath();
+      const gate = Promise.withResolvers<void>();
+      const settle = disk.diskSettled;
+      const barrier = spyOn(disk, "diskSettled");
+      const writes = spyOn(persistence, "saveQueuedMessages");
+      const move = () => getExocortexToolRuntime(s as never)!.execute({ reparent: { conversations: [child], parent: other } }, top);
+      const edit = () => handle({} as never, { type: "update_queued_message", queueId: entry.id, text: "Approved edit.", timing: "next-turn" });
+      const withdraw = () => handle({} as never, { type: "unqueue_message", queueId: entry.id, ...(mode === "strict" ? { requirePresent: true } : {}) });
+      const record = () => listPendingSubagentNotifications({ childConvId: child })[0];
+      const reboot = async (oldFile?: string) => {
+        await queuedChangesStored();
+        await pendingSubagentNotificationsStored();
+        if (oldFile) writeFileSync(path, oldFile);
+        reloadPendingSubagentNotifications();
+        loadQueuedMessagesFromDisk();
+        await readSubagentProgress();
+        runtime.deliverReady();
+        await queuedChangesStored();
+      };
+      try {
+        if (mode === "move then edit") {
+          barrier.mockImplementationOnce(async (...args) => { await gate.promise; await settle(...args); });
+          const moving = move();
+          await until(() => !!queuedMessageEdit(entry.id));
+          const late = edit();
+          gate.resolve();
+          expect((await moving).isError).toBe(false);
+          await late;
+          await reboot();
+          expect(record().editedQueueId).toBeUndefined();
+          expect(getQueuedMessages(top)).toEqual([]);
+          expect(getQueuedMessages(other).filter(row => row.subagentNotificationId)).toMatchObject([{ text: entry.text }]);
+          return;
+        }
+        if (mode === "edit refused" || mode === "receipt refused") {
+          if (mode === "edit refused") writes.mockImplementationOnce(async () => { throw new Error("queue refused"); });
+          else barrier.mockImplementationOnce(async () => { throw new Error("receipt refused"); });
+          await expect(edit()).rejects.toThrow("refused");
+          await reboot();
+          expect(record().editedQueueId).toBeUndefined();
+          expect(getQueuedMessages(top)).toMatchObject([{ id: entry.id, text: entry.text }]);
+          return;
+        }
+        if (mode === "pre-upgrade" || mode === "preflight refused" || mode === "withdraw then move") {
+          // A previous daemon edited only the queue file.
+          updateQueuedMessage(entry.id, "Approved edit.", "next-turn");
+          await queuedChangesStored();
+          expect(record().editedQueueId).toBeUndefined();
+          if (mode === "preflight refused") {
+            writes.mockClear();
+            barrier.mockImplementationOnce(async () => { throw new Error("receipt refused"); });
+            await expect(withdraw()).rejects.toThrow("receipt refused");
+            expect(writes).not.toHaveBeenCalled();
+            await reboot();
+            expect(getQueuedMessages(top)).toMatchObject([{ id: entry.id, text: "Approved edit." }]);
+          }
+        } else {
+          if (mode === "pending move") {
+            barrier.mockImplementationOnce(async (...args) => { await gate.promise; await settle(...args); });
+            const updating = edit();
+            await until(() => !!record().editedQueueId);
+            expect((await move()).isError).toBe(true);
+            gate.resolve();
+            await updating;
+          } else await edit();
+          expect(record().editedQueueId).toBe(entry.id);
+        }
+        if (mode === "old row" || mode === "changed id") {
+          if (mode === "old row") updateQueuedMessage(entry.id, entry.text, "next-turn");
+          else {
+            removeQueuedMessageById(entry.id);
+            await pushQueuedMessage(top, "Replacement.", "next-turn", undefined, null, entry.subagentNotificationId, undefined, undefined, entry.automation);
+          }
+          await reboot();
+          expect(record().editedQueueId).toBeUndefined();
+          if (mode === "old row") {
+            expect((await move()).isError).toBe(false);
+            await reboot();
+            expect(getQueuedMessages(other).filter(row => row.subagentNotificationId)).toMatchObject([{ text: entry.text }]);
+            expect(getQueuedMessages(top)).toEqual([]);
+          } else expect(getQueuedMessages(top)).toMatchObject([{ text: "Replacement." }]);
+          return;
+        }
+        if (mode === "removal refused") {
+          barrier.mockImplementationOnce(async () => { throw new Error("final file refused"); });
+          await expect(withdraw()).rejects.toThrow("final file refused");
+          await reboot();
+          expect(getQueuedMessages(top)).toMatchObject([{ id: entry.id, text: "Approved edit." }]);
+        }
+        // Capture the actual last file that can survive a crash between the
+        // queue removal and final acknowledgement, including a peer write.
+        let prior: string | undefined;
+        if (!record().editedQueueId) {
+          barrier.mockImplementationOnce(async (...args) => {
+            await settle(...args);
+            prior = readFileSync(path, "utf8");
+            await gate.promise;
+          });
+        } else prior = readFileSync(path, "utf8");
+        const removing = withdraw();
+        if (!prior) {
+          await until(() => !!prior);
+          const peer = await pushQueuedMessage(other, "Peer note.", "next-turn");
+          expect(persistence.loadQueuedMessages().some(row => row.id === entry.id && row.text === "Approved edit.")).toBe(true);
+          if (mode === "withdraw then move") expect((await move()).isError).toBe(false);
+          removeQueuedMessageById(peer.id);
+          gate.resolve();
+        }
+        await removing;
+        expect(JSON.parse(prior!).notifications[0].editedQueueId).toBe(entry.id);
+        await reboot(prior);
+        expect(record()).toBeUndefined();
+        expect([...getQueuedMessages(top), ...getQueuedMessages(other)].filter(row => row.subagentNotificationId)).toEqual([]);
+        expect(noticesTo(top)).toEqual([]);
+        expect(noticesTo(other)).toEqual([]);
+      } finally {
+        gate.resolve();
+        barrier.mockRestore();
+        writes.mockRestore();
+        await handle.stop();
+      }
+    },
+  );
+
   test.each(["early", "legacy", "verified", "other parent", "other sender"])(
     "an explicit pullback during startup pays only the exact report (%s)", async mode => {
       const { top, child, grandchild, runtime, handle } = family();

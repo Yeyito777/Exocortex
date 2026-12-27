@@ -56,7 +56,7 @@ const inTrash = new WeakSet<QueuedMessage>();
 /** Entries added whose save is under way. A turn may take one already: what it does is stored behind them. */
 const arriving = new Map<string, Promise<void>>();
 /** Keep edits out of delivery until their replacement is actually stored. */
-type QueueEdit = { before: QueuedMessage; stored?: Promise<void> } & (
+type QueueEdit = { before: QueuedMessage; stored?: Promise<void>; preparing?: true } & (
   | { after: QueuedMessage; swap?: true }
   | { after: null; swap?: false; transferring?: "preparing" | "removing" }
 );
@@ -648,7 +648,7 @@ export function steerGlobalIdleQueuedMessage(id: string): boolean {
 function applyEdit(queue: QueuedMessage[], edit: QueueEdit): void {
   const { before, after, swap } = edit;
   const index = queue.indexOf(before);
-  if (index === -1) return;
+  if (index === -1 || edit.preparing) return;
   if (after === null) {
     if (edit.transferring === "preparing") return;
     queue.splice(index, 1);
@@ -663,7 +663,11 @@ function applyEdit(queue: QueuedMessage[], edit: QueueEdit): void {
 }
 
 /** Edits, swaps and pullbacks are invisible until their saves succeed. */
-function stageEdit(edit: QueueEdit, afterSave?: () => Promise<void> | undefined): Promise<void> | undefined {
+function stageEdit(
+  edit: QueueEdit,
+  afterSave?: () => Promise<void> | undefined,
+  beforeSave?: (entry: QueuedMessage) => Promise<void> | undefined,
+): Promise<void> | undefined {
   const { before, after, swap } = edit;
   editing.set(before.id, edit);
   if (swap) editing.set(after.id, edit);
@@ -679,10 +683,24 @@ function stageEdit(edit: QueueEdit, afterSave?: () => Promise<void> | undefined)
     }
     changed();
   };
+  const write = () => {
+    const saving = !isEphemeralConversation(before.convId) || (swap && !isEphemeralConversation(after.convId)) ? saveQueue() : undefined;
+    return afterSave ? (saving ? saving.then(afterSave) : afterSave()) : saving;
+  };
   let saving: Promise<void> | undefined;
   try {
-    if (!isEphemeralConversation(before.convId) || (swap && !isEphemeralConversation(after.convId))) saving = saveQueue();
-    if (afterSave) saving = saving ? saving.then(afterSave) : afterSave();
+    const receipt = beforeSave?.(before);
+    if (!receipt) saving = write();
+    else {
+      // A legacy report has no edit receipt yet. Keep it in unrelated
+      // snapshots until the old fallback can no longer escape on restart.
+      edit.preparing = true;
+      saving = receipt.then(() => {
+        if (!messages.includes(before)) throw new Error("This message is no longer queued.");
+        delete edit.preparing;
+        return write();
+      });
+    }
   } catch (error) { release(); throw error; }
   if (!saving) finish(true);
   else {
@@ -691,7 +709,7 @@ function stageEdit(edit: QueueEdit, afterSave?: () => Promise<void> | undefined)
       // The writer retries even the last refused snapshot. Replace it
       // before returning the error, also correcting any later snapshots
       // that included this edit while keeping other pending changes.
-      if (messages.includes(before)) await saveQueue();
+      if (!edit.preparing && messages.includes(before)) await saveQueue();
       throw error;
     });
     void edit.stored.catch(() => {});
@@ -778,13 +796,17 @@ export async function consumeQueuedCommand(id: string, stopped: () => boolean, s
 }
 
 /** A failed pullback gives the client no draft. Keep the original queued for retry. */
-export function pullBackQueuedMessage(id: string, withdrawNotice: () => Promise<void> | undefined): Promise<void> | false {
+export function pullBackQueuedMessage(
+  id: string,
+  withdrawNotice: () => Promise<void> | undefined,
+  beforeSave?: (entry: QueuedMessage) => Promise<void> | undefined,
+): Promise<void> | false {
   const before = messages.find(entry => entry.id === id);
   if (!before || inTrash.has(before) || editing.has(id)) return false;
   return Promise.resolve(stageEdit({ before, after: null }, () => {
     if (!messages.includes(before)) throw new Error("This message is no longer queued.");
     return withdrawNotice();
-  }));
+  }, beforeSave));
 }
 
 /** Replace user-editable content while retaining identity, dependencies, and FIFO position. */
@@ -793,6 +815,7 @@ export function updateQueuedMessage(
   text: string,
   timing: QueueTiming,
   images?: ImageAttachment[],
+  afterSave?: (entry: QueuedMessage) => Promise<void> | undefined,
 ): boolean {
   const before = messages.find(candidate => candidate.id === id);
   if (!before || inTrash.has(before) || editing.has(id)) return false;
@@ -800,7 +823,7 @@ export function updateQueuedMessage(
   delete after.rejectedNotice;
   if (images?.length) after.images = images;
   else delete after.images;
-  stageEdit({ before, after });
+  stageEdit({ before, after }, afterSave && after.subagentNotificationId ? () => afterSave(after) : undefined);
   return true;
 }
 
