@@ -65,7 +65,7 @@ import { chronoCallPresentation } from "./tools/chrono";
 import { announceTurnNotices, loadClientOriginAncestors, pendingTurnNotices, turnNoticeMessages } from "./turn-notices";
 import { setBackgroundTaskActive as setConversationBackgroundTaskActive, setChronoTaskActive as setConversationChronoTaskActive } from "./conversation-activity";
 import { isScopedSubagent, remainingSubagentDepth } from "./subagent-policy";
-import { acknowledgeSubagentNotification, getSubagentNotificationRuntime, runningSubagentNotificationId, settlePendingSubagentNotifications } from "./subagent-notifications";
+import { acknowledgeSubagentNotification, getSubagentNotificationRuntime, runningSubagentNotificationId, settlePendingSubagentNotifications, subagentQuestionNumber } from "./subagent-notifications";
 import { noteRequestedRestartTurnEnded } from "./requested-restart";
 import { getDaemonShutdownMode } from "./daemon-lifecycle";
 import { notifyAssistantTurnEnded, notifyLiveTurnRebased } from "./conversation-lifecycle";
@@ -1853,6 +1853,7 @@ async function orchestrateAdmittedAssistantTurn(
     const notificationId = runningSubagentNotificationId(convId);
     const answer = notificationId && final && !outcome?.suspended
       ? appended.findLast(message => message.role === "assistant") : undefined;
+    const question = notificationId && answer ? subagentQuestionNumber(notificationId) : undefined;
     // Completed rounds must retain the clock too: compaction, suspension or a
     // restart can leave this prefix as the only durable assistant progress.
     for (const message of appended) {
@@ -1868,7 +1869,10 @@ async function orchestrateAdmittedAssistantTurn(
       if (notificationId) {
         message.metadata = {
           ...message.metadata, subagentTaskResult: message === answer ? notificationId : false,
-          ...(message === answer ? { subagentTaskTurnId: convStore.getStreamTurnId(convId) } : {}),
+          ...(message === answer ? {
+            subagentTaskTurnId: convStore.getStreamTurnId(convId),
+            ...(question ? { subagentTaskQuestion: question } : {}),
+          } : {}),
         };
       }
     }

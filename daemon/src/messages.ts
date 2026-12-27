@@ -85,6 +85,8 @@ export interface StoredMessage {
     subagentTaskResult?: string | false;
     /** Journal identity of the completed child turn, even on a manual replay with no new prompt. */
     subagentTaskTurnId?: string;
+    /** The last follow-up question admitted for this exact child notification. */
+    subagentTaskQuestion?: number;
   }> | null;
   providerData?: AssistantProviderData;
   contextTokens?: Readonly<MessageContextTokenAttribution> | null;
@@ -989,6 +991,7 @@ export interface TaskReply {
   text: string[];
   newerPrompt: boolean;
   turnId?: string;
+  questionNumber?: number;
 }
 
 /** Only an interruption of this answer can make it incomplete. A later
@@ -1011,7 +1014,13 @@ export function taskReply(content: StoredMessage["content"], metadata: StoredMes
   } else if (result === false || (notificationId !== undefined && result !== notificationId)) return null;
   const text = typeof content === "string" ? (content ? [content] : [])
     : content.flatMap(block => block.type === "text" ? [block.text] : []);
-  return { text, newerPrompt, turnId: metadata?.subagentTaskTurnId };
+  const question = metadata?.subagentTaskQuestion;
+  return {
+    text, newerPrompt, turnId: metadata?.subagentTaskTurnId,
+    // A timestamp match on a legacy assistant cannot establish a new question.
+    ...(notificationId && result === notificationId && question && Number.isSafeInteger(question) && question > 0
+      ? { questionNumber: question } : {}),
+  };
 }
 
 export interface MetadataSearch {

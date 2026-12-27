@@ -23,6 +23,7 @@ import {
   beginPendingSubagentNotification,
   getSubagentNotificationRuntime,
   listPendingSubagentNotifications,
+  markSubagentNotificationsAsked,
   registerSubagentNotificationRuntime,
   removePendingSubagentNotificationsForConversation,
   settlePendingSubagentNotifications,
@@ -2628,6 +2629,7 @@ describe("subagent completion is owned by the turn, not its starter", () => {
     create(childId, "openai", "gpt-5.6-sol");
     const pending = beginPendingSubagentNotification({ convId: parentId }, childId, "child task", 20_000, 0);
     const { fake, completed } = notificationServer();
+    markSubagentNotificationsAsked(childId, parentId, 20_001);
     const fakeStream = (async () => ({
       text: "child result",
       thinking: "",
@@ -2645,6 +2647,7 @@ describe("subagent completion is owned by the turn, not its starter", () => {
 
       expect(outcome.ok).toBe(true);
       expect(completed).toEqual([{ childConvId: childId, outcome: expect.objectContaining({ ok: true }) }]);
+      expect(loadPersisted(childId)!.messages.at(-1)?.metadata).toMatchObject({ subagentTaskResult: pending.id, subagentTaskQuestion: 1 });
       expect(listPendingSubagentNotifications({ childConvId: childId })).toEqual([
         expect.objectContaining({ id: pending.id, state: "ready", text: expect.stringContaining("child result") }),
       ]);

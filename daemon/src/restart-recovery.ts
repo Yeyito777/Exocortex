@@ -40,6 +40,7 @@ import {
   type SubagentProgress,
   type SubagentNotificationOutcome,
   parentsAwaitingSubagentReports,
+  recoverSubagentQuestion,
   listPendingSubagentNotifications,
   pendingSubagentNotificationsPath,
   settlePendingSubagentNotifications,
@@ -410,6 +411,7 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
     const known = checked.get(record.id);
     const completedOutcome = known?.outcome;
     if (!completedOutcome) return true;
+    if (known.completed?.questionNumber) recoverSubagentQuestion(record.id, known.completed.questionNumber);
     completedBeforeSettlement.set(record.childConvId, completedOutcome);
     if (!known?.completed) finishedTurns.add(record.childConvId);
     log("info", `restart-recovery: recovered completed subagent outcome from durable history for ${record.childConvId}`);

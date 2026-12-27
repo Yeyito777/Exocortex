@@ -64,6 +64,8 @@ export interface PendingSubagentNotification {
   owesReport?: boolean;
   /** Contract 2: the child messaged the parent during this turn. */
   reported?: boolean;
+  /** Follow-up number within this notification. The task itself is zero. */
+  questionNumber?: number;
   /** Explicit answers awaiting their queue receipts. A move can change the
    * current parent but not the destination of a message already sent. */
   pendingReports?: PendingReport[];
@@ -208,6 +210,8 @@ function normalizeRecord(raw: unknown): PendingSubagentNotification | null {
     ...(record.contract === 2 ? { contract: 2 as const } : {}),
     ...(record.contract === 2 && record.owesReport === true ? { owesReport: true } : {}),
     ...(record.contract === 2 && record.reported === true ? { reported: true } : {}),
+    ...(record.contract === 2 && record.questionNumber && Number.isSafeInteger(record.questionNumber) && record.questionNumber > 0
+      ? { questionNumber: record.questionNumber } : {}),
     ...(record.contract === 2 && Array.isArray(record.pendingReports) && record.pendingReports.length
       && record.pendingReports.every(item => typeof item?.queueId === "string" && item.queueId
         && typeof item.parentConvId === "string" && item.parentConvId)
@@ -700,6 +704,27 @@ export function releaseHeldSubagentNotifications(childConvId: string): PendingSu
   return ready.map((record) => ({ ...record }));
 }
 
+export function subagentQuestionNumber(notificationId: string): number | undefined {
+  ensureLoaded();
+  return notifications.get(notificationId)?.questionNumber;
+}
+
+function markAsked(record: PendingSubagentNotification, questionNumber: number): void {
+  delete record.pendingReports;
+  const owes = record.contract === 2 ? { owesReport: true, reported: false, questionNumber } : {};
+  notifications.set(record.id, { ...record, asked: true, ...owes, updatedAt: Date.now() });
+}
+
+/** The final answer can reach disk before the question's notification update.
+ * A report for this question (or a later one) must still silence its fallback.
+ * Called just before recovery settles and saves the running records. */
+export function recoverSubagentQuestion(notificationId: string, questionNumber: number): void {
+  const record = notifications.get(notificationId);
+  if (record?.contract === 2 && record.state === "running" && questionNumber > (record.questionNumber ?? 0)) {
+    markAsked(record, questionNumber);
+  }
+}
+
 /**
  * Mark a child's running records for this parent as asked: the parent's
  * message joined the turn. A record whose own task was admitted at
@@ -717,9 +742,7 @@ export function markSubagentNotificationsAsked(childConvId: string, parentConvId
     // can share this timestamp, but the parent's question is a separate ask.
     if (!record.trigger && messageStartedAt !== undefined && record.childStartedAt === messageStartedAt) continue;
     // Contract 2: the question needs an answer, even if the turn reported before it came.
-    delete record.pendingReports;
-    const owes = record.contract === 2 ? { owesReport: true, reported: false } : {};
-    notifications.set(record.id, { ...record, asked: true, ...owes, updatedAt: Date.now() });
+    markAsked(record, (record.questionNumber ?? 0) + 1);
     changed = true;
   }
   if (changed) save();
@@ -880,7 +903,7 @@ type TaskProgress = {
   started: boolean;
   outcome: SubagentNotificationOutcome | null;
   /** A completed answer can outlive its report record while the journal still names its turn. */
-  completed?: { childConvId: string; newerPrompt: boolean; turnId?: string };
+  completed?: { childConvId: string } & Omit<TaskReply, "text">;
   unreadable?: never;
 } | {
   unreadable: { childConvId: string; startedAt: number };
@@ -940,7 +963,9 @@ function restoreNoticeRecipients(): void {
 function taskProgress(childConvId: string, started: boolean, reply: TaskReply | null, restored: boolean): TaskProgress {
   return {
     started, outcome: outcomeOf(reply?.text ?? null),
-    ...(reply && restored ? { completed: { childConvId, newerPrompt: reply.newerPrompt, turnId: reply.turnId } } : {}),
+    ...(reply && restored ? { completed: {
+      childConvId, newerPrompt: reply.newerPrompt, turnId: reply.turnId, questionNumber: reply.questionNumber,
+    } } : {}),
   };
 }
 
