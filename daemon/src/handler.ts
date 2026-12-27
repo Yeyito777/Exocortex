@@ -2006,6 +2006,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     text.trim() === name ? null : `Usage: ${name}`
   );
 
+  const replayTask = (childConvId: string) => listPendingSubagentNotifications({ childConvId, state: "running" })[0];
+  const staleReplay = "The delegated task changed before replay could start. Check the current task before retrying.";
+
   // A replay that lost admission cannot settle the winner's report. Preserve
   // ordinary preflight cleanup (including an owner's unreported task) unless
   // another turn took over, the command was withdrawn, or the queue will retry.
@@ -2019,11 +2022,25 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     ["/replay", {
       validate: noArgumentQueuedCommand("/replay"),
       execute: async (entry) => {
-        const pending = listPendingSubagentNotifications({ childConvId: entry.convId, state: "running" })[0];
+        let pending = replayTask(entry.convId);
         // The pump has selected this head. A delegated replay can yield before
         // it reaches the orchestrator's own position guard.
         using position = pending ? convStore.holdQueuedPosition(entry.id) : null;
-        const outcome = pending && !await convStore.askOffThread("hasUserTask", pending.childConvId, pending.childStartedAt, pending.task)
+        let stored = false;
+        if (pending) {
+          const expected = pending.id;
+          try {
+            stored = await convStore.askOffThread("hasUserTask", pending.childConvId, pending.childStartedAt, pending.task);
+          } catch (error) {
+            // A failed read should retry only while this task still exists.
+            if (runningSubagentNotificationId(entry.convId) === expected) throw error;
+          }
+          // Abort or replacement invalidates this replay. A move preserves
+          // the task but can change its recipient and remaining depth.
+          pending = replayTask(entry.convId);
+          if (pending?.id !== expected) return { ok: false, blocks: [], tokens: 0, durationMs: 0, endedAt: Date.now(), error: staleReplay };
+        }
+        const outcome = pending && !stored
           ? await orchestrateSendMessage(
               server,
               null,
@@ -2360,10 +2377,6 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           && Number.isFinite(startedAt) && directSendStored(convId, startedAt, directSendId) === undefined
         ? () => convStore.askOffThread("hasMessageMetadata", convId, directSendId ? { startedAt, directSendId } : { startedAt }, { since: startedAt }) : null;
     }
-    if (cmd.type === "replay_conversation") {
-      const task = listPendingSubagentNotifications({ childConvId: cmd.convId, state: "running" })[0];
-      return task ? () => convStore.askOffThread("hasUserTask", task.childConvId, task.childStartedAt, task.task) : null;
-    }
     return null;
   };
   // A question can be waiting behind startup recovery or a cold history
@@ -2402,7 +2415,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       || cmd.type === "trim_conversation" || cmd.type === "set_system_instructions";
     // Only a chat's old prompts say whether something sent before this daemon started is among them.
     const queueId = cmd.type === "queue_message" && typeof cmd.queueId === "string" ? cmd.queueId.trim() : "";
-    const lookup = storedLookup(cmd, queueId);
+    const replay = cmd.type === "replay_conversation" ? replayTask(cmd.convId) : undefined;
+    const lookup = replay
+      ? () => convStore.askOffThread("hasUserTask", replay.childConvId, replay.childStartedAt, replay.task)
+      : storedLookup(cmd, queueId);
     let storedBefore = false;
     let olderForAside: StoredMessage[] | undefined;
     // The database's writer has what these are about to read: let it finish without holding everyone up.
@@ -3724,7 +3740,11 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         const target = convStore.getPolicyMetadata(cmd.convId);
         if (target?.provider === "openai"
             && rejectDuringOpenAIAccountMutation(client, cmd.reqId, cmd.convId)) break;
-        const pending = listPendingSubagentNotifications({ childConvId: cmd.convId, state: "running" })[0];
+        const pending = replayTask(cmd.convId);
+        if (pending?.id !== replay?.id) {
+          server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: staleReplay });
+          break;
+        }
         const outcome = pending && !storedBefore
           ? await orchestrateSendMessage(
               server,

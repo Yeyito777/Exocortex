@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { BackgroundTaskRecovery } from "./background-task-recovery";
 import { backgroundTaskRecordPath, writeBackgroundTaskRecord } from "./background-task-state";
 import { cancelChronoSchedule, chronoInternalsForTest, createChronoSchedule, startChronoService } from "./chrono-service";
-import { createHandler } from "./handler";
+import { getExocortexToolRuntime } from "./exocortex-tool-runtime";
+import { createHandler, setQueuePumpDelayForTest } from "./handler";
 import * as convStore from "./conversations";
 import * as loader from "./conversation-loader";
 import * as orchestrator from "./orchestrator";
@@ -23,7 +24,7 @@ import { recoverInterruptedStreams } from "./restart-recovery";
 import { DaemonServer, type ConnectedClient } from "./server";
 import {
   beginPendingSubagentNotification, listPendingSubagentNotifications, mayHaveBeenDelivered, notificationDeliveryFailed,
-  readSubagentProgress, reloadPendingSubagentNotifications, resetPendingSubagentNotificationsForTest, resolveUncertainNotifications, settlePendingSubagentNotifications,
+  readSubagentProgress, reloadPendingSubagentNotifications, resetPendingSubagentNotificationsForTest, resolveUncertainNotifications, retargetSubagentNotifications, settlePendingSubagentNotifications,
 } from "./subagent-notifications";
 
 // What only a chat's old prompts say is read in a worker: they come from disk, a second or more.
@@ -123,6 +124,62 @@ test("at the start, how far the subagents had come is read in the workers", asyn
   for (const read of onMainThread) expect(read).not.toHaveBeenCalled();
   convStore.clearStreamHandoff(working);
 });
+
+test.each(["manual", "queued", "manual replacement", "queued replacement", "queued read failure", "queued reparent"])(
+  "a %s replay checks whose task it read after a cold lookup", async mode => {
+    const id = cold(prompt("earlier owner", LONG_AGO - 1)), parent = cold(prompt("delegate", LONG_AGO));
+    const owner = cold(prompt("new parent", LONG_AGO));
+    beginPendingSubagentNotification({ convId: parent }, id, "original", LONG_AGO, 0);
+    const queueId = crypto.randomUUID();
+    const broadcast = spyOn(server, "broadcast");
+    const invoke = async () => {
+      convStore.removeQueuedMessageById(queueId);
+      return { ok: true, blocks: [], tokens: 0, durationMs: 1, endedAt: LONG_AGO + 1, notificationsSettled: true };
+    };
+    const call = spyOn(orchestrator, "orchestrateReplayConversation").mockImplementation(invoke);
+    const send = spyOn(orchestrator, "orchestrateSendMessage").mockImplementation(invoke);
+    const queued = mode.startsWith("queued");
+    let cancelled = false;
+    setQueuePumpDelayForTest(1);
+    try {
+      whileRead.set(id, async () => {
+        if (mode === "queued reparent") {
+          retargetSubagentNotifications(id, parent, owner, 1);
+          return;
+        }
+        const stopped = await getExocortexToolRuntime(server)!.execute({ abort: id }, parent);
+        cancelled = !stopped.isError && !listPendingSubagentNotifications({ childConvId: id }).length;
+        if (mode.endsWith("replacement")) beginPendingSubagentNotification({ convId: parent }, id, "different", LONG_AGO + 3, 0);
+        if (mode === "queued read failure") throw new Error("read failed");
+      });
+      if (queued) {
+        await convStore.pushGlobalIdleQueuedMessage(id, "/replay", undefined, {
+          id: queueId, waitTarget: { type: "conversation", convId: id, label: "child" }, command: { name: "/replay" },
+        });
+        await until(() => !convStore.getQueuedMessageById(queueId));
+      } else await handle(client, { type: "replay_conversation", convId: id, startedAt: Date.now(), reqId: "manual" });
+      expect(call).not.toHaveBeenCalled();
+      if (mode === "queued reparent") {
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(send.mock.calls[0][4]).toBe("original");
+        expect(send.mock.calls[0][8]).toMatchObject({ subagentMaxDepth: 1, automation: { sourceId: owner } });
+        return;
+      }
+      expect(cancelled).toBe(true);
+      expect(send).not.toHaveBeenCalled();
+      expect(listPendingSubagentNotifications({ childConvId: id }).map(record => record.task))
+        .toEqual(mode.endsWith("replacement") ? ["different"] : []);
+      const notice = queued ? broadcast.mock.calls.map(([event]) => event).find(event => event.type === "queue_notice")
+        : events.find(event => event.type === "error" && event.reqId === "manual");
+      expect(notice).toMatchObject({ message: expect.stringContaining("task changed") });
+    } finally {
+      setQueuePumpDelayForTest(null);
+      broadcast.mockRestore();
+      call.mockRestore();
+      send.mockRestore();
+    }
+  },
+);
 
 test("an idle entry cannot move ahead of a replay already reading its child's task", async () => {
   const id = cold(prompt("task", LONG_AGO)), parent = cold(prompt("parent", LONG_AGO));
