@@ -240,10 +240,26 @@ function streamThinking(state: CodexStreamState, itemId: string, text: string): 
 }
 
 /** Complete an item's text from its final copy: what the deltas did not carry. */
-function completeStreamed(state: CodexStreamState, itemId: string, full: string, stream: (text: string) => void): void {
+function completeStreamed(state: CodexStreamState, itemId: string, full: string, type: "text" | "thinking"): void {
   const sent = state.streamed.get(itemId) ?? "";
-  if (full.startsWith(sent)) stream(full.slice(sent.length));
-  else if (!sent) stream(full);
+  if (full.startsWith(sent)) {
+    const stream = type === "text" ? streamText : streamThinking;
+    stream(state, itemId, full.slice(sent.length));
+  } else if (itemId && full) {
+    // A missing middle delta needs a replacement, not an appended suffix.
+    // Only replace an intact live item: some of a split item may already
+    // have been committed before a tool or a steer.
+    let replacement: ContentBlock | undefined;
+    if (type === "text" && state.textItem === itemId && state.pendingText === sent) {
+      state.pendingText = full;
+      replacement = { type: "text", text: full };
+    } else if (type === "thinking" && state.thinkingItem === itemId && state.pendingThinking === sent) {
+      state.pendingThinking = full;
+      replacement = { type: "thinking", text: full, signature: "" };
+    }
+    // An open tool's commit restores or includes the corrected block.
+    if (replacement && !state.openToolUses.size) state.callbacks.onBlocksUpdate?.([...state.blocks, replacement]);
+  }
   retireTextItem(state, itemId);
 }
 
@@ -501,14 +517,7 @@ function handleItemCompleted(state: CodexStreamState, item: Json): void {
     case "agentMessage": {
       state.retryItem = undefined;
       const full = str(item.text) ?? "";
-      if (id && item.phase === "final_answer" && full && state.textItem === id
-        && state.streamed.get(id) === state.pendingText && !full.startsWith(state.pendingText)) {
-        // A gap between deltas cannot be repaired by appending a suffix.
-        // An open tool's commit will restore this tail once it closes.
-        state.pendingText = full;
-        if (!state.openToolUses.size) state.callbacks.onBlocksUpdate?.([...state.blocks, { type: "text", text: full }]);
-      }
-      completeStreamed(state, id, full, text => streamText(state, id, text));
+      completeStreamed(state, id, full, "text");
       if (state.textItem !== id) return;
       if (item.phase === "final_answer" && (state.openToolUses.size || state.yieldableTools.size)) {
         // The answer's usage follows its completed item. A late command
@@ -521,7 +530,7 @@ function handleItemCompleted(state: CodexStreamState, item: Json): void {
     case "reasoning": {
       state.retryItem = undefined;
       const summary = Array.isArray(item.summary) ? (item.summary as unknown[]).filter((part): part is string => typeof part === "string").join("\n\n") : "";
-      completeStreamed(state, id, summary, text => streamThinking(state, id, text));
+      completeStreamed(state, id, summary, "thinking");
       if (state.thinkingItem === id) flushPending(state);
       return;
     }

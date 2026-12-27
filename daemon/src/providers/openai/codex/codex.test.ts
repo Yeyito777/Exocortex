@@ -103,7 +103,7 @@ function requests(): { method: string; params: Record<string, unknown> }[] {
   return readFileSync(requestLog, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
 }
 
-function replay(file: string, cb: Partial<StreamCallbacks> = {}) {
+function replay(file: string, cb: Partial<StreamCallbacks> = {}, omit?: (method: string, params: Record<string, unknown>) => boolean) {
   const rounds: ProviderRound[] = [];
   const text: string[] = [];
   const rates: number[] = [];
@@ -119,6 +119,7 @@ function replay(file: string, cb: Partial<StreamCallbacks> = {}) {
     const message = JSON.parse(line) as { method: string; params: Record<string, unknown> & { emittedAtMs?: number } };
     const item = message.params.item as { startedAtMs?: number; completedAtMs?: number } | undefined;
     now = item?.completedAtMs ?? item?.startedAtMs ?? now + 1;
+    if (omit?.(message.method, message.params)) continue;
     pushCodexNotification(state, message.method, message.params);
   }
   return { state, rounds, text, rates, result: finishCodexTurn(state) };
@@ -150,6 +151,39 @@ describe("Codex turn translation", () => {
     expect(spend.requests).toBe(4);
     expect(spend.unpricedRequests).toBe(0);
     expect(spend.estimatedCostUsd).toBeGreaterThan(0);
+  });
+
+  test("a missed commentary delta is restored before the first tool checkpoint", () => {
+    const updates: unknown[] = [];
+    const { rounds } = replay("turn-tools.jsonl", {
+      onBlocksUpdate: blocks => { updates.push(blocks); },
+    }, (method, params) => method === "item/agentMessage/delta" && params.delta === " steps");
+    const intro = { type: "text" as const, text: "I’ll run the steps in order." };
+    expect(rounds[0].blocks[0]).toEqual(intro);
+    expect(rounds[0].messages[0].content).toMatchObject([intro, { type: "tool_use", name: "exec_command" }]);
+    expect(updates).toEqual([[intro]]);
+  });
+
+  test("a missing reasoning summary part is repaired once before the answer", () => {
+    const updates: unknown[] = [];
+    const state = createCodexStreamState({
+      onText() {}, onThinking() {}, onBlocksUpdate: blocks => { updates.push(blocks); },
+    }, { cwd: "/work", threadId: "reasoning", fingerprint: "fp", model: "gpt-6.3-astra", accountKey: null });
+    const item = { type: "reasoning", id: "r", summary: ["One.", "Two.", "Three."] };
+    const delta = (part: string) => pushCodexNotification(state, "item/reasoning/summaryTextDelta", { itemId: item.id, delta: part });
+    delta("One.");
+    pushCodexNotification(state, "item/reasoning/summaryPartAdded", { itemId: item.id });
+    delta("Three.");
+    pushCodexNotification(state, "item/completed", { item });
+    pushCodexNotification(state, "item/completed", { item });
+    pushCodexNotification(state, "item/completed", { item: { type: "agentMessage", id: "a", phase: "final_answer", text: "Done." } });
+    const result = finishCodexTurn(state);
+    const thinking = "One.\n\nTwo.\n\nThree.";
+    expect(result.thinking).toBe(thinking);
+    expect(result.transcriptMessages?.[0].content).toEqual([
+      { type: "thinking", thinking, signature: "" }, { type: "text", text: "Done." },
+    ]);
+    expect(updates).toEqual([[{ type: "thinking", text: thinking, signature: "" }]]);
   });
 
   test("a command left running holds its round open; a patch and the command close it together", () => {
