@@ -530,10 +530,15 @@ export function finishReceiptChecks(entries: readonly QueuedMessage[], checks: r
   return removed;
 }
 
+/** A receipt recognized on reconnect must outlive a trim of its prompt. */
+export function noteQueueDelivery(id: string): void {
+  settledIds.add(id);
+}
+
 /** Only commands such as /compact can be consumed without storing a prompt. */
 export function removeDeliveredMessages(ids: readonly string[], promptStored = true): number {
   const removed = removeEntries(ids, promptStored ? "delivery" : "withdrawal");
-  for (const id of ids) settledIds.add(id);
+  for (const id of ids) noteQueueDelivery(id);
   return removed;
 }
 

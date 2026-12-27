@@ -35,7 +35,7 @@ function admissionKey(send: DirectSend): string {
   return `${send.convId}\n${send.startedAt}\n${send.directSendId ?? ""}`;
 }
 
-/** Direct sends whose prompt this daemon stored. */
+/** Direct sends this daemon committed or recognized in an older transcript. */
 const stored = new Set<string>();
 
 /** For every direct send, once its prompt is in the transcript. */
@@ -80,7 +80,9 @@ export async function runDirectSendOnce(
     }
     return null;
   }
-  if (alreadyStored || stored.has(key)) {
+  // The ack can be lost again, and a trim can remove the matching history row.
+  if (alreadyStored) stored.add(key);
+  if (stored.has(key)) {
     ack(server, client, send);
     return null;
   }

@@ -291,6 +291,34 @@ test("an idle entry cannot move ahead of a replay already reading its child's ta
   }
 });
 
+test.each(["direct", "queue"])("a %s receipt recognized after restart still counts after a trim and a second reconnect", async kind => {
+  const key = crypto.randomUUID();
+  const first = createStoredUserMessage(key, "gpt-6.1-sol", LONG_AGO, undefined,
+    kind === "direct" ? { directSendId: key } : { queueEntryId: key });
+  const id = cold(first, prompt("later", LONG_AGO + 1));
+  const retry = async () => {
+    events.length = 0;
+    // Even if a broken receipt check misses, the test can never launch a model.
+    convStore.beginStreamHandoff(id);
+    try {
+      if (kind === "queue") await queue(id, key);
+      else await handle(client, { type: "send_message", reqId: key, convId: id, text: key, startedAt: LONG_AGO,
+        acceptAck: true, directSendId: key });
+      expect(events.find(e => e.reqId === key)?.type).toBe("ack");
+      expect(queuedIn(id)).toEqual([]);
+    } finally {
+      convStore.clearQueuedMessages(id);
+      convStore.clearStreamHandoff(id);
+    }
+  };
+  await retry();
+  await handle(client, { type: "trim_conversation", reqId: "trim", convId: id, mode: "messages", count: 1 });
+  await convStore.saved(id);
+  expect(events.find(e => e.reqId === "trim")?.type).toBe("ack");
+  expect(convStore.get(id)!.messages.map(m => m.metadata?.startedAt)).toEqual([LONG_AGO + 1]);
+  await retry();
+});
+
 test.each(["direct", "queue", "report", "started", "finished", "same clock"])(
   "a cold %s receipt survives an earlier client clock on later prompts", async kind => {
     const taskId = crypto.randomUUID();

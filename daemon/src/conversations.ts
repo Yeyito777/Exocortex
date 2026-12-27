@@ -72,7 +72,7 @@ export {
   countQueuedMessages, getQueuedMessages, getQueuedMessageById, listQueuedMessages, listInternalQueuedMessages, hasQueuedUserSteer, hasQueuedNextTurn, waitsForTurnEnd,
   holdQueuedPosition, holdQueuedInputs, storeTakenMessages, storingTakenMessage, pushQueuedMessage, pushGlobalIdleQueuedMessage, queuedMessageSettled, queuedMessageEdit, queuedChangesStored, steerGlobalIdleQueuedMessage, drainQueuedMessages,
   clearQueuedMessages, clearAllQueuedMessages, removeQueuedMessage, removeQueuedMessageById, pullBackQueuedMessage,
-  removeQueuedMessagesById, removeDeliveredMessages, queuedMessageDelivered, updateQueuedMessage, moveQueuedMessage, tryChangeQueuedInput,
+  removeQueuedMessagesById, removeDeliveredMessages, noteQueueDelivery, queuedMessageDelivered, updateQueuedMessage, moveQueuedMessage, tryChangeQueuedInput,
   persistQueuedMessagesSnapshot,
   suspendQueuedMessageDelivery, resumeQueuedMessageDelivery, isQueuedMessageDeliverySuspended,
   loadQueuedMessagesFromDisk, setQueuedMessagesChangedListener, observeQueuedMessages, setMessageQueuePersistenceFailureForTest,
