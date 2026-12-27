@@ -95,6 +95,26 @@ function wordMatchQuality(text: string, at: number, end: number, segmentStart: n
   return /[\p{L}\p{N}]/u.test(text[at - 1]) ? 3 : 2;
 }
 
+/** In the final segment every remaining word must be consecutive. Find
+ * the first complete phrase without recursing once per word of a title. */
+function matchPhrase(text: string, start: number, query: SlashQuery, from: number): PathMatch | null {
+  const { words, trailingSpace } = query;
+  const phrase = from === words.length - 1 && !trailingSpace
+    ? words[from]
+    : words.slice(from).join(" ") + (trailingSpace ? " " : "");
+  let at = text.indexOf(phrase, start);
+  if (at < 0 || (trailingSpace && at + phrase.length === text.length)) return null;
+  let score = 0;
+  const ranges: MatchRange[] = [];
+  for (let i = from; i < words.length; i++) {
+    const end = at + words[i].length;
+    score += wordMatchQuality(text, at, end, start, text.length);
+    ranges.push({ start: at, end });
+    at = end + 1;
+  }
+  return { score, ranges };
+}
+
 /**
  * Match query words against a completion path (lowercased segments).
  *
@@ -137,14 +157,17 @@ function matchCompletionPath(
         continue;
       }
 
+      if (segment === lastSegment) {
+        const tail = matchPhrase(text, starts[lastSegment], query, wordIndex);
+        if (!tail) return null;
+        for (let i = 0; i < tail.ranges.length; i++) ranges[wordIndex + i] = tail.ranges[i];
+        return tail.score;
+      }
+
       const end = at + word.length;
       const quality = wordMatchQuality(text, at, end, starts[segment], starts[segment] + segments[segment].length);
-
       if (wordIndex === words.length - 1) {
-        const landsInLast = trailingSpace
-          ? text[end] === " " && end + 1 < text.length && segmentAt(end + 1) === lastSegment
-          : segment === lastSegment;
-        if (!landsInLast) continue;
+        if (!trailingSpace || text[end] !== " " || end + 1 >= text.length || segmentAt(end + 1) !== lastSegment) continue;
         ranges[wordIndex] = { start: at, end };
         return quality;
       }
@@ -177,8 +200,11 @@ function matchPath(
   let best: PathMatch | null = null;
   let nameRanges: MatchRange[] = [];
   for (let i = 0; i < lastForms.length; i++) {
+    if (i > 0 && lastForms[i] === lastForms[0]) continue;
     if (!query.trailingSpace && !lastForms[i].includes(lastWord)) continue;
-    const match = matchCompletionPath([...parents, lastForms[i]], query, includesRoot ? 0 : undefined);
+    const match = path.length === 1
+      ? matchPhrase(lastForms[i], 0, query, 0)
+      : matchCompletionPath([...parents, lastForms[i]], query, includesRoot ? 0 : undefined);
     if (!match) continue;
     if (i === 0) nameRanges = match.ranges;
     if (!best || match.score < best.score) best = match;
@@ -209,7 +235,7 @@ function pathCompletion(
   belowExact = false,
 ): SlashCompletion {
   const last = path[path.length - 1];
-  const name = path.map(item => item.name).join(" ");
+  const name = path.length === 1 ? last.name : path.map(item => item.name).join(" ");
   // Root segments match without their slash; skip ranges if lowercasing changed lengths.
   const offset = name.startsWith("/") ? 1 : 0;
   const matchRanges = textRanges.length > 0 && name.toLowerCase().length === name.length
@@ -227,7 +253,7 @@ function pathCompletion(
     name,
     desc: last.desc,
     ...(last.colorSwatches ? { colorSwatches: last.colorSwatches } : {}),
-    insertText: typedPrefix + path.map(completionInsertText).join(" "),
+    insertText: typedPrefix + (path.length === 1 ? completionInsertText(last) : path.map(completionInsertText).join(" ")),
     ...highlight,
     ...exact,
   };
@@ -283,7 +309,9 @@ function searchAnchoredArgs(raw: string, registry: ArgRegistry): RankedCompletio
     if (query.words.length === 0) {
       return (registry[key] ?? []).map(item => ({ completion: pathCompletion([item], typedPrefix, [], belowExact), depth: 1, score: 0 }));
     }
-    return rankPaths(completionPaths(registry, key, []), query, false, typedPrefix, belowExact);
+    // Flat registries such as /queue can have thousands of leaf names.
+    const paths = keys.length === 1 ? registry[key].map(item => [item]) : completionPaths(registry, key, []);
+    return rankPaths(paths, query, false, typedPrefix, belowExact);
   }
   return null;
 }

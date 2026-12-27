@@ -137,6 +137,21 @@ describe("slash shorthand resolution", () => {
     expect(commandCompletions(state, "/ue ").filter(item => item.name.startsWith("/queue "))).toHaveLength(100);
   });
 
+  test("a pasted /queue title matches as one phrase, even with thousands of words", () => {
+    const state = fixture();
+    const title = "build ".repeat(20_000) + "done";
+    state.sidebar.conversations = [{
+      id: "job", title, provider: "openai", model: "gpt-5.4", effort: "high", fastMode: false,
+      createdAt: 1, updatedAt: 1, messageCount: 0, marked: false, pinned: false, streaming: false, unread: false, sortOrder: 1,
+    }];
+    for (const root of ["/queue", "/q"]) {
+      const [item] = commandCompletions(state, root + " " + title);
+      expect(item.insertText).toBe("/queue " + title);
+      expect(item.matchRanges).toHaveLength(root === "/queue" ? 20_001 : 20_002);
+      expect(item.matchRanges?.at(-1)?.end).toBe(item.name.length);
+    }
+  });
+
   test("resolved text runs as the full command or inline modifier", () => {
     const state = fixture();
     expect(tryCommand(resolveSlashShorthands(state, "/mod opus"), state)).toEqual({ type: "handled" });
