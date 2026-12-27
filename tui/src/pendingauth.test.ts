@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { confirmEditMessage, openEditMessageModal } from "./editmessage";
-import { beginConversationLoad } from "./events/conversations";
+import { handleEvent } from "./events";
+import { beginOptimisticConversation, beginConversationLoad } from "./events/conversations";
 import type { DaemonActions } from "./events/types";
 import { createMessageMetadata, type UserMessage } from "./messages";
 import { bindWaitingDraft, isPendingAuthEcho, takePendingAuthSend, takeSignedInBackgroundDraft, waitForSignIn } from "./pendingauth";
@@ -130,4 +131,37 @@ test("a local sign-in wait does not add to stored rewind indices", () => {
   state.messages.push({ role: "user", text: "from a peer", metadata: createMessageMetadata(43, state.model) });
   openEditMessageModal(state);
   expect(confirmEditMessage(state)).toMatchObject({ action: "edit_sent", userMessageIndex: 8 });
+});
+
+test("a refused draft creation keeps held follow-ups recoverable without sending them elsewhere", () => {
+  const state = createInitialState();
+  const first = wait(state, "first");
+  const second = wait(state, "follow-up");
+  second.images = [{ mediaType: "image/png", base64: "QQ==", sizeBytes: 1 }];
+  state.authByProvider[state.provider] = true;
+  takePendingAuthSend(state, false);
+  bindWaitingDraft(state, "created");
+  beginOptimisticConversation(state, { firstPrompt: first, convId: "created", folderId: null, title: "pending", provider: state.provider,
+    model: state.model, effort: state.effort, fastMode: state.fastMode });
+  handleEvent({ type: "error", convId: "created", message: "creation refused" }, state, daemon);
+  expect(state.convId).toBeNull();
+  expect(takePendingAuthSend(state, false)).toBeNull();
+  expect(takeSignedInBackgroundDraft(state)).toBeNull();
+  openEditMessageModal(state);
+  expect(confirmEditMessage(state).action).toBe("edit_waiting");
+  expect(state.inputBuffer).toBe("follow-up");
+  expect(state.pendingImages).toEqual(second.images);
+  expect(state.pendingAuthQueue).toEqual([]);
+  openEditMessageModal(state);
+  expect(state.editMessagePrompt?.items.map(item => item.text)).toEqual(["first"]);
+  state.convId = "elsewhere";
+  expect(confirmEditMessage(state).action).toBe("stale_message");
+  expect(state.inputBuffer).toBe("follow-up");
+  openEditMessageModal(state);
+  expect(state.editMessagePrompt).toBeNull();
+  state.convId = null;
+  openEditMessageModal(state);
+  expect(confirmEditMessage(state).action).toBe("edit_waiting");
+  expect(state.inputBuffer).toBe("first");
+  expect(state.keptDrafts.size).toBe(0);
 });

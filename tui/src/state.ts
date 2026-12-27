@@ -125,6 +125,7 @@ export interface EditMessageItem {
   text: string;
   isQueued: boolean;
   waitingForSignIn?: true;
+  keptDraft?: true;
   images?: ImageAttachment[];
   /** Original local message object, when this item represents a rendered user message. */
   message?: UserMessage;
@@ -360,6 +361,8 @@ export interface RenderState {
   unconfirmedSends: UnconfirmedSend[];
   /** Messages blocked on login; auto-sent after successful authentication. */
   pendingAuthQueue: AuthQueuedMessage[];
+  /** Unsent prompts from refused new chats on this route. Manual recall only. */
+  keptDrafts: Set<UserMessage>;
   /** Pending system instructions to apply after a conversation is created. */
   pendingSystemInstructions: string | null;
   /** Whether a just-created conversation should auto-generate its title. */
@@ -1013,6 +1016,7 @@ export function createInitialState(): RenderState {
     pendingSend: { active: false, text: "" },
     unconfirmedSends: [],
     pendingAuthQueue: [],
+    keptDrafts: new Set(),
     pendingSystemInstructions: null,
     pendingGenerateTitleOnCreate: false,
     pendingQueuedDraftConvId: null,

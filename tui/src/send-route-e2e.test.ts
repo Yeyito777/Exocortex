@@ -54,3 +54,25 @@ test("a sign-in wait survives /ssh cancel and goes only on its original route", 
   await waitFor(() => remote.commands.some(c => c.type === "send_message"));
   expect(remote.commands.filter(c => c.type === "send_message").map(c => c.text)).toEqual(["original draft"]);
 }, 15_000);
+
+test("an unsent SSH draft appears in Ctrl-W only on a blank draft on its own route", async () => {
+  if (process.platform === "win32") return;
+  const { fakeDaemon: remote, screen, proc } = await launch("ssh");
+  const rows = () => screen.plainRows().join("\n");
+  proc.stdin.write("for the remote only\r");
+  const command = await waitFor(() => remote.commands.find(c => c.type === "new_conversation"));
+  remote.broadcast({ type: "error", convId: command.convId, reqId: command.reqId, message: "remote refused" });
+  await waitFor(() => rows().includes("remote refused"));
+  proc.stdin.write("/ssh cancel\r");
+  await waitFor(() => rows().includes("Connected daemon: local"));
+  proc.stdin.write("\x17/ssh fixture");
+  await waitFor(() => rows().includes("/ssh fixture") || rows().includes("Edit message:"));
+  expect(rows()).not.toContain("for the remote only");
+  expect(rows()).not.toContain("Edit message:");
+  proc.stdin.write("\r");
+  await waitFor(() => rows().includes("Connected daemon: SSH alias fixture"));
+  proc.stdin.write("\x10\x17");
+  await waitFor(() => rows().includes("Edit message:"));
+  expect(rows()).toContain("for the remote only");
+  expect(remote.commands.filter(c => c.type === "new_conversation")).toHaveLength(1);
+}, 15_000);

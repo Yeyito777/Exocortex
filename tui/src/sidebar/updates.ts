@@ -158,9 +158,9 @@ export function focusNearestSidebarDisplayEntry(sidebar: SidebarState, preferred
  * precedes a replayed create) must not drop that row.
  */
 function keepOptimisticConversations(sidebar: SidebarState, conversations: ConversationSummary[]): ConversationSummary[] {
-  if (sidebar.optimisticConversationIds.size === 0) return conversations;
-  for (const conv of conversations) sidebar.optimisticConversationIds.delete(conv.id);
-  const pending = sidebar.conversations.filter(conv => sidebar.optimisticConversationIds.has(conv.id));
+  if (sidebar.optimisticConversations.size === 0) return conversations;
+  for (const conv of conversations) sidebar.optimisticConversations.delete(conv.id);
+  const pending = sidebar.conversations.filter(conv => sidebar.optimisticConversations.has(conv.id));
   return pending.length === 0 ? conversations : [...pending, ...conversations].sort(compareSidebarOrder);
 }
 
@@ -220,7 +220,7 @@ export function updateConversationList(
 
 export function updateConversation(sidebar: SidebarState, summary: ConversationSummary | null | undefined): void {
   if (!summary) return;
-  sidebar.optimisticConversationIds.delete(summary.id);
+  sidebar.optimisticConversations.delete(summary.id);
   const previous = conversationById(sidebar, summary.id);
   const idx = previous ? sidebar.conversations.indexOf(previous) : -1;
   if (idx !== -1) {

@@ -71,6 +71,20 @@ export function recallWaitingMessage(state: RenderState, echo: UserMessage): boo
   return true;
 }
 
+/** The reserved chat never existed. Neither auto-send its waiting
+ * follow-ups on a later sign-in nor strand them under its unused id. */
+export function keepRefusedDraft(state: RenderState, convId: string, first?: UserMessage): boolean {
+  const held = state.pendingAuthQueue.filter(entry => entry.convId === convId);
+  if (!first && !held.length) return false;
+  if (first) state.keptDrafts.add(first);
+  for (const entry of held) state.keptDrafts.add(entry.echo);
+  if (held.length) {
+    state.pendingAuthQueue = state.pendingAuthQueue.filter(entry => entry.convId !== convId);
+    if (convId === state.convId) dropLoginRequiredNotices(state);
+  }
+  return true;
+}
+
 /** Once a blank chat is created, its other waiting messages belong there. */
 export function bindWaitingDraft(state: RenderState, convId: string, draft?: AuthQueuedMessage["draft"]): void {
   for (const entry of state.pendingAuthQueue) {

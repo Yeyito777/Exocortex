@@ -73,6 +73,8 @@ import { pruneFoldedCards } from "../sidecards";
  */
 export function beginOptimisticConversation(state: RenderState, conversation: OptimisticConversation): void {
   addOptimisticConversation(state.sidebar, conversation);
+  // A refused draft stays available to recall, outside this new chat.
+  if (state.keptDrafts.size) state.messages = state.messages.filter(row => row.role !== "user" || !state.keptDrafts.has(row));
   state.convId = conversation.convId;
   state.goal = null;
   state.btw = null;

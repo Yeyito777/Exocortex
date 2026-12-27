@@ -27,6 +27,7 @@ import {
   handleConversationsList,
   handleConversationUpdated,
 } from "./events/conversations";
+import { keepRefusedDraft } from "./pendingauth";
 import { removeOptimisticConversation } from "./sidebar";
 import {
   applyPreservedToolResultOutputs,
@@ -192,9 +193,12 @@ export function handleEvent(
       // an opened one returns to the draft once the error is shown below.
       // A follow-up may fail first. While the creation itself still
       // awaits a reply, preserve both its row and the pending response.
-      const creating = !!event.convId && state.sidebar.optimisticConversationIds.has(event.convId)
+      const creating = !!event.convId && state.sidebar.optimisticConversations.has(event.convId)
         && daemon.hasUnresolvedCreation?.(event.convId);
+      const first = event.convId ? state.sidebar.optimisticConversations.get(event.convId) : undefined;
       const rejectedCreation = !creating && event.convId !== undefined && removeOptimisticConversation(state.sidebar, event.convId);
+      const kept = rejectedCreation && keepRefusedDraft(state, event.convId!, first);
+      const refusal = kept ? `Message not sent. Kept in this window. ${event.message}` : event.message;
       // Rejected queue/BTW mutations settle the optimistic UI they created.
       const rejectedQueueEntry = settleRejectedQueueRequest(state, event.reqId, event.message);
       // Sent from the chat view: its bubble says it was not delivered.
@@ -210,8 +214,8 @@ export function handleEvent(
       }
       // Only show errors for the current conversation (or unscoped errors).
       if (event.convId && event.convId !== state.convId) {
-        // The user left a rejected creation; its message is gone, so say so here.
-        if (rejectedCreation) pushSystemMessage(state, `✗ Could not create conversation: ${event.message}`, theme.error);
+        // Give the reason here without displaying a private message in a different chat.
+        if (rejectedCreation) pushSystemMessage(state, kept ? `✗ ${refusal}` : `✗ Could not create conversation: ${event.message}`, theme.error);
         else if (rejectedQueueEntry) pushSystemMessage(state, `✗ Could not queue message: ${event.message}`, theme.error);
         break;
       }
@@ -239,10 +243,10 @@ export function handleEvent(
       // while streaming, an older-history page) must not hide the live turn.
       if (event.convId === state.convId && state.pendingAI && state.pendingAI.blocks.length === 0
           && !creating && (rejectedCreation || isFailedSendOfPendingAI(state, event.reqId))) clearPendingAI(state);
-      if (event.quiet) break;
+      if (event.quiet && !rejectedCreation) break;
       pushSystemMessage(state, /^Unknown command: provider_proxy\b/.test(event.message)
         ? "✗ The connected Exocortex daemon does not support /proxy; update it."
-        : `✗ ${event.message}`, theme.error);
+        : `✗ ${refusal}`, theme.error);
       if (rejectedCreation) {
         // Keep the echoed message and error; the next send creates a fresh conversation.
         state.convId = null;

@@ -34,3 +34,47 @@ test("a rejection carrying only the creation request ID still releases its optim
   expect(sends()[1].type).toBe("new_conversation");
   expect(sends()[1].convId).not.toBe(create.convId);
 }, 15_000);
+
+test("a rejected first message after leaving it is recoverable in a blank draft, never sent automatically", async () => {
+  if (process.platform === "win32") return;
+  const { proc, screen, fakeDaemon: { broadcast, commands } } = await launch("local");
+  const rows = () => screen.plainRows().join("\n");
+  proc.stdin.write("first private caption\r");
+  const create = await waitFor(() => commands.find(c => c.type === "new_conversation"));
+  proc.stdin.write("\x10");
+  await waitFor(() => commands.some(c => c.type === "unsubscribe" && c.convId === create.convId));
+  proc.stdin.write("new draft");
+  await waitFor(() => rows().includes("new draft"));
+  broadcast({ type: "error", reqId: create.reqId, convId: create.convId, message: "first refused" });
+  await waitFor(() => rows().includes("first refused"));
+  expect(rows()).toContain("Message not sent. Kept in this window.");
+  expect(rows()).not.toContain("first private caption");
+  expect(rows()).toContain("new draft");
+  proc.stdin.write("\x17");
+  await waitFor(() => rows().includes("Edit message:"));
+  expect(rows()).toContain("first private caption");
+  proc.stdin.write("\r");
+  await waitFor(() => screen.plainRows().slice(17).join("").includes("first private caption"));
+  expect(commands.filter(c => c.type === "new_conversation")).toHaveLength(1);
+}, 15_000);
+
+test("a bad inline modifier in abandoned draft audio cannot land in another chat", async () => {
+  if (process.platform === "win32") return;
+  const { proc, screen, holdSpace, fakeDaemon: { broadcast, commands } } = await launch("local");
+  const rows = () => screen.plainRows().join("\n");
+  await holdSpace();
+  proc.stdin.write("\r");
+  const upload = await waitFor(() => commands.find(c => c.type === "transcribe_audio"));
+  proc.stdin.write("\x10");
+  await waitFor(() => !rows().includes("Transcribing…"));
+  broadcast({ type: "conversation_created", convId: "elsewhere", provider: "openai", model: "gpt-5.5",
+    effort: "high", fastMode: false });
+  await waitFor(() => commands.some(c => c.type === "subscribe" && c.convId === "elsewhere"));
+  broadcast({ type: "transcription_result", reqId: upload.reqId, text: "private voice /model" });
+  await waitFor(() => rows().includes("Kept in this window") || rows().includes("private voice"));
+  expect(rows()).not.toContain("private voice");
+  proc.stdin.write("\x10\x17");
+  await waitFor(() => rows().includes("Edit message:"));
+  expect(rows()).toContain("private voice /model");
+  expect(commands.filter(c => c.type === "new_conversation" || c.type === "send_message")).toEqual([]);
+}, 15_000);

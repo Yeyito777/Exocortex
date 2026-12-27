@@ -1,4 +1,4 @@
-import { topUnpinnedOrder, type ConversationSummary, type EffortLevel, type FastMode, type ModelId, type ProviderId } from "../messages";
+import { topUnpinnedOrder, type UserMessage, type ConversationSummary, type EffortLevel, type FastMode, type ModelId, type ProviderId } from "../messages";
 import { focusTargetAfterRemovingSidebarItems } from "./removal";
 import { focusSidebarItem } from "./selection";
 import { insertConversation, removeConversationAt, type SidebarState } from "./state";
@@ -12,6 +12,7 @@ export interface OptimisticConversation {
   fastMode: FastMode;
   folderId: string | null;
   title: string;
+  firstPrompt?: UserMessage;
 }
 
 /** Mirror the daemon, which places new conversations here. */
@@ -57,23 +58,23 @@ export function addOptimisticConversation(sidebar: SidebarState, conversation: O
     folderId,
     ...(ownerChat ? { ownerChat: true as const } : {}),
   };
-  sidebar.optimisticConversationIds.add(summary.id);
+  sidebar.optimisticConversations.set(summary.id, conversation.firstPrompt);
   insertConversation(sidebar, 0, summary);
   syncSelectedIndex(sidebar);
 }
 
 export function isOptimisticConversation(sidebar: SidebarState, convId: string): boolean {
-  return sidebar.optimisticConversationIds.has(convId);
+  return sidebar.optimisticConversations.has(convId);
 }
 
 /** The daemon created it. Returns whether the row was still optimistic. */
 export function acknowledgeOptimisticConversation(sidebar: SidebarState, convId: string): boolean {
-  return sidebar.optimisticConversationIds.delete(convId);
+  return sidebar.optimisticConversations.delete(convId);
 }
 
 /** The daemon rejected the creation. Returns whether there was a row to remove. */
 export function removeOptimisticConversation(sidebar: SidebarState, convId: string): boolean {
-  if (!sidebar.optimisticConversationIds.delete(convId)) return false;
+  if (!sidebar.optimisticConversations.delete(convId)) return false;
   const idx = sidebar.conversations.findIndex(conv => conv.id === convId);
   if (idx === -1) return true;
   const item = { type: "conversation" as const, id: convId };

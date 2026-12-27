@@ -185,7 +185,7 @@ state.scratchpads = new ScratchpadStore(join(runtimeDir(), "scratchpad-cache.jso
 const routeViews = new RouteViewStates(savedStartingState);
 // Unsent messages are scoped like conversation ids. Keep the actual bubbles
 // in this TUI only, out of the saved route views.
-const routeSends = new Map<string, Pick<typeof state, "pendingAuthQueue" | "failedSends">>();
+const routeSends = new Map<string, Pick<typeof state, "pendingAuthQueue" | "failedSends" | "keptDrafts">>();
 let activeRouteKey = daemonRouteKey(null);
 if (savedStartingState) applyTuiStartingState(state, savedStartingState, routeViews);
 // The prompt a restart or crash left unsent comes back (promptdrafts.ts).
@@ -765,13 +765,14 @@ function resetForDaemonRouteSwitch(newRouteKey: string): void {
   state.sidebar.updateStatus = updateStatus;
   state.queuedMessages = [];
   state.pendingQueueRemovalIds.clear();
-  if (state.pendingAuthQueue.length || state.failedSends.length) {
-    routeSends.set(activeRouteKey, { pendingAuthQueue: state.pendingAuthQueue, failedSends: state.failedSends });
+  if (state.pendingAuthQueue.length || state.failedSends.length || state.keptDrafts.size) {
+    routeSends.set(activeRouteKey, { pendingAuthQueue: state.pendingAuthQueue, failedSends: state.failedSends, keptDrafts: state.keptDrafts });
   }
   const returning = routeSends.get(newRouteKey);
   routeSends.delete(newRouteKey);
   state.pendingAuthQueue = returning?.pendingAuthQueue ?? [];
   state.failedSends = returning?.failedSends ?? [];
+  state.keptDrafts = returning?.keptDrafts ?? new Set();
   state.replyTarget = null;
   state.pendingSend = { active: false, text: "" };
   state.pendingImages = [];
@@ -1234,7 +1235,7 @@ function maybeFlushPendingAuthQueue(): boolean {
     const { draft, echo } = left;
     const convId = generateClientConversationId();
     bindWaitingDraft(state, convId, draft);
-    addOptimisticConversation(state.sidebar, { convId, ...draft, title: PENDING_TITLE });
+    addOptimisticConversation(state.sidebar, { convId, ...draft, title: PENDING_TITLE, firstPrompt: echo });
     daemon.createConversation(draft.provider, draft.model, PENDING_TITLE, draft.effort, draft.fastMode,
       { text: echo.text, images: echo.images, startedAt: Date.now() }, draft.folderId, undefined, convId);
   }
@@ -1936,7 +1937,7 @@ function sendDirectly(messageText: string, images?: ImageAttachment[], options: 
     bindWaitingDraft(state, convId);
     beginOptimisticConversation(state, {
       convId, provider: state.provider, model: state.model, effort: state.effort, fastMode: state.fastMode,
-      folderId, title: PENDING_TITLE,
+      folderId, title: PENDING_TITLE, firstPrompt: echo,
     });
     daemon.createConversation(
       selection.provider, selection.model, PENDING_TITLE, selection.effort, selection.fastMode,
@@ -2063,11 +2064,15 @@ function completePendingVoiceTranscription(submission: SubmittedVoiceTranscripti
 }
 
 function restoreVoiceTranscript(submission: SubmittedVoiceTranscription, finalText: string, failure: string): void {
+  const visible = isPendingVoiceVisible(submission);
   pendingVoiceSubmissions.delete(submission);
   removePendingVoiceEcho(submission);
   if (submission.convId) {
     restoreRefusedPrompt(state, { convId: submission.convId, startedAt: submission.startedAt,
       message: { ...submission.message, text: finalText } }, failure);
+  } else if (!visible) {
+    state.keptDrafts.add({ ...submission.message, text: finalText });
+    pushSystemMessage(state, `✗ Message not sent. Kept in this window. ${failure}`, theme.error);
   } else {
     state.inputBuffer = state.inputBuffer ? `${state.inputBuffer}\n${finalText}` : finalText;
     state.cursorPos = state.inputBuffer.length;
@@ -2187,7 +2192,7 @@ function sendVoiceTranscript(submission: SubmittedVoiceTranscription, finalText:
   const convId = generateClientConversationId();
   addOptimisticConversation(state.sidebar, {
     convId, provider: submission.provider, model: submission.model, effort: submission.effort,
-    fastMode: submission.fastMode, folderId: submission.folderId, title: PENDING_TITLE,
+    fastMode: submission.fastMode, folderId: submission.folderId, title: PENDING_TITLE, firstPrompt: submission.message,
   });
   daemon.createConversation(submission.provider, submission.model, PENDING_TITLE, submission.effort, submission.fastMode, {
     text: messageText,

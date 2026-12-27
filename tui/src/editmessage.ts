@@ -34,10 +34,18 @@ export function openEditMessageModal(state: RenderState): void {
   const includedMessages = new Set<object>();
   const submittedVoiceMessage = state.voiceMessage?.message;
 
+  // A first prompt can be refused after the owner has already left it.
+  // Only a blank draft on this route can recall it, never a live chat.
+  if (state.convId === null) for (const message of state.keptDrafts) {
+    items.push({ userMessageIndex: EDIT_INDEX_QUEUED, keptDraft: true, text: message.text,
+      images: message.images, message, isQueued: false });
+  }
+
   // Collect sent user messages
   let userIdx = state.historyStartUserIndex;
   for (const msg of state.messages) {
     if (msg.role === "user") {
+      if (state.keptDrafts.has(msg)) continue;
       const absoluteUserIdx = userIdx;
       const waiting = isPendingAuthEcho(state, msg);
       const voice = !waiting && submittedVoiceMessage && samePendingVoiceEcho(msg, submittedVoiceMessage);
@@ -186,7 +194,7 @@ export function editMessageItemIndexAtMouse(
 
 /** These rows have no daemon ordinal, even if a peer has posted after them. */
 function localPrompt(state: RenderState, message: UserMessage): boolean {
-  return isPendingAuthEcho(state, message) || !!state.voiceMessage && samePendingVoiceEcho(message, state.voiceMessage.message);
+  return state.keptDrafts.has(message) || isPendingAuthEcho(state, message) || !!state.voiceMessage && samePendingVoiceEcho(message, state.voiceMessage.message);
 }
 
 function userRowIndex(state: RenderState, userMessageIndex: number): number {
@@ -244,7 +252,11 @@ export function confirmEditMessage(state: RenderState): EditConfirmResult {
   // A peer prompt can take the slot of an optimistic send while Ctrl+W
   // stays open. Never cut at that slot on the strength of its clock alone.
   let target: UserMessage | undefined;
-  if (item.waitingForSignIn) {
+  if (item.keptDraft) {
+    if (!item.message || state.convId !== null || !state.keptDrafts.delete(item.message)) return { action: "stale_message" };
+    target = item.message;
+    state.messages = state.messages.filter(row => row !== target);
+  } else if (item.waitingForSignIn) {
     if (!item.sourceMessage || !recallWaitingMessage(state, item.sourceMessage)) return { action: "stale_message" };
     target = item.sourceMessage;
   } else if (!item.isQueued) {
@@ -278,7 +290,7 @@ export function confirmEditMessage(state: RenderState): EditConfirmResult {
     return { action: "edit_queued", text, queuedMessage: queued };
   }
 
-  if (item.waitingForSignIn) return { action: "edit_waiting" };
+  if (item.waitingForSignIn || item.keptDraft) return { action: "edit_waiting" };
 
   if (target?.contextCheckpoint) {
     state.contextTokens = target.contextCheckpoint.contextTokens;

@@ -1,4 +1,4 @@
-import type { ConversationSummary, FolderSummary, SidebarItemRef } from "../messages";
+import type { ConversationSummary, UserMessage, FolderSummary, SidebarItemRef } from "../messages";
 import { touchSidebar } from "./version";
 import type { SidebarSelectableItem } from "./items";
 import type { SidebarPromptState } from "./prompt";
@@ -34,8 +34,8 @@ export interface SidebarState {
   visualAnchor: SidebarItemRef | null;
   pendingFocusItem: SidebarSelectableItem | null;
   pendingFocusFolder: { name: string; parentId: string | null } | null;
-  /** Rows shown for creations the daemon has not acknowledged yet. */
-  optimisticConversationIds: Set<string>;
+  /** First prompts held only until the daemon acknowledges or refuses their new chats. */
+  optimisticConversations: Map<string, UserMessage | undefined>;
   /** Moves shown locally that the daemon has not settled yet, oldest first. */
   pendingMoves: PendingSidebarMove[];
   prompt: SidebarPromptState | null;
@@ -129,7 +129,7 @@ export function createSidebarState(folderView: SidebarFolderView = "tree"): Side
     visualAnchor: null,
     pendingFocusItem: null,
     pendingFocusFolder: null,
-    optimisticConversationIds: new Set(),
+    optimisticConversations: new Map(),
     pendingMoves: [],
     prompt: null,
     search: null,
