@@ -91,14 +91,23 @@ const down = link("down", data => process.stdout.write(data));
 const up = link("up", data => proxy.stdin.write(data));
 
 // Forward the daemon stream one JSON line at a time so each write is one event.
-let pending = Buffer.alloc(0);
+// Join a split line only at its newline. Recopying a 5 MB sidebar on each
+// chunk added tens of milliseconds on top of the simulated network delay.
+const pending: Buffer[] = [];
 proxy.stdout.on("data", (chunk: Buffer) => {
-  pending = Buffer.concat([pending, chunk]);
-  let newline: number;
-  while ((newline = pending.indexOf(0x0a)) !== -1) {
-    down(pending.subarray(0, newline + 1));
-    pending = pending.subarray(newline + 1);
+  let from = 0;
+  for (let newline = chunk.indexOf(0x0a); newline !== -1; newline = chunk.indexOf(0x0a, from)) {
+    const part = chunk.subarray(from, newline + 1);
+    if (pending.length) {
+      pending.push(part);
+      down(Buffer.concat(pending));
+      pending.length = 0;
+    } else {
+      down(part);
+    }
+    from = newline + 1;
   }
+  if (from < chunk.length) pending.push(chunk.subarray(from));
 });
 process.stdin.on("data", (chunk: Buffer) => {
   if (stripCaps.length === 0) return up(chunk);
