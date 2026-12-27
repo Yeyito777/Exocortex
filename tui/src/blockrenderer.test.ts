@@ -172,6 +172,32 @@ describe("rehydrated block render caching", () => {
     }
   });
 
+  test("a streaming table or fence settles prior blocks only while its boundary still matches", () => {
+    const block: Block = { type: "text", text: "" };
+    const update = (text: string) => {
+      block.text = text;
+      const live = paint(block);
+      expect(live).toEqual(renderBlockCached({ ...block }, 80, [], [], false));
+      return live;
+    };
+    paint(block);
+    const list = "- [Report](https://example.org/)\n";
+    const table = "| Test | Result |\n|---|---|\n| one | yes |\n";
+    for (const next of ["```ts\nconst n =", table, table + "Conclusion\nText"]) {
+      const first = update(list + next);
+      const later = update(block.text + " 1");
+      expect(later.links?.[0]).toBe(first.links?.[0]);
+      // Without the fence or table this emphasis can span the newline.
+      update(list + "*next\nline*");
+    }
+    update(table + "Following\ntext");
+    update(table + "| another test | no |\nFollowing\ntext");
+    update(table + "| partial");
+    update(block.text + " | yes |\n");
+    update("**First\n```ts\nx");
+    update("**First\nlast**");
+  });
+
   test("display math reuses settled text rows until a placeholder or its formula changes", () => {
     const block: Block = { type: "text", text: "" };
     paint(block);

@@ -12,11 +12,14 @@ import { wrapLinkedParagraphs } from "./linkwrap";
 export interface MarkdownPrefix {
   text: string;
   rows: number;
+  /** A following line that separated this paragraph or ended a run of table rows. */
+  nextLine?: string;
   blocks?: ExtractedDisplayMath["blocks"];
 }
 
 function matchesPrefix(prefix: MarkdownPrefix, text: string, display: ExtractedDisplayMath | null): boolean {
   if (!text.startsWith(prefix.text)) return false;
+  if (prefix.nextLine !== undefined && !text.startsWith(prefix.nextLine + "\n", prefix.text.length)) return false;
   // Identical placeholder lines can now refer to different expressions.
   // Literal placeholder characters also disable extraction for the whole text.
   if (!display || !prefix.blocks) return !display && !prefix.blocks;
@@ -150,17 +153,23 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
 
   let stableEnd = 0;
   let stableRows = 0;
+  let nextLine: string | undefined;
   let sawImageMathFence = false;
   let i = 0;
   // A rule, display or closed fence ends the preceding paragraph just
   // like a blank line. Its final line can still change until a newline.
-  const settle = () => {
+  const settle = (boundary?: string) => {
     if (trackPrefix && !sawImageMathFence && i < inputLines.length) {
       stableEnd = i;
       stableRows = result.length;
+      nextLine = boundary;
     }
   };
   while (i < inputLines.length) {
+    // The start of a table or fence can settle the preceding prose,
+    // and the first non-table line can settle a table. A rewrite of
+    // that line could make the two blocks one again.
+    if (trackPrefix && i > stableEnd && i + 1 < inputLines.length) settle(inputLines[i]);
     // Detect fenced code blocks: ```language ... ```
     // Only for assistant messages (bgRestore is the markdown-mode signal)
     const fenceMatch = bgRestore != null ? inputLines[i].match(FENCE_OPEN_RE) : null;
@@ -268,7 +277,7 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
     for (let line = inputLines.length - 1; line >= stableEnd; line--) {
       offset -= inputLines[line].length + (line === stableEnd ? 0 : 1);
     }
-    prefix = { text: input.slice(0, offset), rows: reusedRows + stableRows, blocks: displayMath?.blocks };
+    prefix = { text: input.slice(0, offset), rows: reusedRows + stableRows, nextLine, blocks: displayMath?.blocks };
   }
   return {
     lines: result, cont, join, copy, links,
