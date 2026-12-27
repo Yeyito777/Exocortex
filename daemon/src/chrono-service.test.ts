@@ -45,10 +45,10 @@ function makeConversation(label: string): string {
   return id;
 }
 
-function waitCall(owner: string, toolCallId = "wait-call") {
+function waitCall(owner: string, toolCallId = "wait-call", taskId = "bash:build") {
   appendMessages(owner, [{
     role: "assistant",
-    content: [{ type: "tool_use", id: toolCallId, name: "chrono", input: { action: "wait", task_id: "bash:build", max_wait: "10m" } }],
+    content: [{ type: "tool_use", id: toolCallId, name: "chrono", input: { action: "wait", task_id: taskId, max_wait: "10m" } }],
     metadata: null,
   }]);
 }
@@ -645,6 +645,47 @@ describe("Chrono scheduler", () => {
     expect(listDeferredChronoSleeps(owner)[0]?.taskWake?.id).toBe("exec:7");
     await waitUntil(() => replays === 1);
     expect(waitResult(owner).content).toContain("Sleep ended after 1m because background task exec:7 finished (exit code 7)");
+  });
+
+  test.each(["sleep", "wait"] as const)("a recovered exec completion still ends a %s after hours offline", async mode => {
+    const { BackgroundTaskRecovery } = await import("./background-task-recovery");
+    const { backgroundTaskRecordPath, writeBackgroundTaskRecord } = await import("./background-task-state");
+    const owner = makeConversation("long-downtime");
+    const startedAt = Date.now() - 7_200_000;
+    const endedAt = startedAt + 60_000;
+    const taskId = "exec:build";
+    const directory = join(dataDir(), owner);
+    const toolCallId = "during-downtime";
+    if (mode === "sleep") sleepCall(owner, toolCallId);
+    else waitCall(owner, toolCallId, taskId);
+    deferChronoSleep({
+      conversationId: owner, toolCallId, startedAt, durationMs: 600_000,
+      ...(mode === "wait" && { wait: { taskId, maxWait: "10m", ownerConversationId: owner } }),
+    });
+    resetConversationActivityForTest();
+    writeBackgroundTaskRecord(backgroundTaskRecordPath(taskId, directory), {
+      version: 1, state: "completed", taskId, ownerConversationId: owner, toolName: "exec_command",
+      title: "build", startedAt: startedAt - 2000, backgroundedAt: startedAt - 1000,
+      originDaemonPid: process.pid + 1, runnerPid: 0, pid: 0, outputPath: join(directory, "output"), cwd: directory,
+      completion: { endedAt, exitCode: 7, signal: null, byteTruncated: false },
+    });
+    const recovery = new BackgroundTaskRecovery({ onConversationChanged() {}, onComplete() {} }, { directory });
+    let replays = 0;
+    configureChronoService(null, () => { replays++; });
+    try {
+      recovery.start();
+      await startChronoService({ deferWaitSubscriptions: true });
+      recovery.enableCompletionDelivery();
+      resumeDeferredChronoWaits();
+      await waitUntil(() => replays > 0);
+      expect(replays).toBe(1);
+      const result = waitResult(owner);
+      if (mode === "wait") expect(JSON.parse(result.content)).toMatchObject({ status: "completed", ended_at: endedAt, exit_code: 7 });
+      else expect(result.content).toContain("Sleep ended after 1m because background task exec:build finished (exit code 7)");
+    } finally {
+      recovery.stop();
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   test("a background-task wake survives a restart before the suspended turn can replay", async () => {

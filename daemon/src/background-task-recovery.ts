@@ -282,7 +282,7 @@ export class BackgroundTaskRecovery {
   private finish(recordPath: string, record: PersistedBackgroundTask): void {
     if (this.delivering.has(recordPath)) return;
     const completion = backgroundTaskCompletion(record);
-    if (completion) recordBackgroundTaskCompletion(record.ownerConversationId, completion);
+    if (completion) recordBackgroundTaskCompletion(record.ownerConversationId, completion, Date.now());
     const adopted = this.adopted.get(recordPath);
     if (adopted) this.clearAdopted(adopted);
 

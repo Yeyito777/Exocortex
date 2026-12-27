@@ -27,20 +27,24 @@ export interface CompletedConversationTask extends ConversationTaskSummary {
 
 const COMPLETED_TASK_LIMIT = 1000;
 const COMPLETED_TASK_TTL_MS = 60 * 60 * 1000;
-const completedTasks = new Map<string, CompletedConversationTask>();
+const completedTasks = new Map<string, { task: CompletedConversationTask; observedAt: number }>();
 
-function rememberCompletedTask(task: CompletedConversationTask): void {
+function rememberCompletedTask(task: CompletedConversationTask, observedAt = task.endedAt): void {
   completedTasks.delete(task.id);
-  completedTasks.set(task.id, task);
+  completedTasks.set(task.id, { task, observedAt });
+  const cutoff = Date.now() - COMPLETED_TASK_TTL_MS;
   for (const [id, record] of completedTasks) {
-    if (record.endedAt < Date.now() - COMPLETED_TASK_TTL_MS || completedTasks.size > COMPLETED_TASK_LIMIT) {
+    if (record.observedAt < cutoff || completedTasks.size > COMPLETED_TASK_LIMIT) {
       completedTasks.delete(id);
     }
   }
 }
 
 /** Completion metadata is retained even when parent notifications are suppressed. */
-export function recordBackgroundTaskCompletion(ownerConversationId: string, completion: BackgroundTaskCompletion): void {
+export function recordBackgroundTaskCompletion(ownerConversationId: string, completion: BackgroundTaskCompletion, recoveredAt?: number): void {
+  // A runner may have finished hours before boot. Retain its evidence from
+  // first recovery without moving the end time used for wait deadlines.
+  const observedAt = completedTasks.get(completion.taskId)?.observedAt ?? recoveredAt;
   rememberCompletedTask({
     id: completion.taskId, kind: "background", title: completion.title,
     startedAt: completion.startedAt, endedAt: completion.endedAt,
@@ -48,25 +52,25 @@ export function recordBackgroundTaskCompletion(ownerConversationId: string, comp
     signal: completion.signal,
     ...(completion.outputPath ? { outputPath: completion.outputPath } : {}),
     ...(completion.failure || completion.outputError ? { failure: completion.failure ?? completion.outputError } : {}),
-  });
+  }, observedAt);
 }
 
 export function getCompletedConversationTask(taskId: string): CompletedConversationTask | undefined {
-  const task = completedTasks.get(taskId);
-  if (task && task.endedAt < Date.now() - COMPLETED_TASK_TTL_MS) {
+  const record = completedTasks.get(taskId);
+  if (record && record.observedAt < Date.now() - COMPLETED_TASK_TTL_MS) {
     completedTasks.delete(taskId);
     return undefined;
   }
-  return task ? { ...task } : undefined;
+  return record ? { ...record.task } : undefined;
 }
 
 /** Completions already in the catalog when Chrono starts listening, in finish order. */
 export function recentBackgroundTaskCompletions(): CompletedConversationTask[] {
   const cutoff = Date.now() - COMPLETED_TASK_TTL_MS;
   return [...completedTasks.values()]
-    .filter(task => task.kind === "background" && task.endedAt >= cutoff)
-    .sort((a, b) => a.endedAt - b.endedAt)
-    .map(task => ({ ...task }));
+    .filter(({ task, observedAt }) => task.kind === "background" && observedAt >= cutoff)
+    .map(({ task }) => ({ ...task }))
+    .sort((a, b) => a.endedAt - b.endedAt);
 }
 
 export interface ConversationActivityCounts {
