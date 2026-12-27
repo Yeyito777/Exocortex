@@ -170,9 +170,11 @@ export class ViewCacheStore {
   }
 
   /** The stored view, read from disk if needed; a damaged file is dropped. Never change what it returns. */
-  get(convId: string): CachedView | null {
+  get(convId: string, folded?: boolean): CachedView | null {
     const entry = this.scan().get(convId);
-    if (!entry) return null;
+    // Reject an unusable fold from the filename, before a synchronous read
+    // and parse can delay the request or evict another conversation.
+    if (!entry || (folded !== undefined && entry.folded !== folded)) return null;
     const held = this.views.get(convId);
     if (held) {
       this.views.delete(convId);
@@ -620,10 +622,10 @@ export class ViewCache {
 
   /** The cached view of `convId` for a page folded like `folded`, if any. */
   view(convId: string, folded: boolean): CachedView | null {
-    const view = this.store.get(convId);
+    const view = this.store.get(convId, folded);
     // Another TUI's copy (they share the directory): the daemon's numbered record is of this one's, not it.
     if (view && !this.store.own(convId)) this.copySeqs.delete(convId);
-    return view && view.folded === folded ? view : null;
+    return view;
   }
 
   /**

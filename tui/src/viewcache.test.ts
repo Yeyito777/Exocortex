@@ -762,6 +762,22 @@ describe("copies kept current by pushes", () => {
     expect(cache.prepare(open("c", "r3"))).not.toHaveProperty("baseCopy");
   });
 
+  test("a fold mismatch on disk leaves the usable copy in memory", async () => {
+    const dir = tempDir();
+    const first = new ViewCacheStore(dir);
+    first.put(view("older"), 1_000);
+    first.put(view("recent"), 2_000);
+    await first.flush();
+    const size = statSync(join(dir, "recent@e.1@f.json")).size;
+    const store = new ViewCacheStore(dir, undefined, undefined, 1.5 * size);
+    const cache = new ViewCache(store);
+    await store.warm(1);
+    expect(cache.view("older", false)).toBeNull();
+    rmSync(dir, { recursive: true });
+    expect(cache.view("recent", true)?.loaded.entries).toEqual([entry("a")]);
+    expect(cache.view("older", true)).toBeNull();
+  });
+
   test("the most recent copies are read ahead without blocking, within the memory budget", async () => {
     const dir = tempDir();
     const first = new ViewCacheStore(dir);
