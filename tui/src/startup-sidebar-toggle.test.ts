@@ -2,8 +2,9 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { createInitialState } from "./state";
+import { fixtureDaemonPaths } from "./testhelpers/daemonpaths";
 import { TerminalScreen } from "./testhelpers/terminalscreen";
 
 /**
@@ -41,12 +42,7 @@ test.each([
       ? { open: true, currentFolderId: null, selectedItem: null, scrollOffset: 0 }
       : { open: false },
   }));
-  const pathResult = Bun.spawnSync([process.execPath, "-e",
-    'import { socketPath, runtimeDir } from "./shared/src/paths"; process.stdout.write(JSON.stringify([socketPath(), runtimeDir()]));'],
-  { cwd: root, env });
-  expect(pathResult.exitCode).toBe(0);
-  const [socketPath, runtime] = JSON.parse(pathResult.stdout.toString()) as [string, string];
-  mkdirSync(dirname(socketPath), { recursive: true });
+  const { socketPath, runtime } = fixtureDaemonPaths(env.EXOCORTEX_CONFIG_DIR);
 
   const initial = createInitialState();
   const now = Date.now();

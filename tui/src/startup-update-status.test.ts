@@ -2,17 +2,18 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { createInitialState } from "./state";
+import { fixtureDaemonPaths } from "./testhelpers/daemonpaths";
 import { TerminalScreen } from "./testhelpers/terminalscreen";
 import type { UpdateStatus } from "@exocortex/shared/updatecheck";
 
 test.each([
-  { name: "retains completed Local status", localStatus: "restart_needed", localDelayMs: 10, sshDelayMs: 100, pending: false },
-  { name: "keeps pending Local distinct from Unknown", localStatus: "restart_needed", localDelayMs: 0, sshDelayMs: 10, pending: true },
-  { name: "hides the footer once both endpoints are current", localStatus: "none", localDelayMs: 0, sshDelayMs: 10, pending: true },
-  { name: "reports Unknown only after a failed Local check", localStatus: "unknown", localDelayMs: 0, sshDelayMs: 10, pending: true },
-] satisfies Array<{ name: string; localStatus: UpdateStatus; localDelayMs: number; sshDelayMs: number; pending: boolean }>)("real --ssh startup $name", async ({ localStatus, localDelayMs, sshDelayMs, pending }) => {
+  { name: "retains completed Local status", localStatus: "restart_needed", pending: false },
+  { name: "keeps pending Local distinct from Unknown", localStatus: "restart_needed", pending: true },
+  { name: "hides the footer once both endpoints are current", localStatus: "none", pending: true },
+  { name: "reports Unknown only after a failed Local check", localStatus: "unknown", pending: true },
+] satisfies Array<{ name: string; localStatus: UpdateStatus; pending: boolean }>)("real --ssh startup $name", async ({ localStatus, pending }) => {
   if (process.platform === "win32") return; // executable SSH fixture uses a shebang
   const root = resolve(import.meta.dir, "../..");
   const temp = mkdtempSync(join(tmpdir(), "exo-startup-status-"));
@@ -32,13 +33,7 @@ test.each([
     version: 2, focusedConversationId: null, conversationScrollPositions: {},
     sidebar: { open: true, currentFolderId: null, selectedItem: null, scrollOffset: 0 },
   }));
-  // Resolve exactly as the child does, including worktree/socket-length isolation.
-  const pathResult = Bun.spawnSync([process.execPath, "-e",
-    'import { socketPath } from "./shared/src/paths"; process.stdout.write(socketPath());'],
-  { cwd: root, env });
-  expect(pathResult.exitCode).toBe(0);
-  const socketPath = pathResult.stdout.toString();
-  mkdirSync(dirname(socketPath), { recursive: true });
+  const { socketPath } = fixtureDaemonPaths(env.EXOCORTEX_CONFIG_DIR);
 
   const initial = createInitialState();
   const bootstrap = [
@@ -61,11 +56,9 @@ createInterface({ input: process.stdin }).on("close", () => process.exit(0)).on(
     // reached the local daemon, so a slow probe can't pass for a post-switch one.
     const answer = () => {
       if (!existsSync(${JSON.stringify(probed)})) return void setTimeout(answer, 5);
-      setTimeout(() => {
-        writeFileSync(${JSON.stringify(ready)}, "");
-        send({ type: "pong", reqId: command.reqId });
-        for (const event of ${JSON.stringify(bootstrap)}) send(event);
-      }, ${sshDelayMs});
+      writeFileSync(${JSON.stringify(ready)}, "");
+      send({ type: "pong", reqId: command.reqId });
+      for (const event of ${JSON.stringify(bootstrap)}) send(event);
     };
     answer();
   }
@@ -73,7 +66,6 @@ createInterface({ input: process.stdin }).on("close", () => process.exit(0)).on(
 `, { mode: 0o755 });
 
   const sockets = new Set<Socket>();
-  const timers = new Set<ReturnType<typeof setTimeout>>();
   let connections = 0;
   let startupIndependentProbes = 0;
   let startupActiveProbes = 0;
@@ -96,28 +88,24 @@ createInterface({ input: process.stdin }).on("close", () => process.exit(0)).on(
         buffer = buffer.slice(newline + 1);
         if (command.type !== "ping") continue;
         if (command.updateStatusOnly) {
-          const afterSwitch = existsSync(ready);
-          if (connection > 1 && !afterSwitch) {
-            startupIndependentProbes++;
-            writeFileSync(probed, "");
-          }
           if (connection === 1) startupActiveProbes++;
-          // A fresh post-switch check is slow. Startup's already-known Local
-          // result must not turn into Unknown while that check is outstanding.
+          // Keep any fresh post-switch check outstanding. It cannot rescue a
+          // lost startup result, even if the test process is descheduled.
+          if (existsSync(ready)) continue;
+          if (connection > 1) startupIndependentProbes++;
           const reply = () => {
-            if (!afterSwitch && connection > 1) startupLocalReplied = true;
+            if (connection > 1) startupLocalReplied = true;
             send({ type: "pong", reqId: command.reqId, updateStatus: localStatus });
           };
-          if (pending && !afterSwitch && connection > 1) {
+          if (pending && connection > 1) {
             // Hold the response until the test observes a usable SSH route.
-            // This avoids relying on local-vs-SSH timer races under CI load.
             releaseStartupLocal = reply;
+            writeFileSync(probed, "");
           } else {
-            const timer = setTimeout(() => {
-              timers.delete(timer);
-              reply();
-            }, afterSwitch ? 1_000 : localDelayMs);
-            timers.add(timer);
+            // queryLocalUpdateStatus disconnects after consuming the reply.
+            // Only then can SSH win the handoff in the completed case.
+            if (connection > 1) socket.once("end", () => writeFileSync(probed, ""));
+            reply();
           }
         } else {
           send({ type: "pong", reqId: command.reqId });
@@ -189,7 +177,6 @@ createInterface({ input: process.stdin }).on("close", () => process.exit(0)).on(
     await Promise.all([stdoutDone, stderrDone]);
   } finally {
     if (proc && proc.exitCode === null) { proc.kill("SIGTERM"); await proc.exited; }
-    for (const timer of timers) clearTimeout(timer);
     for (const socket of sockets) socket.destroy();
     await new Promise<void>(resolveClose => server.close(() => resolveClose()));
     rmSync(socketPath, { force: true });

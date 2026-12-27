@@ -5,9 +5,9 @@
  */
 import { afterEach } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { createServer, type Socket } from "node:net";
-import { execFileSync } from "node:child_process";
+import { fixtureDaemonPaths } from "./daemonpaths";
 import { TerminalScreen } from "./terminalscreen";
 import type { Command, Event, ProviderAuthInfo, TranscribeAudioCommand } from "../protocol";
 import type { ConversationSummary } from "../messages";
@@ -24,13 +24,6 @@ export async function waitFor<T>(fn: () => T | null | undefined | false, timeout
     await delay(10);
   }
   throw new Error("Timed out waiting for condition");
-}
-
-function detectWorktreeName(repoRoot: string): string | null {
-  const gitDir = execFileSync("git", ["rev-parse", "--git-dir"], { cwd: repoRoot, encoding: "utf8" }).trim();
-  const gitCommonDir = execFileSync("git", ["rev-parse", "--git-common-dir"], { cwd: repoRoot, encoding: "utf8" }).trim();
-  if (resolve(repoRoot, gitDir) === resolve(repoRoot, gitCommonDir)) return null;
-  return basename(gitDir);
 }
 
 function providerAuthInfo(overrides: Partial<ProviderAuthInfo> = {}): ProviderAuthInfo {
@@ -241,12 +234,8 @@ export function useVoiceTui() {
     cleanupFns.push(() => rmSync(tempRoot, { recursive: true, force: true }));
 
     const configDir = join(tempRoot, "config");
-    const worktreeName = detectWorktreeName(repoRoot);
-    const runtimeDir = worktreeName
-      ? join(configDir, "runtime", worktreeName)
-      : join(configDir, "runtime");
-    mkdirSync(runtimeDir, { recursive: true });
-    const socketPath = join(runtimeDir, "exocortexd.sock");
+    const { socketPath } = fixtureDaemonPaths(configDir);
+    cleanupFns.push(() => rmSync(socketPath, { force: true }));
 
     const fakeBin = join(tempRoot, "bin");
     writeFakeRecorder(fakeBin);
