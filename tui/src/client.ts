@@ -305,7 +305,11 @@ export class DaemonClient {
     this.announcedShutdownMode = null;
     this.buffer = "";
     this.decoder = new StringDecoder("utf8");
-    return this.sshAlias ? this.connectSsh(this.sshAlias) : this.connectLocal();
+    const result = await (this.sshAlias ? this.connectSsh(this.sshAlias) : this.connectLocal());
+    // A write made during setup can lose the socket before the caller's
+    // reconnect loop resumes. That loop ignores concurrent loss callbacks.
+    if (!this._connected) throw new Error("Daemon connection closed during setup.");
+    return result;
   }
 
   private async connectLocal(): Promise<ConnectResult> {
@@ -502,7 +506,13 @@ export class DaemonClient {
 
       let active!: ActiveSshConnection;
       const transport: ClientTransport = {
-        write: data => process.stdin.write(data),
+        write: data => {
+          try { return process.stdin.write(data); }
+          catch (error) {
+            finish(`SSH stdin error: ${error instanceof Error ? error.message : String(error)}`);
+            return false;
+          }
+        },
         end: () => {
           try { process.stdin.end(); } catch { /* already closed */ }
           try { process.kill(); } catch { /* already gone */ }
@@ -525,6 +535,7 @@ export class DaemonClient {
         if (active.finished) return;
         active.finished = true;
         const wasCurrent = this.socket === transport;
+        if (wasCurrent) this._connected = false;
         if (wasCurrent && !active.intentionalClose) {
           const message = active.connected
             ? `SSH connection to ${alias} was lost: ${reason}${sshStderrSuffix(active.stderr)}`
@@ -573,14 +584,16 @@ export class DaemonClient {
           try { process.kill(); } catch { /* already gone */ }
           return;
         }
-        active.connected = true;
         this._connected = true;
         this.loggedProbeFailure = null;
         this.handler(this.connectedRouteStatus(false, true));
         this.writeCommand({ type: "client_capabilities", capabilities: CLIENT_CAPABILITIES, clientHost: this.clientHostInfo() });
+        if (active.finished) return;
         this.connectedViewCache = this.viewCacheFor(alias);
         this.connectedViewCache.connected(command => this.writeCommand(command));
         const replayedCommands = this.flushPendingCommands();
+        if (active.finished) return;
+        active.connected = true;
         resolve({
           replayedCommands,
           bootstrapAlreadyRequested: true,
@@ -592,7 +605,7 @@ export class DaemonClient {
         const result = signal ? `signal ${signal}` : `exit ${code ?? "unknown"}`;
         finish(`SSH proxy closed (${result})`);
       });
-      process.stdin.once("error", error => finish(`SSH stdin error: ${error.message}`));
+      process.stdin.on("error", error => finish(`SSH stdin error: ${error.message}`));
       const handoffError = probed.takeHandoffError();
       if (handoffError !== null) finish(handoffError);
       else activate();
@@ -1670,7 +1683,8 @@ export class DaemonClient {
   }
 
   private flushPendingCommands(): Command[] {
-    if (!this.socket || !this._connected) return [];
+    const socket = this.socket;
+    if (!socket || !this._connected) return [];
     // Also check wall time here: overdue timers may not have run after suspend.
     // Exhaustion is checked on reconnect, not on the final allowed upload, so
     // that last attempt still has a chance to return successfully.
@@ -1708,7 +1722,22 @@ export class DaemonClient {
     ]
       .sort((a, b) => a.sequence - b.sequence)
       .map(entry => entry.command);
-    for (const command of replayed) this.writeCommand(command);
+    for (let i = 0; i < replayed.length; i++) {
+      if (!this._connected || this.socket !== socket) {
+        // The command we attempted is ambiguous. Keep only the untouched
+        // tail for this same endpoint. Durable requests have their own maps.
+        if (!this.switchedAway.has(socket)) {
+          const queued = new Set(ordinary.map(entry => entry.command));
+          for (const command of replayed.slice(i)) {
+            if (!queued.has(command)) continue;
+            if (command.type === "get_image" && !this.imageCallbacks.has(command.reqId)) continue;
+            this.pendingCommands.push(command);
+          }
+        }
+        return replayed.slice(0, i);
+      }
+      this.writeCommand(replayed[i]);
+    }
     return replayed;
   }
 

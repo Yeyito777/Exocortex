@@ -540,6 +540,40 @@ describe("DaemonClient SSH routing", () => {
     }
   });
 
+  test.each(["capabilities", "throw", "replay", "after-write"])("an SSH drop during %s leaves reconnect pending and preserves unsent commands", async when => {
+    const lost = respondingProbe();
+    const next = respondingProbe();
+    const processes = [lost, next];
+    const client = new DaemonClient(() => {}, "/tmp/local.sock", false, {
+      spawnSshProcess: () => processes.shift()!,
+    });
+    try {
+      client.ssh("connect", "mock");
+      await waitFor(() => client.remoteAlias === "mock");
+      client.subscribe("first");
+      client.subscribe("second");
+      const preview = client.getImage({ imageId: "a".repeat(64), format: "png", width: 10, height: 10 }).catch(error => error);
+      if (when === "throw") lost.stdin.write = () => { throw new Error("broken pipe"); };
+      lost.stdin.on("data", data => {
+        const command = JSON.parse(data.toString());
+        if (when === "capabilities" && command.clientHost) lost.stdin.emit("error", new Error("broken pipe"));
+        if (when === "replay" && command.convId === "first") lost.emit("close", 255, null);
+        if (when === "after-write" && command.convId === "second") queueMicrotask(() => lost.emit("close", 255, null));
+      });
+
+      await expect(client.connect()).rejects.toThrow();
+      expect(client.connected).toBe(false);
+      expect(await preview).toBeInstanceOf(Error);
+      const result = await client.connect();
+      result.releaseBootstrapEvents?.();
+      const unsent = when === "capabilities" || when === "throw" ? ["first", "second"] : when === "replay" ? ["second"] : [];
+      expect(result.replayedCommands).toEqual(unsent.map(convId => ({ type: "subscribe", convId })));
+      expect(next.input).not.toContain('"type":"get_image"');
+    } finally {
+      client.disconnect();
+    }
+  });
+
   test("a blackholed reconnect times out without consuming queued commands and can retry", async () => {
     const first = respondingProbe();
     const stalled = new FakeProcess();

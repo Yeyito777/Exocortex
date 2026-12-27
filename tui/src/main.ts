@@ -2682,6 +2682,11 @@ async function reconnectToDaemon(): Promise<void> {
       bootstrapAlreadyRequested,
       releaseBootstrapEvents,
     } = await daemon.connect();
+    // A loss while reconnecting cannot start another attempt itself.
+    if (!daemon.connected) {
+      scheduleReconnectAttempt();
+      return;
+    }
     noteResentDirectSends(state, replayedCommands);
     const replayedNavigation = [...replayedCommands].reverse().find((command) => command.type === "load_conversation");
     reconnectNavigationTarget = replayedNavigation?.type === "load_conversation" ? replayedNavigation : null;
