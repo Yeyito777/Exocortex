@@ -44,6 +44,8 @@ export interface PendingSubagentNotification {
   followsParent?: true;
   /** After a crash during reparent, check the earlier recipient too until both receipts are known. */
   previousParentConvId?: string;
+  /** Proposed destination while removing a ready notice from its old queue. */
+  transferTo?: string;
   /** What woke a subagent whose task already reported (a follow-up turn), for the notice. */
   trigger?: string;
   /**
@@ -181,6 +183,7 @@ function normalizeRecord(raw: unknown): PendingSubagentNotification | null {
     // projected as subagent activity, so retain that behavior when reloading.
     trackAsSubagent: record.trackAsSubagent !== false,
     ...(record.followsParent === true ? { followsParent: true as const } : {}),
+    ...(record.state === "ready" && typeof record.transferTo === "string" && record.transferTo ? { transferTo: record.transferTo } : {}),
     ...(typeof record.previousParentConvId === "string" && record.previousParentConvId ? { previousParentConvId: record.previousParentConvId } : {}),
     ...(typeof record.trigger === "string" && record.trigger ? { trigger: record.trigger } : {}),
     ...(record.asked === true ? { asked: true } : {}),
@@ -632,6 +635,33 @@ export function markSubagentNotificationsAsked(childConvId: string, parentConvId
   if (changed) save();
 }
 
+/** Record which ready notices are known not to be in flight. This file must
+ * reach disk before their old queue rows can disappear. The saved parent
+ * policy, never the intent alone, tells recovery whether the move committed. */
+export async function prepareNoticeTransfer(entries: readonly { subagentNotificationId?: string }[], to: string): Promise<() => void> {
+  const records = entries.map(entry => {
+    const record = entry.subagentNotificationId && notifications.get(entry.subagentNotificationId);
+    if (!record || record.state !== "ready" || record.transferTo) throw new Error("A queued notice changed. Retry the move.");
+    return record;
+  });
+  const clear = () => {
+    for (const { id } of records) {
+      const current = notifications.get(id);
+      if (current?.transferTo === to) delete current.transferTo;
+    }
+    save();
+  };
+  for (const record of records) record.transferTo = to;
+  try {
+    save();
+    await diskSettled(pendingSubagentNotificationsPath());
+  } catch {
+    clear();
+    throw new Error("Cannot reparent until the queued notices can be saved. Retry after storage recovers.");
+  }
+  return clear;
+}
+
 /**
  * Point a child's unsent records at a new parent (reparenting). Ready ones in
  * `skipIds` (already being delivered) stay with the old parent. Returns the
@@ -769,9 +799,11 @@ export type SubagentProgress = ReadonlyMap<string, TaskProgress>;
 function restoreNoticeRecipients(): void {
   if (!uncertain.size) return;
   let changed = false;
+  const queued = new Set<string>();
   for (const entry of convStore.listInternalQueuedMessages()) {
     const id = entry.subagentNotificationId;
     if (!id || !uncertain.has(id)) continue;
+    queued.add(id);
     const record = notifications.get(id);
     if (!record || (record.state === "ready" && entry.convId === record.parentConvId)) continue;
     notifications.set(id, {
@@ -784,9 +816,21 @@ function restoreNoticeRecipients(): void {
   // delivery already in progress owns its destination. Unsent work follows
   // the saved assignment, but a receipt at either parent still retires it.
   for (const [id, record] of notifications) {
-    if (!uncertain.has(id) || !record.followsParent || record.state === "ready") continue;
+    if (!uncertain.has(id)) continue;
+    const intent = record.transferTo;
+    if (intent) {
+      delete record.transferTo;
+      changed = true;
+    }
+    if (queued.has(id) || (record.state === "ready" ? !intent : !record.followsParent)) continue;
     const child = convStore.getPolicyMetadata(record.childConvId);
     const policy = child?.subagentPolicy;
+    if (intent && (!policy?.reparented || policy.parentConversationId !== intent)) {
+      // An interrupted rollback keeps the original recipient. Still check
+      // both transcripts if the database was behind the file.
+      if (intent !== record.parentConvId) record.previousParentConvId = intent;
+      continue;
+    }
     if (!child || !policy?.reparented || !policy.parentConversationId || policy.parentConversationId === record.parentConvId) continue;
     notifications.set(id, {
       ...record, previousParentConvId: record.parentConvId, parentConvId: policy.parentConversationId,

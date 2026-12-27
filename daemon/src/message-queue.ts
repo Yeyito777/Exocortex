@@ -52,7 +52,7 @@ const arriving = new Map<string, Promise<void>>();
 /** Keep edits out of delivery until their replacement is actually stored. */
 type QueueEdit = { before: QueuedMessage; stored?: Promise<void> } & (
   | { after: QueuedMessage; swap?: true }
-  | { after: null; swap?: false; transferring?: true }
+  | { after: null; swap?: false; transferring?: "preparing" | "removing" }
 );
 const editing = new Map<string, QueueEdit>();
 /** A provider took the entry, or the daemon is writing or verifying its prompt. */
@@ -568,10 +568,12 @@ export function steerGlobalIdleQueuedMessage(id: string): boolean {
 }
 
 /** Apply by identity: a separate deletion or delivery must not be undone. */
-function applyEdit(queue: QueuedMessage[], { before, after, swap }: QueueEdit): void {
+function applyEdit(queue: QueuedMessage[], edit: QueueEdit): void {
+  const { before, after, swap } = edit;
   const index = queue.indexOf(before);
   if (index === -1) return;
   if (after === null) {
+    if (edit.transferring === "preparing") return;
     queue.splice(index, 1);
     return;
   }
@@ -625,15 +627,22 @@ function stageEdit(edit: QueueEdit, afterSave?: () => Promise<void> | undefined)
  * parent. Otherwise a crash after delivery there can replay the old queue.
  * The notices still belong to the old parent until the whole plan passes
  * validation a second time, so even a crash right after this save is safe. */
-export async function transferQueuedNotices<T>(ids: ReadonlySet<string>, validate: () => () => Promise<T>): Promise<T> {
+export async function transferQueuedNotices<T>(
+  ids: ReadonlySet<string>,
+  prepare: (entries: readonly QueuedMessage[]) => Promise<() => void>,
+  validate: () => () => Promise<T>,
+): Promise<T> {
   const entries = messages.filter(entry => ids.has(entry.id));
   if (entries.length !== ids.size || entries.some(entry => editing.has(entry.id) || unverified.has(entry.id))) {
     throw new Error("A queued notice is changing. Retry the move.");
   }
   const gate = Promise.withResolvers<void>();
-  for (const before of entries) editing.set(before.id, { before, after: null, transferring: true, stored: gate.promise });
+  const edits = entries.map<QueueEdit>(before => ({ before, after: null, transferring: "preparing", stored: gate.promise }));
+  for (const edit of edits) editing.set(edit.before.id, edit);
+  let clearIntent: (() => void) | undefined;
   const release = () => {
     for (const entry of entries) editing.delete(entry.id);
+    clearIntent?.();
     gate.resolve();
   };
   let commit: () => Promise<T>;
@@ -642,26 +651,22 @@ export async function transferQueuedNotices<T>(ids: ReadonlySet<string>, validat
     // The prior insert must settle before a later removal is allowed to
     // transfer ownership. A refused insert withdraws its own queue row.
     const arrivals = entries.map(entry => arriving.get(entry.id)).filter(Boolean);
-    if (arrivals.length) {
-      proposed = true; // A neighbour's snapshot can include this edit while we wait.
-      notifyObservers();
-      await Promise.all(arrivals);
-    }
+    notifyObservers();
+    if (arrivals.length) await Promise.all(arrivals);
+    // Until this intent is durable, other queue snapshots must still
+    // include these rows, even though delivery is already gated.
+    clearIntent = await prepare(entries);
+    for (const edit of edits) if (edit.after === null) edit.transferring = "removing";
     const saving = saveQueue();
     proposed = true;
-    if (saving) {
-      notifyObservers();
-      await saving;
-    }
+    if (saving) await saving;
     if (entries.some(entry => !messages.includes(entry))) throw new Error("A queued notice was removed. Retry the move.");
     commit = validate();
   } catch (error) {
     release();
     // Supersede any pending snapshots that included the proposed transfer.
-    if (proposed) {
-      changed();
-      await saveQueue();
-    }
+    changed();
+    if (proposed) await saveQueue();
     throw error;
   }
   messages = messages.filter(entry => !ids.has(entry.id));

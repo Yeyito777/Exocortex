@@ -8,7 +8,7 @@ import { refreshRestartRecoverableJobs } from "./streaming";
 import { cancelSuspendedTurn } from "./suspended-turns";
 import {
   acknowledgeSubagentNotification, cancelRunningSubagentNotifications, listPendingSubagentNotifications, markSubagentNotificationsAsked,
-  canFinishSubagentAdmission, markSubagentNotificationsReported, mayHaveBeenDelivered, pendingSubagentNotificationsStored, prepareSubagentReport,
+  canFinishSubagentAdmission, markSubagentNotificationsReported, mayHaveBeenDelivered, pendingSubagentNotificationsStored, prepareNoticeTransfer, prepareSubagentReport,
   resolveUncertainNotifications, runningSubagentNotification, runningSubagentNotificationId,
 } from "./subagent-notifications";
 import { agentMessageHeader } from "@exocortex/shared/messages";
@@ -242,7 +242,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
    * entries and unsent notices follow the new parent; the new parent, each
    * moved child that is mid-turn, and an old parent that did not ask are told.
    */
-  const planReparent = (callerId: string, ids: string[], newParentId: string) => {
+  const planReparent = (callerId: string, ids: string[], newParentId: string, completingTransfer = false) => {
     const caller = convStore.getPolicyMetadata(callerId);
     if (!caller) throw new Error(`Conversation ${callerId} not found`);
     const toId = newParentId.trim();
@@ -298,6 +298,9 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
       // of a prior move. Check before changing the set of parents we read.
       for (const record of notices) {
         if (record.childConvId !== id) continue;
+        if (record.transferTo && !(completingTransfer && record.transferTo === toId)) {
+          throw new Error("A queued notice is already moving. Retry the move.");
+        }
         if ((record.parentConvId === from || record.followsParent) && mayHaveBeenDelivered(record.id)) receipts.push(record.id);
         // An in-flight notice stays with its recipient. Otherwise a
         // queued edit must neither be discarded nor forwarded.
@@ -340,9 +343,9 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
     const releases = plan.required.map(id => convStore.pinConversationCache(id));
     try {
       const pinned = new Set(plan.required);
-      const revalidate = () => {
+      const revalidate = (completingTransfer = false) => {
         if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-        const next = planReparent(callerId, ids, newParentId);
+        const next = planReparent(callerId, ids, newParentId, completingTransfer);
         if (next.plans.some((item, i) => item.from !== plan.plans[i]!.from) || next.receipts.length
           || next.required.some(id => !pinned.has(id) || convStore.needsAsyncLoad(id))) {
           throw new Error("Subagent tree changed while loading. Retry the move.");
@@ -360,8 +363,8 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
         }
         plan = revalidate();
       }
-      if (plan.transfers.size) return await transferQueuedNotices(plan.transfers, () => {
-        const next = revalidate();
+      if (plan.transfers.size) return await transferQueuedNotices(plan.transfers, entries => prepareNoticeTransfer(entries, plan.toId), () => {
+        const next = revalidate(true);
         if (next.transfers.size !== plan.transfers.size || [...next.transfers].some(id => !plan.transfers.has(id))) {
           throw new Error("Queued notices changed while saving. Retry the move.");
         }

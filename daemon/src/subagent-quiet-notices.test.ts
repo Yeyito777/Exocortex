@@ -29,7 +29,7 @@ import { getExocortexToolRuntime } from "./exocortex-tool-runtime";
 import { invalidateCredentialsCache } from "./auth";
 import { clearProviderAuth, saveProviderAuth } from "./store";
 import {
-  acknowledgeSubagentNotification, getSubagentNotificationRuntime, listPendingSubagentNotifications, pendingSubagentNotificationsPath,
+  acknowledgeSubagentNotification, getSubagentNotificationRuntime, listPendingSubagentNotifications, pendingSubagentNotificationsPath, pendingSubagentNotificationsStored,
   mayHaveBeenDelivered, notificationDeliveryFailed, markSubagentNotificationsReported, readSubagentProgress, reloadPendingSubagentNotifications, resetPendingSubagentNotificationsForTest, resolveUncertainNotifications, settlePendingSubagentNotifications,
 } from "./subagent-notifications";
 
@@ -1183,7 +1183,7 @@ describe("quiet subagent notices", () => {
         const request = { reparent: { conversations: [child, grandchild], parent: manager } };
         const controller = new AbortController();
         const move = exo.execute(request, top, controller.signal);
-        await until(() => before.every(entry => !!queuedMessageEdit(entry.id)));
+        await until(() => writes.mock.calls.length > 0 && before.every(entry => !!queuedMessageEdit(entry.id)));
         expect(getQueuedMessages(top, { forDelivery: true })).toEqual([]);
         expect(getQueuedMessages(manager)).toEqual([]);
         expect(getSummary(child)?.parentConversationId).toBe(top);
@@ -1268,6 +1268,102 @@ describe("quiet subagent notices", () => {
       },
     );
   }
+
+  test("a peer write during transfer preparation preserves the old durable copy", async () => {
+    const { top, child, runtime, server: s } = family();
+    const manager = mkId("manager");
+    create(manager, "openai", "gpt-5.4", manager);
+    for (const id of [top, manager]) setActiveJob(id, new AbortController(), Date.now());
+    runtime.complete(child, text("Transfer."));
+    await queuedChangesStored();
+    const [entry] = getQueuedMessages(top);
+    const disk = await import("./disk-queue");
+    const gate = Promise.withResolvers<void>();
+    const settle = disk.diskSettled;
+    const checkpoint = spyOn(disk, "diskSettled").mockImplementationOnce(async path => { await gate.promise; await settle(path); });
+    try {
+      const exo = getExocortexToolRuntime(s as never)!;
+      const request = { reparent: { conversations: [child], parent: manager } };
+      const move = exo.execute(request, top);
+      await until(() => checkpoint.mock.calls.length > 0);
+      const draft = await pushQueuedMessage(top, "Draft.", "next-turn");
+      expect(persistence.loadQueuedMessages().map(item => item.id)).toEqual([entry.id, draft.id]);
+      expect(getQueuedMessages(top, { forDelivery: true })).toEqual([draft]);
+      expect((await exo.execute(request, top)).isError).toBe(true);
+      gate.resolve();
+      expect((await move).isError).toBe(false);
+      await queuedChangesStored();
+      expect(getQueuedMessages(top)).toEqual([draft]);
+      expect(getQueuedMessages(manager).filter(item => item.subagentNotificationId)).toMatchObject([{ text: entry.text }]);
+    } finally {
+      gate.resolve();
+      checkpoint.mockRestore();
+    }
+  });
+
+  test.each(["prepare failed", "committed", "second move", "rollback", "rollback interrupted", "older policy", "new receipt"])(
+    "a queued transfer interrupted before the final notice file (%s)", async mode => {
+      const { top, child, runtime, server: s } = family();
+      const manager = mkId("manager"), next = mkId("next");
+      for (const id of [manager, next]) create(id, "openai", "gpt-5.4", id);
+      setActiveJob(top, new AbortController(), Date.now());
+      runtime.complete(child, text("Transfer."));
+      await queuedChangesStored();
+      const [entry] = getQueuedMessages(top);
+      const path = pendingSubagentNotificationsPath();
+      await diskSettled(path);
+      const tmp = `${path}.${process.pid}.tmp`;
+      const rollback = mode.startsWith("rollback");
+      const stop = new AbortController();
+      const save = persistence.saveQueuedMessages;
+      const write = spyOn(persistence, "saveQueuedMessages").mockImplementationOnce(async entries => {
+        // The old queue row can now be removed. No later notice-file
+        // replacement reaches disk before the simulated restart.
+        const pending = JSON.parse(readFileSync(path, "utf8")).notifications;
+        expect(pending).toMatchObject([{ id: entry.subagentNotificationId, parentConvId: top, transferTo: manager }]);
+        await save(entries);
+        mkdirSync(tmp);
+        if (rollback) stop.abort();
+      });
+      if (mode === "rollback interrupted") write.mockImplementationOnce(async () => { throw new Error("rollback interrupted"); });
+      try {
+        if (mode === "prepare failed") mkdirSync(tmp);
+        else if (!rollback) orchestrateSendMessage.mockImplementationOnce(async () => ({ ok: false, error: "offline", blocks: [], tokens: 0, durationMs: 0, endedAt: Date.now() }));
+        const exo = getExocortexToolRuntime(s as never)!;
+        const moving = exo.execute({ reparent: { conversations: [child], parent: manager } }, top, stop.signal);
+        if (mode === "rollback") await expect(moving).rejects.toThrow("Aborted");
+        else expect((await moving).isError).toBe(mode === "prepare failed" || mode === "rollback interrupted");
+        if (mode === "prepare failed") expect(write).not.toHaveBeenCalled();
+        else expect(write).toHaveBeenCalled();
+        await expect(diskSettled(path)).rejects.toThrow();
+        if (mode === "second move") {
+          expect((await exo.execute({ reparent: { conversations: [child], parent: next } }, top)).isError).toBe(true);
+          expect(getSummary(child)?.parentConversationId).toBe(manager);
+        }
+        if (mode === "older policy" || mode === "new receipt") {
+          setSubagentPolicy(child, { parentConversationId: top, allowEdits: true, parentSystemInstructions: "", depth: 1 });
+          if (mode === "new receipt") appendMessages(manager, [createStoredUserMessage(entry.text, "gpt-5.4", Date.now(), undefined, {
+            subagentNotificationId: entry.subagentNotificationId,
+          })]);
+        }
+      } finally {
+        write.mockRestore();
+        rmSync(tmp, { recursive: true, force: true });
+      }
+      setActiveJob(manager, new AbortController(), Date.now());
+      resetConversationActivityForTest();
+      reloadPendingSubagentNotifications();
+      loadQueuedMessagesFromDisk();
+      await readSubagentProgress();
+      runtime.deliverReady();
+      await queuedChangesStored();
+      const entries = [...getQueuedMessages(top), ...getQueuedMessages(manager)].filter(item => item.subagentNotificationId === entry.subagentNotificationId);
+      const assigned = mode === "committed" || mode === "second move";
+      expect(entries.map(item => item.convId)).toEqual(mode === "new receipt" ? [] : [assigned ? manager : top]);
+      await pendingSubagentNotificationsStored();
+      expect(reloadPendingSubagentNotifications().some(record => record.transferTo)).toBe(false);
+    },
+  );
 
   test("withdrawing a stale queue id leaves a notice requeued for the new parent alone", async () => {
     const { top, child, runtime, handle } = family();
