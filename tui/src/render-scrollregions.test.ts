@@ -121,6 +121,24 @@ describe("message-area region scrolls", () => {
     expect(screen.plainRows()).toEqual(fullRepaint(state).plainRows());
   });
 
+  test("scrolling just the sidebar leaves stationary history cells untouched", () => {
+    const state = historyState({ sidebar: true });
+    const screen = new TerminalScreen(state.rows, state.cols);
+    screen.feed(capture(state));
+    const { start, end } = region(state);
+    for (const index of [23, 29, 22, 0]) {
+      state.sidebar.selectedItem = { type: "conversation", id: `c${index}` };
+      state.sidebar.selectedId = state.sidebar.selectedItem.id;
+      state.sidebar.selectedIndex = index;
+      const out = capture(state);
+      expect(out).toContain("Conversation ");
+      expect(out).not.toContain("history row");
+      expect(repaintedRows(out).filter(row => row >= start && row <= end)).toEqual([]);
+      screen.feed(out);
+      expect(screen.plainRows()).toEqual(fullRepaint(state).plainRows());
+    }
+  });
+
   test("the sidebar is repainted beside the scrolled rows, and nothing else in them", () => {
     const state = historyState({ sidebar: true });
     capture(state);

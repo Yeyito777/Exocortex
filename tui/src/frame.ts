@@ -385,6 +385,10 @@ export function flushFrame(owner: object, nextFrame: RenderFrame): void {
     ? detectRegionScroll(prevFrame, next, sameContent, reflows) || detectContentScroll(prevFrame, next, sameContent, reflows)
     : detectRegionScroll(prevFrame, next, (prevIndex, nextIndex) => sameRowContent(prevFrame.rows[prevIndex], next.rows[nextIndex]));
   const scrollRegion = scrollShift !== 0 ? nextFrame.scrollRegion : null;
+  // In the same unobstructed band, a sidebar scroll or activity update
+  // can also leave the entire history column in place.
+  const stationaryBand = !scrollShift && regions && prevFrame && prevFrame.convId === next.convId
+    && sameScrollRegion(prevFrame.scrollRegion, next.scrollRegion) ? next.scrollRegion : null;
   let hasDrawingUpdates = false;
   /** Every row the region scroll supplied matches this frame (near the bottom edge aside). */
   let scrolledIntact = scrollRegion !== null;
@@ -427,7 +431,14 @@ export function flushFrame(owner: object, nextFrame: RenderFrame): void {
     }
 
     if (!unchanged) {
-      out.push(nextRow);
+      const pinned = next.pinned?.[i];
+      const previous = prevFrame?.pinned?.[i];
+      if (stationaryBand && i >= stationaryBand.start - 1 && i <= stationaryBand.end - 1
+          && pinned && previous && pinned.body !== previous.body && sameContent(i, i)) {
+        out.push(nextRow.slice(pinned.start, pinned.end));
+      } else {
+        out.push(nextRow);
+      }
       hasDrawingUpdates = true;
     }
   }
