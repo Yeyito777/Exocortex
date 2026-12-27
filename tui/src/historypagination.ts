@@ -117,6 +117,8 @@ export interface OlderHistoryRequest {
   beforeBlockIndex: number;
   turns: number;
   throughUserIndex?: number;
+  /** Larger row target while scrolling through a remote chat. */
+  viewport?: HistoryViewport;
 }
 
 /** Whether the loaded window's start cursor has anything before it. */
@@ -132,12 +134,23 @@ export function beginOlderHistoryLoad(state: RenderState, turns: number): OlderH
   // limit on each round trip. Expanded pages have no row limit and keep
   // their smaller byte budget for tool-heavy turns.
   const jumping = state.pendingHistoryNavigation === "history_gg" && state.historyStartUserIndex > 0 && chatViewActive(state);
+  // A fast wheel crosses more than two screens in one SSH round trip.
+  // The daemon fills two windows per request. Ask it for four screens
+  // while scrolling, keeping its usual byte limit and the small first paint.
+  let viewport: HistoryViewport | undefined;
+  if (state.sshRemote?.connected && state.scrollOffset > 0 && !state.pendingHistoryNavigation
+      && !state.conversationScroll.pendingRestore && chatViewActive(state)) {
+    viewport = openingViewport(state);
+    viewport.rows = Math.min(MAX_VIEWPORT_ROWS, 2 * viewport.rows);
+    turns = Math.max(turns, openingHistoryTurns(2 * viewport.rows));
+  }
   return {
     convId: state.convId,
     beforeEntryIndex: state.historyStartIndex,
     beforeBlockIndex: state.historyStartBlockIndex,
     turns,
     ...(jumping && { throughUserIndex: Math.max(0, state.historyStartUserIndex - turns) }),
+    ...(viewport && { viewport }),
   };
 }
 

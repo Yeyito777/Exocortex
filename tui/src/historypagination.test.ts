@@ -183,6 +183,32 @@ describe("conversation history pagination", () => {
     expect(shouldLoadOlderHistory(state)).toBe(true);
   });
 
+  test("scrolling over SSH requests enough Chat rows to stay ahead of the next round trip", () => {
+    const state = openedWindow(45, shortTurns(10, true));
+    state.showTurnWork = state.showToolOutput = state.showAllMessages = false;
+    state.sidebar.conversations = [{
+      id: state.convId!, provider: state.provider, model: state.model, effort: state.effort, fastMode: state.fastMode,
+      createdAt: 1, updatedAt: 2, messageCount: 500, title: "Chat", marked: false, pinned: false,
+      streaming: false, unread: false, sortOrder: 0, ownerChat: true,
+    }];
+    state.layout.messageAreaHeight = 36;
+    state.layout.totalLines = 78;
+    const request = () => {
+      state.historyLoadingOlder = false;
+      return beginOlderHistoryLoad(state, 15);
+    };
+    state.sshRemote = { alias: "remote", connected: true };
+    expect(request()).not.toHaveProperty("viewport");
+    state.scrollOffset = 3;
+    expect(request()).toMatchObject({ turns: 40, viewport: { rows: 72, chat: true, folded: true } });
+    expect(openingViewport(state).rows).toBe(36);
+    state.showTurnWork = true;
+    expect(request()).not.toHaveProperty("viewport");
+    state.showTurnWork = false;
+    state.sshRemote = null;
+    expect(request()).not.toHaveProperty("viewport");
+  });
+
   test("sizes the opening request to the terminal height within the daemon's limit", () => {
     expect(openingHistoryTurns(24)).toBe(10);
     expect(openingHistoryTurns(51)).toBe(15);
