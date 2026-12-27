@@ -47,7 +47,16 @@ function harness(capabilities = CAPS) {
   setHistoryPushDelayForTest(5);
   const sent: Array<any> = [];
   const client = { capabilities: new Set<string>(capabilities), subscriptions: new Set<string>(), socket: { destroyed: false } };
+  const listeners = new Set<(target: typeof client) => void>();
+  const close = () => {
+    client.socket.destroyed = true;
+    for (const listener of listeners) listener(client);
+  };
   const server = {
+    onClientClosed(listener: (target: typeof client) => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
     sendTo: mock((_client: unknown, event: unknown) => { sent.push(event); }),
     broadcast: mock(() => {}), sendToSubscribers: mock(() => {}), sendToSubscribersExcept: mock(() => {}),
     subscribe: mock((target: typeof client, convId: string) => { target.subscriptions.add(convId); }),
@@ -72,10 +81,28 @@ function harness(capabilities = CAPS) {
     type: "load_conversation" as const, reqId: `open-${Math.random()}`, convId, turns: 3,
     viewport: { rows: 40, cols: 120, folded: true }, initialBackfill: { reqId: `bf-${Math.random()}`, turns: 3 }, watch: true as const, ...extra,
   });
-  return { client, server, run, sent, pushes, nextPush, open };
+  return { client, server, run, sent, pushes, nextPush, open, close };
 }
 
 describe("watched copies (history_push)", () => {
+  for (const duringLoad of [false, true]) {
+    test(`disconnect ${duringLoad ? "during" : "after"} a watched load releases the record without another live update`, async () => {
+      const id = conversation();
+      const { run, open, close, server, sent } = harness();
+      if (duringLoad) server.sendTo.mockImplementationOnce((_client, event) => {
+        sent.push(event);
+        close();
+      });
+      const [loaded] = await run(open(id, { peek: true, initialBackfill: undefined }));
+      expect(loaded.copySeq).toBeNumber();
+      if (!duringLoad) close();
+      // Probe the handler's record synchronously through the mock transport.
+      // A stale unsubscribe would confirm a retained copy with history_push.
+      const events = await run({ type: "unsubscribe", convId: id });
+      expect(events.map(event => event.type)).not.toContain("history_push");
+    });
+  }
+
   test("opening and refreshing a watched conversation does not retransmit the independent queue", async () => {
     const id = conversation();
     const { run, open, nextPush } = harness();

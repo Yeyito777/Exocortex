@@ -252,8 +252,14 @@ function isRetryableRefusal(error: string): boolean {
 
 export function createHandler(server: DaemonServer, options: HandlerOptions = {}): DaemonCommandHandler {
   const lifecycle = options;
-  // A client gone is a terminal the owner is no longer at (owner-chat.ts).
-  const stopPresence = typeof server.onClientClosed === "function" ? server.onClientClosed(client => forgetClientPresence(client.id)) : () => {};
+  const copyRecords = new Map<ConnectedClient, Map<string, CopyRecord>>();
+  // A quiet daemon may never flush another history push. Release the
+  // disconnected client's copies now, including any pending page updates.
+  const stopPresence = typeof server.onClientClosed === "function" ? server.onClientClosed(client => {
+    forgetClientPresence(client.id);
+    copyRecords.get(client)?.clear();
+    copyRecords.delete(client);
+  }) : () => {};
   /** Until startup recovery is done (startQueueDelivery), queued messages, turns and app clients' commands wait. */
   const startup = new StartupGate();
   if (!options.holdQueueDeliveryUntilReady) startup.open();
@@ -319,7 +325,6 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     : null;
   const backfillCursorsOf = (page: ConversationHistoryLoadedEvent): string => JSON.stringify([page.historyStartIndex, page.historyStartBlockIndex ?? 0,
     page.historyEndIndex, page.historyEndBlockIndex ?? 0, page.historyTotalEntries, page.hasOlderHistory]);
-  const copyRecords = new Map<ConnectedClient, Map<string, CopyRecord>>();
   let nextCopySeq = 1;
   const dirtyHistoryPushes = new Set<string>();
   let historyPushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -330,7 +335,6 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     historyPushTimer = setTimeout(flushHistoryPushes, historyPushDelayMs);
     historyPushTimer.unref?.();
   }
-  // Closed connections' records go at the next flush.
   setLiveChangeListener(markHistoryPushDirty);
 
   /**
@@ -4764,7 +4768,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           );
           if (!sent) server.sendTo(client, { type: "error", reqId: backfill.reqId, convId: loadedConvId, message: `Conversation ${loadedConvId} not found` });
         }
-        if (copySeq !== undefined) {
+        // The connection may have closed while we awaited either page.
+        if (copySeq !== undefined && !client.socket?.destroyed) {
           const live = loaded.full.pendingAI ?? null;
           const described = live ? describeLiveBlocks(live.blocks) : null;
           watchCopy(client, loadedConvId, {
