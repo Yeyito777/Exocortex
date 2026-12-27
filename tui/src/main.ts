@@ -90,7 +90,7 @@ import {
   removeNewConversationQueuedMessage,
   removeQueuedMessageByReference,
 } from "./queue";
-import { flushOfflineSends, holdOfflineSend, noteOwnerSend, noteResentDirectSends, returnUnconfirmedSendsToPrompt, trackDirectSend } from "./sendecho";
+import { flushOfflineSends, holdOfflineSend, noteOwnerSend, noteResentDirectSends, restoreRefusedPrompt, returnUnconfirmedSendsToPrompt, trackDirectSend } from "./sendecho";
 import {
   applyOptimisticEditMessageUnwind,
   cancelEditMessage,
@@ -249,9 +249,10 @@ let remoteFileLinks: RemoteFileLinkController | null = null;
 let localVideo: LocalVideo | null = null;
 let pendingVoiceQueuePrompt = false;
 let pendingNewConversationConvId: string | null = null;
-let pendingEditMessageUnwind: PendingEditMessageUnwind | null = null;
-/** A message sent while the edit's unwind was in flight; shown, not yet sent. */
-let deferredEditResend: { convId: string; message: UserMessage; startedAt: number } | null = null;
+/** A message typed while its own chat's rewind is in flight. */
+type DeferredEditResend = { convId: string; message: UserMessage; startedAt: number };
+const pendingEdits = new Map<string, PendingEditMessageUnwind & { resend?: DeferredEditResend }>();
+const currentEdit = () => state.convId ? pendingEdits.get(state.convId) : undefined;
 let instructionsPrefetchTimer: ReturnType<typeof setTimeout> | null = null;
 let instructionsPrefetchFor = "";
 // Local-only user-message echoes whose audio jobs are still transcribing. They
@@ -713,8 +714,8 @@ function resetForDaemonRouteSwitch(newRouteKey: string): void {
   state.pendingLocalInterrupt = null;
   state.locallyStopped.clear();
   state.pendingReads.clear();
-  pendingEditMessageUnwind = null;
-  restoreDeferredEditResend();
+  for (const pending of pendingEdits.values()) restoreDeferredEditResend(pending.resend, "Daemon changed");
+  pendingEdits.clear();
   reconnectNavigationTarget = null;
   pendingStartingState = null;
   startingConversationLoad = null;
@@ -808,14 +809,18 @@ function onDaemonEvent(event: Event): void {
     startingConversationLoad = null;
     return;
   }
-  let flushEditResendAfterEvent = false;
-  if (pendingEditMessageUnwind) {
-    const pending = pendingEditMessageUnwind;
+  let flushAfterEvent: DeferredEditResend | undefined;
+  const pending = "convId" in event && event.convId ? pendingEdits.get(event.convId) : undefined;
+  if (pending) {
     const unwindEvent = classifyPendingEditMessageUnwindEvent(pending, event, state.conversationOpenRequest?.reqId ?? null);
     if (unwindEvent === "ignore") return;
     if (unwindEvent === "complete") {
-      pendingEditMessageUnwind = null;
-      flushEditResendAfterEvent = true;
+      pendingEdits.delete(pending.convId);
+      if (pending.resend && state.convId !== pending.convId) {
+        // A legacy conversation_loaded may be discarded below when the
+        // owner has navigated away. Its receipt still releases this send.
+        flushDeferredEditResend(pending.resend);
+      } else flushAfterEvent = pending.resend;
       if (state.pendingLocalInterrupt?.convId === pending.convId) state.pendingLocalInterrupt = null;
       // A replay receipt proves the cut committed, but newer turns may have been
       // appended before reconnect. Its original suffix boundary cannot reconcile
@@ -829,8 +834,8 @@ function onDaemonEvent(event: Event): void {
       // state only when this conversation is still open, so it cannot navigate
       // back to a conversation the user left during abort cleanup.
     } else if (unwindEvent === "failed") {
-      pendingEditMessageUnwind = null;
-      restoreDeferredEditResend();
+      pendingEdits.delete(pending.convId);
+      restoreDeferredEditResend(pending.resend, event.type === "error" ? event.message : "Rewind failed");
       // The local transcript was only an optimistic projection. Restore the
       // daemon's untouched canonical history when validation or abort cleanup
       // made the durable unwind fail.
@@ -926,7 +931,7 @@ function onDaemonEvent(event: Event): void {
     // for the sidebar list (an older daemon sends it whole, and last).
     state.sshConnecting = null;
   }
-  if (flushEditResendAfterEvent) flushDeferredEditResend();
+  if (flushAfterEvent) flushDeferredEditResend(flushAfterEvent);
   maybePrewarmOpenAI();
   let paintFirstText = false;
   if (event.type === "text_chunk" && event.convId === state.convId) {
@@ -1387,7 +1392,7 @@ function handleSubmit(): void {
   // The first message after an edit is shown at once and sent when the
   // daemon's durable unwind lands (see sendDirectly). A second one would race
   // the deferred send through the queue, so it waits; the prompt stays intact.
-  if (pendingEditMessageUnwind?.convId === state.convId && deferredEditResend) {
+  if (currentEdit()?.resend) {
     pushSystemMessage(state, "Finishing conversation rewind; submit again in a moment.", theme.warning);
     scheduleRender();
     return;
@@ -1623,7 +1628,7 @@ function handleSubmit(): void {
 
   // An edit stops the turn it cuts, though the daemon may not have said so
   // yet: the message after it is a direct send, not one to queue.
-  if (isStreaming(state) && pendingEditMessageUnwind?.convId !== state.convId) {
+  if (isStreaming(state) && !currentEdit()) {
     // Macro expansion happens only if the user confirms the modal. Inline
     // commands are the exception: they have already run and been stripped so
     // the queued send honors the selected settings.
@@ -1785,7 +1790,7 @@ function sendDirectly(messageText: string, images?: ImageAttachment[], options: 
   noteOwnerSend(state, state.convId);
   // The link is down: the bubble shows pending, with no Working row, and goes once it is back.
   const heldForLink = (!daemon.connected || state.daemonLinkDown) && !!state.convId && !options.echoMessage
-    && pendingEditMessageUnwind?.convId !== state.convId;
+    && !currentEdit();
   let echo: UserMessage;
   if (options.echoMessage) {
     echo = options.echoMessage;
@@ -1831,9 +1836,10 @@ function sendDirectly(messageText: string, images?: ImageAttachment[], options: 
       undefined, convId,
     );
   } else {
-    if (pendingEditMessageUnwind?.convId === state.convId) {
+    const edit = currentEdit();
+    if (edit) {
       // Shown now; sent once the daemon has cut the edited suffix.
-      deferredEditResend = { convId: state.convId, message: echo, startedAt };
+      edit.resend = { convId: state.convId, message: echo, startedAt };
     } else {
       firstTextUX.start(state.convId, startedAt);
       const directSendId = daemon.sendMessage(state.convId, messageText, startedAt, images, replyTo?.id);
@@ -1845,10 +1851,7 @@ function sendDirectly(messageText: string, images?: ImageAttachment[], options: 
 }
 
 /** The edit's unwind landed: send the message typed meanwhile. */
-function flushDeferredEditResend(): void {
-  const resend = deferredEditResend;
-  if (!resend) return;
-  deferredEditResend = null;
+function flushDeferredEditResend(resend: DeferredEditResend): void {
   const { convId, message, startedAt } = resend;
   if (state.convId === convId) {
     // The canonical cut also removed what was shown past the boundary.
@@ -1861,17 +1864,13 @@ function flushDeferredEditResend(): void {
 }
 
 /** The edit's unwind failed: its canonical history returns, the message goes back to the prompt. */
-function restoreDeferredEditResend(): void {
-  const resend = deferredEditResend;
+function restoreDeferredEditResend(resend: DeferredEditResend | undefined, reason: string): void {
   if (!resend) return;
-  deferredEditResend = null;
   const index = state.messages.indexOf(resend.message);
   if (index !== -1) state.messages.splice(index, 1);
-  if (state.pendingAI?.metadata?.startedAt === resend.startedAt && state.pendingAI.blocks.length === 0) clearPendingAI(state);
-  const { text, images } = resend.message;
-  state.inputBuffer = state.inputBuffer ? `${state.inputBuffer}\n${text}` : text;
-  state.cursorPos = state.inputBuffer.length;
-  if (images?.length) state.pendingImages.push(...images);
+  if (state.convId === resend.convId && state.pendingAI?.metadata?.startedAt === resend.startedAt
+      && !state.pendingAI.metadata.streamTurnId && state.pendingAI.blocks.length === 0) clearPendingAI(state);
+  restoreRefusedPrompt(state, resend, reason);
 }
 
 function submitPendingVoiceTranscription(
@@ -2088,6 +2087,12 @@ function confirmSelectedEditMessage(): void {
     return;
   }
 
+  const selected = state.editMessagePrompt?.items[state.editMessagePrompt.selection];
+  if (currentEdit() && selected && !selected.isQueued && !selected.waitingForSignIn) {
+    cancelEditMessage(state);
+    pushSystemMessage(state, "Finishing conversation rewind; submit again in a moment.", theme.warning);
+    return;
+  }
   const er = confirmEditMessage(state);
   if (er.action === "stale_queue") {
     pushSystemMessage(state, "That message changed or left the queue. Your draft is unchanged.", theme.warning);
@@ -2114,7 +2119,7 @@ function confirmSelectedEditMessage(): void {
     // The daemon's unwindTo handles abort internally if streaming,
     // waits for the stream to stop, then truncates.
     const reqId = daemon.unwindConversation(convId, er.userMessageIndex, er.expectedStartedAt, er.targetFingerprint);
-    if (optimisticallyUnwound) pendingEditMessageUnwind = { convId, reqId };
+    if (optimisticallyUnwound) pendingEdits.set(convId, { convId, reqId });
   }
 }
 
