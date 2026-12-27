@@ -34,7 +34,8 @@ function steps(seed: number): Step[] {
 
 async function run(label: string, list: Step[], whole: boolean) {
   updateExocortexConfig(config => { config.diagnostics = { ...config.diagnostics, wholeChatLoads: whole }; });
-  let id = `fuzz-${label}`, clock = 1_000_000, short = 0;
+  let id = `fuzz-${label}`, clock = 1_000_000;
+  const short: number[] = [];
   convStore.create(id, "anthropic", MODEL as never, "fuzz");
   const evict = async () => { await convStore.allStored(); convStore.conversationCacheInternalsForTest.evictClean(); };
   const grow = (name: string, prompts: number) => {
@@ -47,12 +48,13 @@ async function run(label: string, list: Step[], whole: boolean) {
     }, ...answers(id, 9, `answer ${name} ${n}`));
     convStore.appendMessages(id, rows);
   };
-  grow("start", 330);
+  // Ten rows per prompt, starting 10% past the short-load threshold.
+  grow("start", Math.round(SHORT_LOAD_MIN_ROWS * 11 / 100));
   const seen: string[] = [];
   for (const [index, { kind, a, b }] of list.entries()) {
     if (b < 0.8) await evict();
     const conv = (await convStore.getAsync(id))!;
-    if (isRecentPart(conv.messages)) short++;
+    if (isRecentPart(conv.messages)) short.push(index);
     let note = "";
     const asked: string[] = [];
     const ask = async (overflow: boolean) => {
@@ -108,8 +110,12 @@ async function run(label: string, list: Step[], whole: boolean) {
 for (const seed of process.env.SEED ? [Number(process.env.SEED)] : [15, 20]) test(`steps of seed ${seed}`, async () => {
   const list = steps(seed);
   const whole = await run(`whole-${seed}`, list, true), mixed = await run(`mixed-${seed}`, list, false);
-  console.log(`seed ${seed}: ${list.map(step => step.kind).join(" ")} (${mixed.short} short)`);
-  expect(whole.short).toBe(0);
+  console.log(`seed ${seed}: ${list.map(step => step.kind).join(" ")} (${mixed.short.length} short)`);
+  expect(whole.short).toEqual([]);
+  // These are the steps reached with a partial transcript at production sizes.
+  // Comparing two whole loads would miss the behavior under test.
+  if (STEPS === 11 && seed === 15) expect(mixed.short).toEqual([0, 1, 2, 3, 4]);
+  if (STEPS === 11 && seed === 20) expect(mixed.short).toEqual([0, 1, 2, 3]);
   for (const [index, step] of whole.seen.entries()) if (mixed.seen[index] !== step) {
     const w = JSON.parse(step), m = JSON.parse(mixed.seen[index]!);
     for (const key of Object.keys(w)) if (JSON.stringify(w[key]) !== JSON.stringify(m[key])) {
