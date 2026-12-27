@@ -1,8 +1,33 @@
 import { expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { describeFreeze, job, jobs, startFreezeMonitor, stopFreezeMonitor } from "./freeze-monitor";
 
 const spin = (ms: number) => { const end = performance.now() + ms; while (performance.now() < end) { /* busy */ } };
 type Report = { lagMs: number; freezes: Array<Record<string, any>>; jobs: Record<string, number> };
+
+test.skipIf(!existsSync("/proc/thread-self/schedstat"))("importing the monitor in a worker opens no per-thread descriptor", async () => {
+  const source = `
+    import { readdirSync, readlinkSync } from "node:fs";
+    const { job } = await import(${JSON.stringify(new URL("./freeze-monitor.ts", import.meta.url).href)});
+    const target = "/proc/" + readlinkSync("/proc/thread-self") + "/schedstat";
+    const opened = readdirSync("/proc/self/fd").some(fd => {
+      try { return readlinkSync("/proc/self/fd/" + fd) === target; } catch { return false; }
+    });
+    postMessage(job("reader", () => opened));
+  `;
+  const url = URL.createObjectURL(new Blob([source], { type: "application/javascript" }));
+  const worker = new Worker(url, { type: "module" });
+  try {
+    const opened = await new Promise<boolean>((resolve, reject) => {
+      worker.onmessage = event => resolve(event.data);
+      worker.onerror = event => reject(new Error(event.message));
+    });
+    expect(opened).toBeFalse();
+  } finally {
+    worker.terminate();
+    URL.revokeObjectURL(url);
+  }
+});
 
 test("a freeze names its job, the job's parts and what the time went to", () => {
   describeFreeze(0);

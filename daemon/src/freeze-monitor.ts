@@ -24,7 +24,11 @@ interface Stretch { job: string; ms: number; running: number; waitingForCpu: num
 
 /** Linux: "run_ns wait_ns slices" of the main thread. Elsewhere only CPU time is known. */
 let schedstat: number | null = null;
-try { schedstat = openSync("/proc/thread-self/schedstat", "r"); } catch { /* not Linux */ }
+// Short-lived readers import this module too. Bun's workers share the
+// process descriptor table and leave an open fd behind on termination.
+if (Bun.isMainThread) {
+  try { schedstat = openSync("/proc/thread-self/schedstat", "r"); } catch { /* not Linux */ }
+}
 const buffer = Buffer.allocUnsafe(128);
 
 function read(at: number): Reading {
