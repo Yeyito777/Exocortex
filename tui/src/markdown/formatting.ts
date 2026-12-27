@@ -82,11 +82,18 @@ function scan(src: string, bgRestore: string): { text: string; plain: string } {
   return { text: renderStyledTokens(tokens, bgRestore), plain: tokens.map(token => token.text).join("") };
 }
 
-function findClosingInRange(src: string, from: number, marker: string, end: number): number {
+/** Top-level openers on a hard line can acquire a closer in a later line.
+ * An inner scan is already bounded by its enclosing link or emphasis. */
+interface LineBoundary { closed: boolean }
+
+function findClosingInRange(src: string, from: number, marker: string, end: number, line?: LineBoundary): number {
   let i = from;
   while (i < end) {
     if (src[i] === '`') {
       const span = codeSpanAt(src, i, end);
+      // A later run can close an unmatched opener, or fit more of its
+      // ticks, hiding the emphasis closer we can see right now.
+      if (line && span.ticks < span.from - i) line.closed = false;
       i = span.close < 0 ? span.from : span.close + span.ticks;
       continue;
     }
@@ -130,9 +137,7 @@ function emitText(src: string, start: number, end: number, owner: Int32Array | n
   }
 }
 
-/** True when every possible opener was consumed at full priority. A lone
- * opener (including a longer run that fell back to a shorter match) can
- * find its preferred closer in a later line. */
+/** Record any opener that might still find a higher-priority closer. */
 function scanStyledTokens(
   src: string,
   start: number,
@@ -140,11 +145,14 @@ function scanStyledTokens(
   owner: Int32Array | null,
   style: InlineStyle,
   out: StyledToken[],
-): boolean {
+  line?: LineBoundary,
+): void {
   let i = start;
-  let closed = true;
   // Between possible emphasis, code and link openers the style cannot change.
   const opener = /[*`\[<]|https?:\/\//gi;
+  // A checkbox or a literal label without an immediate "(" cannot turn
+  // into a link across a hard newline. Leave nesting and escapes to the full scan.
+  const literalLabel = /\[[^\[\]\\]*\](?!\()/y;
   let linkEnds: Map<number, number> | undefined;
   while (i < end) {
     if (!style.link && src[i] === "[") linkEnds ??= new Map();
@@ -162,29 +170,29 @@ function scanStyledTokens(
     }
 
     if (i + 2 < end && src[i] === '*' && src[i + 1] === '*' && src[i + 2] === '*') {
-      const close = findClosingInRange(src, i + 3, '***', end);
+      const close = findClosingInRange(src, i + 3, '***', end, line);
       if (close >= 0 && hasValidEmphasisContent(src, i + 3, close, '***')) {
         scanStyledTokens(src, i + 3, close, owner, withStyle(style, { bold: true, italic: true }), out);
         i = close + 3;
         continue;
       }
-      closed = false;
+      if (line) line.closed = false;
     }
 
     // Try bold: **...**
     if (i + 1 < end && src[i] === '*' && src[i + 1] === '*') {
-      const close = findClosingInRange(src, i + 2, '**', end);
+      const close = findClosingInRange(src, i + 2, '**', end, line);
       if (close >= 0 && hasValidEmphasisContent(src, i + 2, close, '**')) {
         scanStyledTokens(src, i + 2, close, owner, withStyle(style, { bold: true }), out);
         i = close + 2;
         continue;
       }
-      closed = false;
+      if (line) line.closed = false;
     }
 
     // Try italic: *...*
     if (src[i] === '*') {
-      const close = findClosingInRange(src, i + 1, '*', end);
+      const close = findClosingInRange(src, i + 1, '*', end, line);
       if (close >= 0 && hasValidEmphasisContent(src, i + 1, close, '*')) {
         scanStyledTokens(src, i + 1, close, owner, withStyle(style, { italic: true }), out);
         i = close + 1;
@@ -198,7 +206,7 @@ function scanStyledTokens(
       const { from, ticks, close } = codeSpanAt(src, i, end);
       if (close >= 0) {
         if (i < from - ticks) {
-          closed = false;
+          if (line) line.closed = false;
           emitText(src, i, from - ticks, owner, style, out);
         }
         emitText(src, from, close, owner, withStyle(style, { code: true }), out);
@@ -208,13 +216,16 @@ function scanStyledTokens(
       searchFrom = from;
     }
 
-    if (src[i] === "[" || src[i] === "*" || src[i] === "`") closed = false;
+    if (line?.closed && src[i] === "[") {
+      literalLabel.lastIndex = i;
+      if (!literalLabel.test(src)) line.closed = false;
+    }
+    if (line && (src[i] === "*" || src[i] === "`")) line.closed = false;
     opener.lastIndex = searchFrom;
     const next = Math.min(end, opener.exec(src)?.index ?? end);
     emitText(src, i, next, owner, style, out);
     i = next;
   }
-  return closed;
 }
 
 function renderStyledTokens(tokens: StyledToken[], bgRestore: string): string {
@@ -287,7 +298,8 @@ export function formatMarkdownChunks(chunks: string[], joins: string[], bgRestor
 export function formatMarkdownChunksWithLinks(chunks: string[], joins: string[], bgRestore: string, titles?: ChatTitles) {
   const { src, owner } = chunks.length === 1 ? { src: chunks[0], owner: null } : buildChunkSource(chunks, joins);
   const tokens: StyledToken[] = [];
-  const closed = scanStyledTokens(src, 0, src.length, owner, PLAIN_STYLE, tokens);
+  const line = chunks.length === 1 ? { closed: true } : undefined;
+  scanStyledTokens(src, 0, src.length, owner, PLAIN_STYLE, tokens, line);
 
   const byChunk: StyledToken[][] = chunks.map(() => []);
   for (const token of tokens) {
@@ -316,9 +328,7 @@ export function formatMarkdownChunksWithLinks(chunks: string[], joins: string[],
     }
     return spans;
   });
-  // An emphasis closer can be hidden later by a code span opening
-  // inside it. Keep mixed lines in the full cross-line scan.
-  const selfContained = chunks.length === 1 && closed && !(src.includes("*") && src.includes("`"));
+  const selfContained = line?.closed === true;
   return { lines: byChunk.map(chunkTokens => renderStyledTokens(chunkTokens, bgRestore)), links, refs, selfContained };
 }
 

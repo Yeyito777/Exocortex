@@ -297,11 +297,20 @@ describe("rehydrated block render caching", () => {
     expect(update(list + "- The **last\nitem**")).toBeLessThan(4);
     update(block.text.replace("- **API 2", "       - **API 2"));
     update(block.text.replace("example.org/5", "example.org/other"));
+    const tasks = Array.from({ length: 35 }, (_, i) =>
+      "- [x] **Checked `module" + i + ".ts`** using [report](https://example.org/" + i + ")\n").join("");
+    update(tasks + "- Next");
+    expect(update(tasks + "- Next check")).toBeLessThan(4);
+    update(tasks.replace("[x]", "[ ]") + "- Later");
+    update(tasks + "[x](\nhttps://example.org");
+    update(block.text + ")");
     for (const [opening, closing] of [
       ["[cross", "line](https://example.org)"],
+      ["[x\\] cross", "line](https://example.org)"],
       ["[cross](<https://example.org>", "\"title\")"],
       ["***higher**", "priority***"],
       ["**strong `inside**", "code` ends**"],
+      ["**strong ``inside`**", "code`` ends**"],
       ["``longer`", "code``"],
     ]) {
       update(list + opening + "\nmore");
