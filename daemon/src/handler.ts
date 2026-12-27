@@ -1486,17 +1486,21 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     throughUserIndex: Number.isSafeInteger(cmd.throughUserIndex) && cmd.throughUserIndex! >= 0 ? cmd.throughUserIndex : undefined,
   });
 
-  // Distinct from stored positions, including while an earlier call with
-  // the same provider ID is already in the committed part of this turn.
-  const liveOutputRef = (pending: AIMessagePayload, index: number) =>
-    `~${pending.metadata?.streamTurnId ?? pending.metadata?.startedAt}.${(pending.blockOffset ?? 0) + index}`;
+  // A retry can replace a call at the very same offset in the same turn.
+  // Pending snapshots share the actual result block until it is replaced.
+  const liveOutputs = new WeakMap<Block, string>();
+  const liveOutputRef = (block: Block) => {
+    let ref = liveOutputs.get(block);
+    if (!ref) liveOutputs.set(block, ref = `~${randomUUID()}`);
+    return ref;
+  };
 
   /** A running turn's live part as `target` takes it: history-push clients get it without tool output, with its status rows. */
   const livePayload = (target: ConnectedClient, convId: string, pending: AIMessagePayload): AIMessagePayload => {
     if (!target.capabilities?.has("history-push")) return pending;
     return {
-      blocks: pending.blocks.map((block, index) => block.type === "tool_result"
-        ? { ...block, output: "", outputRef: liveOutputRef(pending, index) }
+      blocks: pending.blocks.map(block => block.type === "tool_result"
+        ? { ...block, output: "", outputRef: liveOutputRef(block) }
         : block),
       ...(pending.blockOffset !== undefined ? { blockOffset: pending.blockOffset } : {}),
       metadata: pending.metadata,
@@ -4814,8 +4818,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           if (!compact) for (const output of outputs) wanted.delete(output.toolCallId);
           const pending = wanted.size ? convStore.getPendingStreamSnapshot(cmd.convId) : null;
           if (pending) {
-            const live = pending.blocks.flatMap((block, i) => block.type === "tool_result" && wanted.has(block.toolCallId)
-              ? [{ toolCallId: block.toolCallId, output: block.output, ...(compact ? { outputRef: liveOutputRef(pending, i) } : {}) }]
+            const live = pending.blocks.flatMap(block => block.type === "tool_result" && wanted.has(block.toolCallId)
+              ? [{ toolCallId: block.toolCallId, output: block.output, ...(compact ? { outputRef: liveOutputRef(block) } : {}) }]
               : []);
             if (live.length) outputs = outputs.concat(live);
           }

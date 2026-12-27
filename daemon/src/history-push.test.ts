@@ -168,6 +168,28 @@ describe("watched copies (history_push)", () => {
     expect(reply.outputs[0].outputRef).not.toBe(reply.outputs[1].outputRef);
   });
 
+  test("a replacement tool body cannot reuse a watched output position on retry", async () => {
+    const id = conversation();
+    const { run, open } = harness();
+    startTurn(id, "Thinking");
+    const round = (output: string) => {
+      clearCurrentStreamingBlocks(id);
+      pushStreamingBlock(id, { type: "tool_call", toolCallId: "run", toolName: "bash", input: {}, summary: "run" });
+      pushStreamingBlock(id, { type: "tool_result", toolCallId: "run", toolName: "bash", output, isError: false });
+    };
+    const read = async () => (await run({ type: "load_tool_outputs", reqId: "o", convId: id, toolCallIds: ["run"] }))[0].outputs[0];
+    round("earlier");
+    const [loaded] = await run(open(id, { peek: true }));
+    const first = loaded.pendingAI.blocks[1].outputRef;
+    expect(await read()).toEqual({ toolCallId: "run", output: "earlier", outputRef: first });
+    round("retry");
+    const next = await read();
+    expect(next.output).toBe("retry");
+    expect(next.outputRef).not.toBe(first);
+    const [latest] = await run(open(id, { peek: true }));
+    expect(latest.pendingAI.blocks[1].outputRef).toBe(next.outputRef);
+  });
+
   test("a pending instructions overlay preserves stored output positions", () => {
     const id = conversation();
     startTurn(id, "Thinking");
