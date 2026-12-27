@@ -30,6 +30,11 @@ import { log } from "./log";
 
 const FILE_VERSION = 1;
 
+type PendingReport = { queueId: string; parentConvId: string };
+// A delayed receipt check may overlap a new report that has not reached
+// its queue yet. Only the previous daemon's attempts need reconciliation.
+const restoredReports = new WeakSet<PendingReport>();
+
 export interface PendingSubagentNotification {
   id: string;
   childConvId: string;
@@ -59,6 +64,9 @@ export interface PendingSubagentNotification {
   owesReport?: boolean;
   /** Contract 2: the child messaged the parent during this turn. */
   reported?: boolean;
+  /** Explicit answers awaiting their queue receipts. A move can change the
+   * current parent but not the destination of a message already sent. */
+  pendingReports?: PendingReport[];
   /**
    * running: the turn is in flight. held: it ended while the child still waits
    * on something that will wake it (its subagents, a wake, queued input) and
@@ -142,6 +150,16 @@ let loaded = false;
  * may itself fail while a slower lookup of the previous attempt is pending.
  */
 const uncertain = new Map<string, symbol>();
+
+// A receipt retry can finish after recovery has restored a held task to the
+// sidebar. The current handler owns that entry and its subscribers.
+type HeldReceiptListener = (record: PendingSubagentNotification) => void;
+let heldReceiptListener: HeldReceiptListener | undefined;
+export function onHeldSubagentReceipt(listener: HeldReceiptListener): () => void {
+  heldReceiptListener = listener;
+  return () => { if (heldReceiptListener === listener) heldReceiptListener = undefined; };
+}
+
 /** A cancellation repeated after queue removal must still finish writing the notice file. */
 const withdrawing = new Set<string>();
 /** Pending strict removals are omitted only from the proposed file contents. */
@@ -190,6 +208,10 @@ function normalizeRecord(raw: unknown): PendingSubagentNotification | null {
     ...(record.contract === 2 ? { contract: 2 as const } : {}),
     ...(record.contract === 2 && record.owesReport === true ? { owesReport: true } : {}),
     ...(record.contract === 2 && record.reported === true ? { reported: true } : {}),
+    ...(record.contract === 2 && Array.isArray(record.pendingReports) && record.pendingReports.length
+      && record.pendingReports.every(item => typeof item?.queueId === "string" && item.queueId
+        && typeof item.parentConvId === "string" && item.parentConvId)
+      ? { pendingReports: record.pendingReports } : {}),
     state: record.state,
     ...(record.state !== "running" ? { text: record.text! } : {}),
     ...(record.state === "ready" && record.textFromQueue === true ? { textFromQueue: true as const } : {}),
@@ -216,6 +238,7 @@ export function reloadPendingSubagentNotifications(): PendingSubagentNotificatio
       const record = normalizeRecord(raw);
       if (!record) continue;
       notifications.set(record.id, record);
+      for (const report of record.pendingReports ?? []) restoredReports.add(report);
       // The database can already hold the result of a running or held task
       // before its corresponding file replacement reaches disk.
       uncertain.set(record.id, Symbol());
@@ -509,6 +532,7 @@ export function settlePendingSubagentNotifications(
       removed.push({ ...record });
       continue;
     }
+    if (contract2 === "failure") delete record.pendingReports;
     settled.push({
       ...record,
       // A failure is sent at once; a missing report waits like a held reply.
@@ -532,38 +556,82 @@ export function settlePendingSubagentNotifications(
   };
 }
 
-/**
- * The child messaged `parentConvId` (contract 2): its running records for that
- * parent have reported, and a held one (a report owed from an earlier turn) is
- * paid and dropped. Returns the dropped held records.
- */
-export function markSubagentNotificationsReported(childConvId: string, parentConvId: string): PendingSubagentNotification[] {
-  return prepareSubagentReport(childConvId, parentConvId)();
+function reportTargets(childConvId: string, parentConvId: string): PendingSubagentNotification[] {
+  ensureLoaded();
+  return [...notifications.values()].filter(record =>
+    record.childConvId === childConvId && record.parentConvId === parentConvId && record.contract === 2);
 }
 
-/** Capture the questions this message can answer before its queue write yields. */
-export function prepareSubagentReport(childConvId: string, parentConvId: string): () => PendingSubagentNotification[] {
-  ensureLoaded();
-  const targets = [...notifications.values()].filter(record =>
-    record.childConvId === childConvId && record.parentConvId === parentConvId && record.contract === 2);
-  return () => {
-    const dropped: PendingSubagentNotification[] = [];
-    let changed = false;
-    for (const target of targets) {
-      const record = notifications.get(target.id);
-      // A later question replaces the running record, even within the same turn.
-      if (record === target && record.state === "running" && !record.reported) {
-        notifications.set(record.id, { ...record, reported: true, updatedAt: Date.now() });
-        changed = true;
-      } else if (record?.state === "held" && record.parentConvId === parentConvId) {
-        // A turn can finish during delivery. A turn asked another question cannot be held.
-        notifications.delete(record.id);
-        dropped.push({ ...record });
-        changed = true;
-      }
+function clearReport(record: PendingSubagentNotification, queueId: string): boolean {
+  if (!record.pendingReports?.some(report => report.queueId === queueId)) return false;
+  record.pendingReports = record.pendingReports.filter(report => report.queueId !== queueId);
+  if (!record.pendingReports.length) delete record.pendingReports;
+  return true;
+}
+
+/** Pay the questions this message could answer when it was written. */
+function markReported(targets: PendingSubagentNotification[], queueId?: string): PendingSubagentNotification[] {
+  const dropped: PendingSubagentNotification[] = [];
+  let changed = false;
+  for (const target of targets) {
+    const record = notifications.get(target.id);
+    if (!record) continue;
+    const confirmed = queueId && clearReport(record, queueId);
+    if (!confirmed && record !== target) continue;
+    if (confirmed) changed = true;
+    if (record.state === "running" && !record.reported) {
+      record.reported = true;
+      record.updatedAt = Date.now();
+      changed = true;
+    } else if (record.state === "held" || (confirmed && record.state === "ready")) {
+      // The turn can end during delivery. Only the fallback for this exact
+      // answer can be withdrawn. Failures and fresh questions clear its IDs.
+      notifications.delete(record.id);
+      dropped.push({ ...record });
+      changed = true;
     }
-    if (changed) save();
-    return dropped;
+  }
+  if (changed) save();
+  return dropped;
+}
+
+export function markSubagentNotificationsReported(childConvId: string, parentConvId: string): PendingSubagentNotification[] {
+  return markReported(reportTargets(childConvId, parentConvId));
+}
+
+/** Persist the link to an explicit answer before the parent's queue can
+ * outlive the child's "reported" flag. Ordinary notes have no such debt. */
+export function prepareSubagentReport(childConvId: string, parentConvId: string) {
+  const targets = reportTargets(childConvId, parentConvId);
+  const owed = targets.filter(record => record.state === "held"
+    || (record.state === "running" && record.owesReport && !record.reported));
+  const queueId = owed.length ? crypto.randomUUID() : undefined;
+  const prepare = async (id: string) => {
+    for (const record of owed) record.pendingReports = [...record.pendingReports ?? [], { queueId: id, parentConvId }];
+    try {
+      save();
+      await diskSettled(pendingSubagentNotificationsPath());
+    } catch {
+      throw new Error("Could not save this report before sending. Retry after storage recovers.");
+    }
+  };
+  return {
+    queueId,
+    ready: queueId ? prepare(queueId) : undefined,
+    current: () => owed.some(target => {
+      const record = notifications.get(target.id);
+      return record?.parentConvId === parentConvId && record.pendingReports?.some(report => report.queueId === queueId);
+    }),
+    sent: () => markReported(targets, queueId),
+    [Symbol.dispose]() {
+      if (!queueId) return;
+      let changed = false;
+      for (const target of owed) {
+        const record = notifications.get(target.id);
+        if (record && clearReport(record, queueId)) changed = true;
+      }
+      if (changed) save();
+    },
   };
 }
 
@@ -628,6 +696,7 @@ export function markSubagentNotificationsAsked(childConvId: string, parentConvId
     // can share this timestamp, but the parent's question is a separate ask.
     if (!record.trigger && messageStartedAt !== undefined && record.childStartedAt === messageStartedAt) continue;
     // Contract 2: the question needs an answer, even if the turn reported before it came.
+    delete record.pendingReports;
     const owes = record.contract === 2 ? { owesReport: true, reported: false } : {};
     notifications.set(record.id, { ...record, asked: true, ...owes, updatedAt: Date.now() });
     changed = true;
@@ -910,6 +979,20 @@ export function notificationDeliveryFailed(notificationId: string): void {
   if (notifications.has(notificationId)) uncertain.set(notificationId, Symbol());
 }
 
+async function explicitReportAccepted(record: PendingSubagentNotification, reports: PendingReport[]): Promise<boolean> {
+  for (const { queueId, parentConvId } of reports) {
+    const entry = convStore.getQueuedMessageById(queueId);
+    if (entry?.convId === parentConvId && entry.automation?.kind === "exo_send"
+      && entry.automation.sourceId === record.childConvId) return true;
+  }
+  for (const { queueId, parentConvId } of reports) {
+    if (await convStore.askOffThread("hasMessageMetadata", parentConvId, {
+      queueEntryId: queueId, "automation.kind": "exo_send", "automation.sourceId": record.childConvId,
+    }, { since: record.childStartedAt })) return true;
+  }
+  return false;
+}
+
 /** Read whether the uncertain ones are in their parents' transcripts: those are forgotten, the others can be delivered. */
 export async function resolveUncertainNotifications(ids: Iterable<string> = uncertain.keys()): Promise<void> {
   ensureLoaded();
@@ -917,6 +1000,7 @@ export async function resolveUncertainNotifications(ids: Iterable<string> = unce
     const attempt = uncertain.get(id);
     const record = notifications.get(id);
     if (!record) { uncertain.delete(id); return; }
+    const reports = record.pendingReports?.filter(report => restoredReports.has(report));
     const received = (parent: string) => convStore.askOffThread("hasMessageMetadata", parent, { subagentNotificationId: id }, { since: record.childStartedAt });
     // A reparent and the new parent's receipt may both precede the file.
     // A send already in flight can still have reached the former parent.
@@ -925,15 +1009,27 @@ export async function resolveUncertainNotifications(ids: Iterable<string> = unce
     const delivered = (record.previousParentConvId && await received(record.previousParentConvId))
       || await received(record.parentConvId)
       || (movedTo && movedTo !== record.parentConvId && await received(movedTo));
+    const answered = !delivered && reports?.length && await explicitReportAccepted(record, reports);
     if (uncertain.get(id) !== attempt) return;
-    if (delivered) acknowledgeSubagentNotification(id);
-    else if (record.previousParentConvId) {
-      const current = notifications.get(id);
-      if (current?.previousParentConvId === record.previousParentConvId) {
+    const current = notifications.get(id);
+    const checking = reports && current?.pendingReports?.some(report => reports.includes(report));
+    if (delivered || (checking && answered && current?.state !== "running")) {
+      if (acknowledgeSubagentNotification(id) && current?.state === "held") heldReceiptListener?.(current);
+    } else if (current) {
+      let changed = false;
+      if (checking) {
+        // An explicit report pays only the matching question. Its turn can
+        // still need replay, and a subsequent failure must still be reported.
+        if (answered) current.reported = true;
+        for (const report of reports) clearReport(current, report.queueId);
+        changed = true;
+      }
+      if (record.previousParentConvId && current.previousParentConvId === record.previousParentConvId) {
         // Preserve the running question's identity for a report saving now.
         delete current.previousParentConvId;
-        save();
+        changed = true;
       }
+      if (changed) save();
     }
     uncertain.delete(id);
   }));

@@ -92,6 +92,7 @@ import {
   mayHaveBeenDelivered,
   pullingBackSubagentNotification,
   notificationDeliveryFailed,
+  onHeldSubagentReceipt,
   resolveUncertainNotifications,
   listPendingSubagentNotifications,
   markSubagentNotificationsAsked,
@@ -1133,7 +1134,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     for (const record of listPendingSubagentNotifications({ childConvId, state: "ready" })) {
       if (parents && !parents.has(record.parentConvId)) continue;
       if (deliveringNotificationIds.has(record.id)) continue;
-      if (mayHaveBeenDelivered(record.id) || pullingBackSubagentNotification(record.id)) {
+      if (record.pendingReports?.length || mayHaveBeenDelivered(record.id) || pullingBackSubagentNotification(record.id)) {
         scheduleNotificationRetry();
         continue;
       }
@@ -1257,6 +1258,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     // A task-ended timeout can already be pending when this handler is stopped or replaced.
     if (stopNoticeWatch !== stopThisWatch || getDaemonShutdownMode() || !startup.recovered) return;
     const held = listPendingSubagentNotifications({ childConvId, state: "held" });
+    if (held.some(record => record.pendingReports?.length && mayHaveBeenDelivered(record.id))) scheduleNotificationRetry();
     for (const convId of new Set(held.map((record) => record.childConvId))) {
       if (convStore.isStreaming(convId) || convStore.getActiveJob(convId) || hasPendingDeferredChronoSleep(convId)) continue;
       if (childAwaitsWake(convId)) continue;
@@ -1289,10 +1291,15 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   // handler runs per daemon; a newer one (tests) takes these over.
   stopNoticeWatch?.();
   const stopTaskWatch = onConversationTaskEnded((ownerId) => scheduleHeldRelease(ownerId));
+  const stopReceiptWatch = onHeldSubagentReceipt(({ trackAsSubagent, parentConvId, childConvId }) => {
+    if (trackAsSubagent && canFinishSubagentAdmission(childConvId, undefined) && !hasPendingDeferredChronoSleep(childConvId)
+      && setSubagentActive(parentConvId, childConvId, false)) broadcastConversationUpdated(server, parentConvId);
+  });
   const heldSweep = setInterval(() => releaseHeldNotifications(), heldSweepMs);
   heldSweep.unref?.();
   const stopThisWatch = () => {
     stopTaskWatch();
+    stopReceiptWatch();
     clearInterval(heldSweep);
     if (notificationRetryTimer) clearTimeout(notificationRetryTimer);
   };

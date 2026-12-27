@@ -563,15 +563,22 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
                 relation: toOwnParent ? "parent" : "reply",
                 ...(toOwnParent ? { wokenBy: reportWokenBy(parent, convId) } : {}),
               });
-            const reported = prepareSubagentReport(parentId, convId);
+            using report = prepareSubagentReport(parentId, convId);
+            if (report.ready) {
+              await report.ready;
+              if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+              if (!report.current() || !convStore.hasConversation(parentId) || !convStore.hasConversation(convId)
+                || (toOwnParent && convStore.getPolicyMetadata(parentId)?.subagentPolicy?.parentConversationId !== convId)) {
+                throw new Error("The task or its recipient changed before sending. Check the current assignment.");
+              }
+            }
             const entry = await convStore.pushQueuedMessage(convId, `${header}\n\n${text}`, "next-turn", undefined, target.subagentMaxDepth ?? null,
-              undefined, undefined, undefined, automation);
+              undefined, report.queueId, undefined, automation);
             // The child can finish before this write. Paying a held notice
             // removes the sweep's last chance to end its entry in Tasks.
-            const dropped = reported();
-            if (dropped.some(record => record.trackAsSubagent)
-              && canFinishSubagentAdmission(parentId, undefined) && !hasPendingDeferredChronoSleep(parentId)) {
-              track(convId, parentId, false);
+            const dropped = report.sent();
+            if (dropped.length && canFinishSubagentAdmission(parentId, undefined) && !hasPendingDeferredChronoSleep(parentId)) {
+              for (const record of dropped) if (record.trackAsSubagent) track(record.parentConvId, parentId, false);
             }
             const whom = peer ? "it" : toOwnParent ? "your parent" : "it";
             return result({

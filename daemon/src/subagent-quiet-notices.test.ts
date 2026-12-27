@@ -329,6 +329,241 @@ describe("quiet subagent notices", () => {
     }
   });
 
+  test.each(["queued", "received", "held", "refused", "refused after finish", "receipt unavailable", "held receipt unavailable"])(
+    "an explicit report survives a crash before its notice file catches up (%s)", async mode => {
+      const { top, child, grandchild, server: s, runtime, handle } = family();
+      const store = await import("./conversations");
+      setActiveJob(top, new AbortController(), Date.now());
+      const [{ id, task, childStartedAt }] = listPendingSubagentNotifications({ childConvId: child });
+      const path = pendingSubagentNotificationsPath();
+      const unavailable = mode.endsWith("receipt unavailable");
+      const held = mode.startsWith("held");
+      if (held) {
+        setSubagentActive(child, grandchild, true, { title: "lane", startedAt: 2 });
+        runtime.complete(child, text("Work log."));
+      }
+      await diskSettled(path);
+      const refused = mode.startsWith("refused");
+      const received = mode === "received" || unavailable;
+      let beforeEnqueue: string | undefined;
+      const save = persistence.saveQueuedMessages;
+      const write = spyOn(persistence, "saveQueuedMessages").mockImplementationOnce(async entries => {
+        beforeEnqueue = readFileSync(path, "utf8");
+        if (mode === "refused after finish") runtime.complete(child, text("Work log."));
+        if (refused) throw new Error("queue refused");
+        await save(entries);
+      });
+      try {
+        const exo = getExocortexToolRuntime(s as never)!;
+        const result = await exo.execute({ message: { conversation: "parent", text: "Public report." } }, child);
+        expect(!!result.isError, result.output).toBe(refused);
+        if (received) {
+          const [entry] = getQueuedMessages(top);
+          appendMessages(top, [createStoredUserMessage(entry.text, "gpt-5.4", 3, undefined, {
+            queueEntryId: entry.id, automation: entry.automation,
+          })]);
+          removeQueuedMessageById(entry.id);
+        }
+        if (mode === "refused after finish") {
+          runtime.deliverReady();
+          await queuedChangesStored();
+          expect(getQueuedMessages(top).map(e => e.automation?.kind)).toEqual(["subagent_completion"]);
+          return;
+        }
+        appendMessages(child, [
+          createStoredUserMessage(task, "gpt-5.4", childStartedAt),
+          { role: "assistant", content: "Work log.", metadata: {
+            startedAt: childStartedAt, endedAt: 4, model: "gpt-5.4", tokens: 1, subagentTaskResult: id,
+          } },
+        ]);
+        await Promise.all([diskSettled(path), queuedChangesStored(), store.saved(child), store.saved(top)]);
+        // The queue and transcripts made it to disk, the final sidecar replacement did not.
+        writeFileSync(path, beforeEnqueue!);
+        reloadPendingSubagentNotifications();
+        loadQueuedMessagesFromDisk();
+        resetConversationActivityForTest();
+        const ask = store.askOffThread;
+        const fault = spyOn(store, "askOffThread").mockImplementation(async (question, ...args) => {
+          if (unavailable && args[0] === top && "queueEntryId" in Object(args[1])) throw new Error("try again");
+          return ask(question, ...args);
+        });
+        try {
+          const progress = await readSubagentProgress();
+          expect(recoverInterruptedStreams(s as never, [], progress)).toEqual([]);
+          if (held && unavailable) expect(getConversationActivityCounts(top).subagentCount).toBe(1);
+          else runtime.releaseHeld!();
+          runtime.deliverReady();
+          if (unavailable) {
+            expect(mayHaveBeenDelivered(id)).toBe(true);
+            expect(getQueuedMessages(top)).toHaveLength(0);
+          }
+        } finally { fault.mockRestore(); }
+        await resolveUncertainNotifications();
+        runtime.deliverReady();
+        await queuedChangesStored();
+        expect(getQueuedMessages(top).map(e => e.automation?.kind)).toEqual(received ? [] : [refused ? "subagent_completion" : "exo_send"]);
+        if (!refused) expect(listPendingSubagentNotifications({ childConvId: child })).toEqual([]);
+        if (held) expect(getConversationActivityCounts(top).subagentCount).toBe(0);
+        await pendingSubagentNotificationsStored();
+        expect(existsSync(path) ? readFileSync(path, "utf8") : "").not.toContain("pendingReports");
+      } finally {
+        write.mockRestore();
+        clearInterruptedStreamIds();
+        await handle.stop();
+      }
+    },
+  );
+
+  test.each(["preflight refused", "reparent", "caller abort", "child stop", "new question", "new task", "concurrent reports", "receipt check"])(
+    "an explicit report waits only for its original assignment (%s)", async mode => {
+      const { top, child, grandchild, server: s, runtime, handle } = family();
+      const exo = getExocortexToolRuntime(s as never)!;
+      const manager = mkId("manager");
+      create(manager, "openai", "gpt-5.4", manager);
+      for (const id of [top, manager, child, grandchild]) setActiveJob(id, new AbortController(), Date.now());
+      const path = pendingSubagentNotificationsPath(), disk = await import("./disk-queue");
+      await diskSettled(path);
+      if (mode === "receipt check") reloadPendingSubagentNotifications();
+      const tmp = `${path}.${process.pid}.tmp`;
+      if (mode === "preflight refused") mkdirSync(tmp);
+      const gate = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>();
+      const settle = disk.diskSettled;
+      const fault = spyOn(disk, "diskSettled").mockImplementationOnce(async path => {
+        entered.resolve();
+        await gate.promise;
+        await settle(path);
+      });
+      const signal = new AbortController();
+      try {
+        const message = { message: { conversation: "parent", text: "First answer." } };
+        const reply = exo.execute(message, child, signal.signal);
+        await Promise.race([entered.promise, reply]);
+        expect(fault).toHaveBeenCalled();
+        expect(getQueuedMessages(top)).toEqual([]);
+        // This note has no pending report and must not wait for the first.
+        expect((await exo.execute({ message: { conversation: grandchild, text: "Independent note." } }, top)).isError).toBe(false);
+        if (mode === "reparent") {
+          setSubagentPolicy(child, { parentConversationId: manager, allowEdits: true, parentSystemInstructions: "", depth: 1, reparented: true });
+          runtime.retarget!(child, top, manager, 1);
+        }
+        if (mode === "receipt check") await resolveUncertainNotifications();
+        if (mode === "caller abort") signal.abort();
+        if (mode === "child stop") runtime.complete(child, { ...text("Stopped."), ok: false, aborted: true });
+        if (mode === "new question") {
+          const { markSubagentNotificationsAsked } = await import("./subagent-notifications");
+          markSubagentNotificationsAsked(child, top, 9);
+        }
+        if (mode === "new task") {
+          runtime.complete(child, text("Old work log."));
+          runtime.begin({ convId: top }, child, "new assignment", 10, 1, true);
+        }
+        if (mode === "concurrent reports") {
+          const other = await exo.execute({ message: { conversation: "parent", text: "Second answer." } }, child);
+          expect(other.isError, other.output).toBe(false);
+        }
+        gate.resolve();
+        const sent = mode === "new task" || mode === "concurrent reports" || mode === "receipt check";
+        if (mode === "caller abort") await expect(reply).rejects.toMatchObject({ name: "AbortError" });
+        else {
+          const result = await reply;
+          expect(!!result.isError, result.output).toBe(!sent);
+          if (mode === "preflight refused") {
+            expect(result.output).toContain("before sending");
+            await expect(settle(path)).rejects.toThrow();
+            rmSync(tmp, { recursive: true });
+          }
+        }
+        if (mode !== "child stop") runtime.complete(child, text("Current work log."));
+        runtime.deliverReady();
+        await queuedChangesStored();
+        const all = [...getQueuedMessages(top), ...getQueuedMessages(manager)];
+        const reports = all.filter(entry => entry.automation?.kind === "exo_send");
+        const fallback = all.filter(entry => entry.automation?.kind === "subagent_completion");
+        expect(reports).toHaveLength(sent ? mode === "concurrent reports" ? 2 : 1 : 0);
+        expect(fallback.map(item => item.convId)).toEqual(sent && mode !== "new task" ? [] : [mode === "reparent" ? manager : top]);
+        if (mode === "new task") expect(fallback[0].text).toContain("Current work log.");
+        expect(listPendingSubagentNotifications({ childConvId: child }).some(record => record.pendingReports?.length)).toBe(false);
+      } finally {
+        gate.resolve();
+        fault.mockRestore();
+        if (mode === "preflight refused") rmSync(tmp, { force: true, recursive: true });
+        await handle.stop();
+      }
+    },
+  );
+
+  test.each(["already queued", "already received", "during queue save", "during a refused save", "new parent's question"])(
+    "a report pays only its original question across reparent (%s)", async mode => {
+      const { top, child, server: s, runtime, handle } = family();
+      const manager = mkId("manager");
+      create(manager, "openai", "gpt-5.4", manager);
+      for (const id of [top, manager]) setActiveJob(id, new AbortController(), Date.now());
+      const [{ id, task, childStartedAt }] = listPendingSubagentNotifications({ childConvId: child });
+      const path = pendingSubagentNotificationsPath();
+      await diskSettled(path);
+      const save = persistence.saveQueuedMessages;
+      const gate = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>();
+      let file = "";
+      const refused = mode === "during a refused save", received = mode === "already received";
+      const write = spyOn(persistence, "saveQueuedMessages").mockImplementationOnce(async entries => {
+        file = readFileSync(path, "utf8");
+        entered.resolve();
+        await gate.promise;
+        if (refused) throw new Error("refused");
+        await save(entries);
+      });
+      try {
+        const exo = getExocortexToolRuntime(s as never)!;
+        const report = exo.execute({ message: { conversation: "parent", text: "Original answer." } }, child);
+        await Promise.race([entered.promise, report]);
+        expect(write).toHaveBeenCalled();
+        if (mode.startsWith("already")) {
+          gate.resolve();
+          await report;
+          if (received) {
+            const [entry] = getQueuedMessages(top);
+            appendMessages(top, [createStoredUserMessage(entry.text, "gpt-5.4", 3, undefined, {
+              queueEntryId: entry.id, automation: entry.automation,
+            })]);
+            removeQueuedMessageById(entry.id);
+          }
+        }
+        setSubagentPolicy(child, { parentConversationId: manager, allowEdits: true, parentSystemInstructions: "", depth: 1, reparented: true });
+        runtime.retarget!(child, top, manager, 1);
+        if (mode === "new parent's question") {
+          const { markSubagentNotificationsAsked } = await import("./subagent-notifications");
+          markSubagentNotificationsAsked(child, manager, 10);
+        }
+        gate.resolve();
+        expect(!!(await report).isError).toBe(refused);
+        if (mode.startsWith("already")) {
+          appendMessages(child, [
+            createStoredUserMessage(task, "gpt-5.4", childStartedAt),
+            { role: "assistant", content: "Private log.", metadata: {
+              startedAt: childStartedAt, endedAt: 4, model: "gpt-5.4", tokens: 1, subagentTaskResult: id,
+            } },
+          ]);
+          await Promise.all([diskSettled(path), queuedChangesStored()]);
+          writeFileSync(path, file);
+          reloadPendingSubagentNotifications();
+          loadQueuedMessagesFromDisk();
+          const progress = await readSubagentProgress();
+          expect(recoverInterruptedStreams(s as never, [], progress)).toEqual([]);
+          runtime.deliverReady();
+        } else runtime.complete(child, text("Private log."));
+        await queuedChangesStored();
+        expect(getQueuedMessages(top).map(e => e.automation?.kind)).toEqual(received || refused ? [] : ["exo_send"]);
+        expect(getQueuedMessages(manager).map(e => e.automation?.kind))
+          .toEqual(refused || mode === "new parent's question" ? ["subagent_completion"] : []);
+      } finally {
+        gate.resolve();
+        write.mockRestore();
+        clearInterruptedStreamIds();
+        await handle.stop();
+      }
+    },
+  );
+
   test("a report pays a held debt: no notice follows when the child goes idle", async () => {
     const { top, child, grandchild, runtime } = family();
     setSubagentActive(child, grandchild, true, { title: "lane", startedAt: 2 });
