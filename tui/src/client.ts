@@ -1,4 +1,4 @@
-import type { FastMode } from "@exocortex/shared/messages";
+import { outstandingToolCallIds, type AIMessage, type Block, type FastMode } from "@exocortex/shared/messages";
 /**
  * Client for connecting to exocortexd through a local socket or an SSH proxy.
  *
@@ -1096,8 +1096,13 @@ export class DaemonClient {
       ...(expectedTurnId ? { expectedTurnId, reqId: `stop_${++this.nextReqId}` } : {}) });
   }
 
-  backgroundTool(convId: string): void {
-    this.send({ type: "background_tool", convId });
+  backgroundTool(convId: string, pending: AIMessage | null, committed: readonly Block[]): void {
+    this.send({
+      type: "background_tool", convId,
+      expectedStartedAt: pending?.metadata?.startedAt,
+      expectedTurnId: pending?.metadata?.streamTurnId,
+      expectedToolCallIds: outstandingToolCallIds(committed, pending?.blocks ?? []),
+    });
   }
 
   /**

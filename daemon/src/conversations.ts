@@ -63,7 +63,7 @@ export {
   setActiveSteerHandler, clearActiveSteerHandler, steerActiveTurn,
   resetChunkCounter,
   initStreamingState, getCurrentStreamingBlocks, replaceCurrentStreamingBlocks,
-  setStreamingCommittedBlockCount, getStreamingCommittedBlockCount, setStreamingCommittedBlocks, setStreamingTurn,
+  setStreamingCommittedBlockCount, getStreamingCommittedBlockCount, setStreamingCommittedBlocks, getStreamingCommittedBlocks, setStreamingTurn,
   setStreamingCommittedMessageCount, getStreamingCommittedMessageCount,
   pushStreamingBlock, appendToStreamingBlock, clearCurrentStreamingBlocks,
   requestGoalContinuationAfterStream, consumeGoalContinuationAfterStream, clearGoalContinuationAfterStream,

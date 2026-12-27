@@ -803,6 +803,12 @@ export class ClaudeCodeSession {
     return !this.closed && (this.tasks.size > 0 || this.wakeId !== null || this.held || this.buffer.length > 0);
   }
 
+  /** The SDK reader can run ahead of the callbacks publishing tool blocks. */
+  foregroundCallsAreVisible(ids: readonly string[]): boolean {
+    for (const id of this.foregroundCalls.keys()) if (!ids.includes(id)) return false;
+    return true;
+  }
+
   /**
    * Move the running shell calls to the background, as Ctrl+B does in Claude
    * Code: each gets a "backgrounded" result at once and the turn goes on, and

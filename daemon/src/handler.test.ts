@@ -11,7 +11,7 @@ import { DaemonServer, type ConnectedClient } from "./server";
 import { purge, listSummaries, loadFromDisk, removeMany, appendMessages, consumeGoalContinuationAfterStream, create, deleteFolder, isUnread, mute, ensureTopLevelFolder, findTopLevelFolderByName, get, getQueuedMessageById, getQueuedMessages, getSummary, listQueuedMessages, pushGlobalIdleQueuedMessage, pushQueuedMessage, remove, removeQueuedMessageById, setGoal, setSubagentPolicy, updateGoalStatus } from "./conversations";
 import { save } from "./persistence";
 import { createConversation, DEFAULT_MODEL_BY_PROVIDER, DEFAULT_PROVIDER_ID, defaultEffortForModelId, type UserMessageAutomation } from "./messages";
-import { appendToStreamingBlock, clearActiveJob, clearActiveSteerHandler, clearActiveToolBackgrounder, clearCurrentStreamingBlocks, initStreamingState, replaceCurrentStreamingBlocks, setActiveJob, setActiveSteerHandler, setActiveToolBackgrounder, setStreamingCommittedMessageCount } from "./streaming";
+import { appendToStreamingBlock, clearActiveJob, clearActiveSteerHandler, clearActiveToolBackgrounder, clearCurrentStreamingBlocks, getStreamTurnId, initStreamingState, replaceCurrentStreamingBlocks, setActiveJob, setActiveSteerHandler, setActiveToolBackgrounder, setStreamingCommittedBlocks, setStreamingCommittedMessageCount } from "./streaming";
 import { acknowledgeSubagentNotification, beginPendingSubagentNotification, getSubagentNotificationRuntime, listPendingSubagentNotifications, removePendingSubagentNotificationsForConversation } from "./subagent-notifications";
 import { beginDaemonShutdown, getDaemonShutdownMode, resetDaemonShutdownModeForTest } from "./daemon-lifecycle";
 import { clearActiveGoalRestartMarker, clearInterruptedStreamIds, hasActiveGoalRestartMarker, readInterruptedStreamIds } from "./restart-markers";
@@ -3298,14 +3298,15 @@ describe("handler background_tool", () => {
 
   function backgroundToolServer() {
     const warnings: string[] = [];
+    const replies: { type: string; reqId?: string }[] = [];
     const server = {
-      sendTo: mock(() => {}), broadcast: mock(() => {}),
+      sendTo: (_client: unknown, event: typeof replies[number]) => replies.push(event), broadcast: mock(() => {}),
       sendToSubscribers: mock((_convId: string, event: { type: string; text?: string }) => {
         if (event.type === "system_message" && event.text) warnings.push(event.text);
       }),
       sendToSubscribersExcept: mock(() => {}), subscribe: mock(() => {}), unsubscribe: mock(() => {}), hasSubscribers: mock(() => false),
     };
-    return { handle: createHandler(server as never), warnings };
+    return { handle: createHandler(server as never), warnings, replies };
   }
 
   /** A Claude Code process whose model is running a command in the foreground, its task registered. */
@@ -3330,6 +3331,68 @@ describe("handler background_tool", () => {
     expect(delivered).toBe(true);
     return session;
   }
+
+  const call = (toolCallId: string) => ({ type: "tool_call" as const, toolCallId, toolName: "Bash", input: {}, summary: "" });
+  test("rejects a delayed background request for a replaced turn, call or parallel group", async () => {
+    const convId = mkId("background-tool-target");
+    create(convId, "openai", "gpt-5.4");
+    const { handle, replies, warnings } = backgroundToolServer();
+    let moves = 0;
+    setActiveJob(convId, new AbortController(), 1000);
+    initStreamingState(convId);
+    setStreamingCommittedBlocks(convId, [call("z"), call("finished")]);
+    replaceCurrentStreamingBlocks(convId, [
+      { type: "tool_result", toolName: "Bash", toolCallId: "finished", output: "done", isError: false },
+      call("a"),
+    ]);
+    const expectedTurnId = getStreamTurnId(convId)!;
+    setActiveToolBackgrounder(convId, { toolName: "exec_command", background: () => { moves++; return true; } });
+    try {
+      const group = ["z", "a"];
+      for (const [n, guard] of [
+        { expectedTurnId: "prior", expectedStartedAt: 1000, expectedToolCallIds: group },
+        { expectedStartedAt: 999, expectedToolCallIds: group },
+        { expectedTurnId, expectedToolCallIds: ["finished"] },
+        { expectedTurnId, expectedToolCallIds: ["z"] },
+        { expectedTurnId, expectedToolCallIds: [] },
+      ].entries()) {
+        await handle({} as never, { type: "background_tool", reqId: String(n), convId, ...guard });
+      }
+      expect(moves).toBe(0);
+      expect(replies.map(({ type, reqId }) => [type, reqId])).toEqual(
+        ["0", "1", "2", "3", "4"].map(id => ["error", id]),
+      );
+      await handle({} as never, { type: "background_tool", convId, expectedTurnId, expectedStartedAt: 999, expectedToolCallIds: group });
+      expect(moves).toBe(1);
+      expect(replies.at(-1)?.type).toBe("ack");
+      expect(warnings).toEqual([]);
+    } finally {
+      clearActiveToolBackgrounder(convId);
+      clearCurrentStreamingBlocks(convId);
+      clearActiveJob(convId);
+    }
+  });
+
+  test("does not move a replacement Claude Code call on a stale request", async () => {
+    const convId = mkId("background-tool-changed-claude");
+    create(convId, "anthropic", "claude-opus-5-5");
+    const { handle, replies } = backgroundToolServer();
+    const moved: Array<string | undefined> = [];
+    const session = await claudeCodeRunning(convId, async id => { moved.push(id); return true; });
+    try {
+      // The process can see a new call before the queued stream events are rendered.
+      replaceCurrentStreamingBlocks(convId, [call("prior")]);
+      await handle({} as never, { type: "background_tool", convId, expectedToolCallIds: ["prior"] });
+      expect(moved).toEqual([]);
+      expect(replies.at(-1)?.type).toBe("error");
+      replaceCurrentStreamingBlocks(convId, [call("t1")]);
+      await handle({} as never, { type: "background_tool", convId, expectedToolCallIds: ["t1"] });
+      expect(moved).toEqual(["t1"]);
+    } finally {
+      clearCurrentStreamingBlocks(convId);
+      session.close("test");
+    }
+  });
 
   test("warns when nothing can move, and says nothing when a provider's own tool call moves", async () => {
     const convId = mkId("background-tool");

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { createServer, type Server } from "net";
 import { unlinkSync } from "fs";
 import { DaemonClient } from "./client";
+import { createMessageMetadata, type AIMessage } from "./messages";
 import { turnRequestStartedAt } from "./request-ids";
 import type { Command, DaemonShutdownMode } from "./protocol";
 
@@ -335,6 +336,22 @@ describe("DaemonClient commands", () => {
       type: "abort",
       convId: "conv-1",
       expectedStartedAt: 1234,
+    }]);
+  });
+
+  test("binds background commands to the calls visible when Ctrl+A was pressed", () => {
+    const client = new DaemonClient(() => {});
+    const call = (toolCallId: string) => ({ type: "tool_call" as const, toolCallId, toolName: "Bash", input: {}, summary: "" });
+    const committed = [call("z"), call("finished")];
+    const pending: AIMessage = {
+      role: "assistant", metadata: { ...createMessageMetadata(123, "gpt-5.4"), streamTurnId: "original" },
+      blocks: [{ type: "tool_result", toolCallId: "finished", toolName: "Bash", output: "", isError: false }, call("a")],
+    };
+    client.backgroundTool("conv", pending, committed);
+    committed.length = 0;
+    pending.blocks.push(call("replacement"));
+    expect((client as any).pendingCommands).toEqual([{
+      type: "background_tool", convId: "conv", expectedStartedAt: 123, expectedTurnId: "original", expectedToolCallIds: ["z", "a"],
     }]);
   });
 

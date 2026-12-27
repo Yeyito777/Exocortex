@@ -1,4 +1,4 @@
-import { fastModeServiceTier, isFastMode, runsOwnAgentLoop, type FastMode } from "@exocortex/shared/messages";
+import { fastModeServiceTier, isFastMode, outstandingToolCallIds, runsOwnAgentLoop, type FastMode } from "@exocortex/shared/messages";
 import { forgetClientPresence, ownerChatEnabled, ownerChatPrompt, setClientPresence } from "./owner-chat";
 import { daybreakSelectionError } from "./providers/registry";
 /**
@@ -3149,8 +3149,27 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       }
 
       case "background_tool": {
+        const session = getClaudeCodeSession(cmd.convId);
+        const changedTurn = cmd.expectedTurnId !== undefined
+          ? cmd.expectedTurnId !== convStore.getStreamTurnId(cmd.convId)
+          : cmd.expectedStartedAt !== undefined && cmd.expectedStartedAt !== convStore.getStreamingStartedAt(cmd.convId);
+        const expected = cmd.expectedToolCallIds;
+        let changedTools = false;
+        if (expected !== undefined) {
+          const running = outstandingToolCallIds(
+            convStore.getStreamingCommittedBlocks(cmd.convId), convStore.getCurrentStreamingBlocks(cmd.convId) ?? [],
+          );
+          changedTools = !Array.isArray(expected) || running.length !== expected.length
+            || running.some((id, i) => id !== expected[i])
+            || (session !== undefined && !session.foregroundCallsAreVisible(running))
+            || (!running.length && convStore.getActiveBackgroundableToolName(cmd.convId) !== null);
+        }
+        if (changedTurn || changedTools) {
+          server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: "The running tools changed." });
+          break;
+        }
         // Claude Code runs its own tools, so its process moves those; a chrono call it made is Exocortex's.
-        const movingInClaudeCode = getClaudeCodeSession(cmd.convId)?.backgroundForegroundCalls() ?? false;
+        const movingInClaudeCode = session?.backgroundForegroundCalls() ?? false;
         const result = convStore.backgroundActiveTool(cmd.convId);
         if (result === "none" && !movingInClaudeCode) sendBackgroundToolWarning(cmd.convId, "No backgroundable tool call is currently running.");
         log("info", `handler: background_tool requested for ${cmd.convId}: ${movingInClaudeCode ? "moving in Claude Code" : result}`);

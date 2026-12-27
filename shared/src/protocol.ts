@@ -321,6 +321,11 @@ export interface BackgroundToolCommand {
   type: "background_tool";
   reqId?: string;
   convId: string;
+  /** Same stream binding as abort. Older clients omit these guards. */
+  expectedStartedAt?: number;
+  expectedTurnId?: string;
+  /** Outstanding calls, in first-seen order, when the owner asked to move them. */
+  expectedToolCallIds?: string[];
 }
 
 export interface PrewarmConversationCommand {

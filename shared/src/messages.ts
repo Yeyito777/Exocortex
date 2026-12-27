@@ -327,6 +327,18 @@ export interface ToolResultBlock {
 
 export type Block = ThinkingBlock | TextBlock | ToolCallBlock | ToolResultBlock;
 
+/** Open calls can span a prompt, a notice, or another split in a live reply. */
+export function outstandingToolCallIds(...parts: (readonly Block[])[]): string[] {
+  const running = new Set<string>();
+  for (const blocks of parts) {
+    for (const block of blocks) {
+      if (block.type === "tool_call") running.add(block.toolCallId);
+      if (block.type === "tool_result") running.delete(block.toolCallId);
+    }
+  }
+  return [...running];
+}
+
 // ── Message metadata ────────────────────────────────────────────────
 
 /** Machine-readable identity and fallback text for persisted compaction dividers. */

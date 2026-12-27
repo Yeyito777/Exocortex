@@ -2467,7 +2467,7 @@ function handleKey(key: KeyEvent, next?: InputEvent): void {
       }
       break;
     case "background_tool":
-      if (isStreaming(state) && state.convId) daemon.backgroundTool(state.convId);
+      if (isStreaming(state) && state.convId) daemon.backgroundTool(state.convId, state.pendingAI, state.pendingAIPartialCommittedBlocks);
       break;
     case "restart_daemon":
       requestDaemonRestart();
