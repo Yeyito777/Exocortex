@@ -454,12 +454,11 @@ export class ViewCache {
   /** The copies that request asked about: only they can be missing from its answer. */
   private revisionsAsked = new Set<string>();
   private loads = new Map<string, TrackedLoad>();
-  /** Late replies to loads cancelled by deletion, even if undo has restored the same id. */
+  /** Late replies to loads cancelled by deletion or a peek timeout. */
   private cancelled = new Set<string>();
   /** A load's answer waiting for its backfill page, by the backfill's reqId. */
   private awaitingBackfill = new Map<string, { loadReqId: string; view: CachedView; copySeq: number | undefined }>();
-  /** Peeks in flight: conversation → request id and when it was sent. */
-  private peeks = new Map<string, { reqId: string; at: number; onScreen?: boolean }>();
+  private peeks = new Map<string, { reqId: string; timer: ReturnType<typeof setTimeout>; onScreen: boolean }>();
   /** Copies fetched for rows on screen, by the revision then known: one too big to keep is not fetched again and again. */
   private onScreenFetched = new Map<string, string | undefined>();
   /** Copies the daemon keeps current on this connection, by the number of the stored copy. */
@@ -525,7 +524,10 @@ export class ViewCache {
     this.copySeqs.clear();
     this.forced.clear();
     this.awaitingPush.clear();
-    for (const peek of this.peeks.values()) this.loads.delete(peek.reqId);
+    for (const peek of this.peeks.values()) {
+      clearTimeout(peek.timer);
+      this.loads.delete(peek.reqId);
+    }
     this.peeks.clear();
     this.onScreenFetched.clear();
     this.prefetching = null;
@@ -572,7 +574,20 @@ export class ViewCache {
   /** Not watched: the daemon keeps 16 copies current per connection, and the opened ones need those slots. */
   private fetchUnwatched(convId: string, request: ReturnType<ViewCacheContext["request"]>, send: (command: Command) => void, onScreen = false): void {
     const { watch: _watch, ...command } = this.peekCommand(convId, request);
-    this.peeks.set(convId, { reqId: command.reqId!, at: Date.now(), onScreen });
+    this.sendPeek(command, send, onScreen);
+  }
+
+  private sendPeek(command: LoadCommand, send: (command: Command) => void, onScreen = false): void {
+    const { convId, initialBackfill } = command;
+    const reqId = command.reqId!;
+    // An idle sidebar may never schedule another refresh. Release the
+    // slot even if the daemon sent just the first of the two pages.
+    const timer = setTimeout(() => {
+      this.cancelLoad(reqId, initialBackfill?.reqId);
+      this.peekDone(convId, false);
+    }, PEEK_TIMEOUT_MS);
+    timer.unref?.();
+    this.peeks.set(convId, { reqId, timer, onScreen });
     send(command);
   }
 
@@ -827,6 +842,17 @@ export class ViewCache {
     }
   }
 
+  private cancelLoad(id: string, backfillId?: string | null): void {
+    this.loads.delete(id);
+    this.cancelled.add(id);
+    if (backfillId) {
+      this.awaitingBackfill.delete(backfillId);
+      this.cancelled.add(backfillId);
+    }
+    // Like loads, bound even when answers never arrive (two ids per load).
+    while (this.cancelled.size > 128) this.cancelled.delete(this.cancelled.keys().next().value!);
+  }
+
   private forget(convId: string): void {
     this.store.remove(convId);
     this.latest.delete(convId);
@@ -839,17 +865,12 @@ export class ViewCache {
     // chat. Neither its page nor its error may put the opening page back.
     for (const [id, load] of this.loads) {
       if (load.convId !== convId) continue;
-      this.loads.delete(id);
-      this.cancelled.add(id);
-      if (load.backfillReqId) this.cancelled.add(load.backfillReqId);
+      this.cancelLoad(id, load.backfillReqId);
     }
     for (const [id, pending] of this.awaitingBackfill) {
       if (pending.view.convId !== convId) continue;
-      this.awaitingBackfill.delete(id);
-      this.cancelled.add(id);
+      this.cancelLoad(pending.loadReqId, id);
     }
-    // Like loads, bound even when answers never arrive (two ids per load).
-    while (this.cancelled.size > 128) this.cancelled.delete(this.cancelled.keys().next().value!);
     if (this.prefetchWanted === convId) this.selected(null);
     if (this.peeks.has(convId)) this.peekDone(convId);
   }
@@ -908,10 +929,12 @@ export class ViewCache {
     else if (onScreen || this.prefetching === view.convId) this.onScreenFetched.set(view.convId, view.rev ?? undefined);
   }
 
-  private peekDone(convId: string): void {
-    const onScreen = this.peeks.get(convId)?.onScreen === true;
+  private peekDone(convId: string, notify = true): void {
+    const peek = this.peeks.get(convId);
+    const onScreen = peek?.onScreen === true;
+    if (peek) clearTimeout(peek.timer);
     this.peeks.delete(convId);
-    if ((onScreen || this.prefetching === convId) && this.store.has(convId)) this.context?.().prefetched?.(convId);
+    if (notify && (onScreen || this.prefetching === convId) && this.store.has(convId)) this.context?.().prefetched?.(convId);
     if (this.prefetching === convId) {
       this.prefetching = null;
       // Drain only a different selection waiting behind this one. An
@@ -945,22 +968,12 @@ export class ViewCache {
     const send = this.send;
     const context = this.context?.();
     if (!send || !context || this.supported !== true) return;
-    const now = Date.now();
-    for (const [convId, peek] of this.peeks) {
-      if (now - peek.at > PEEK_TIMEOUT_MS) {
-        this.peeks.delete(convId);
-        this.loads.delete(peek.reqId);
-        if (this.prefetching === convId) this.prefetching = null;
-      }
-    }
     for (const convId of this.store.ids().slice(0, WARM_SET)) {
       if (this.peeks.size >= PEEK_CONCURRENCY) break;
       if (this.peeks.has(convId) || convId === context.openConvId) continue;
       const summary = context.summary(convId);
       if (!summary || !this.wantsPeek(convId, summary)) continue;
-      const command = this.peekCommand(convId, context.request(convId));
-      this.peeks.set(convId, { reqId: command.reqId!, at: now });
-      send(command);
+      this.sendPeek(this.peekCommand(convId, context.request(convId)), send);
     }
     if (this.peeks.size === 0) this.fetchOnScreen(context, send);
   }

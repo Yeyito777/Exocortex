@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, jest, test } from "bun:test";
 import { mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -174,6 +174,33 @@ describe("view cache session", () => {
     expect(cache.view("a", true)!.loaded.entries).toEqual([entry("fresh")]);
     expect(cache.isCurrent(cache.view("a", true)!)).toBe(true);
     expect(store.ids()).toEqual(before);
+  });
+
+  test("a dropped SSH backfill releases the next selection even without further activity", () => {
+    jest.useFakeTimers();
+    const { cache, sent, send, store } = session();
+    const loads = () => sent.filter(command => command.type === "load_conversation");
+    try {
+      cache.connected(send);
+      cache.receive({ type: "history_revisions", revs: {} });
+      cache.selected("slow");
+      jest.advanceTimersByTime(100);
+      const first = loads()[0]!;
+      const backfill = first.initialBackfill!.reqId;
+      cache.receive(loaded("slow", first.reqId!, "e.1", undefined, { initialBackfillReqId: backfill }));
+      cache.selected("next");
+      jest.advanceTimersByTime(20_000);
+      expect(loads()).toHaveLength(1);
+      jest.advanceTimersByTime(10_000);
+      expect(loads().map(load => load.convId)).toEqual(["slow", "next"]);
+      expect(cache.receive(page("slow", backfill, "e.1"))).toBe(true);
+      expect(store.has("slow")).toBe(false);
+      cache.disconnected();
+      jest.advanceTimersByTime(60_000);
+      expect(loads()).toHaveLength(2);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test("reconnect resumes a settled sidebar selection whose prefetch was interrupted", async () => {
