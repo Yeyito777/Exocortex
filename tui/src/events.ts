@@ -470,8 +470,6 @@ export function handleEvent(
         ? new Map()
         : collectDisplayedToolResultOutputs(state);
       if (event.resetHistoryWindow) {
-        // Restart a pending expansion against the new window.
-        if (state.showToolOutputAfterLoad) state.unfoldAfterElidedLoad = "tool_output";
         clearToolOutputRequests(state);
         state.historyTrimmedAboveView = null;
       } else {

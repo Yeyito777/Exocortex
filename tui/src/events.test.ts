@@ -6,7 +6,8 @@ import { CONTEXT_COMPACTION_FINISHED_KIND, CONTEXT_COMPACTION_FINISHED_TEXT, cre
 import { createInitialState, isStreaming, canInterrupt, LOCAL_STOP_HOLD_MS, markStoppedLocally, noteConversationOpenRequest, settleConversationRead, resetDraftConversationState, type RenderState } from "./state";
 import { buildMessageLines } from "./conversation";
 import { getViewStartFor } from "./chatscroll";
-import { requestVisibleToolOutputs } from "./events/tool-outputs";
+import { requestToolOutputs, requestVisibleToolOutputs } from "./events/tool-outputs";
+import { requestElidedBlocksIfNeeded } from "./events/elided-blocks";
 import { subtractLoadedAssistantPrefix } from "./events/streaming-snapshot";
 import { prepareConversationOpen } from "./conversationscroll";
 import { beginConversationLoad, beginOptimisticConversation } from "./events/conversations";
@@ -1733,6 +1734,62 @@ describe("disk sync of the shown conversation", () => {
         { type: "tool_result", toolCallId: "call-1", toolName: "bash", output: "full output", isError: false },
       ],
     });
+  });
+
+  function outputReload() {
+    const state = createInitialState();
+    const calls: string[][] = [];
+    const actions: DaemonActions = {
+      ...daemon, loadToolOutputs(_convId, ids) { calls.push(ids ?? []); return "fetch-" + calls.length; },
+    };
+    const load = (historyRev: string) => {
+      handleEvent({
+        type: "conversation_loaded", convId: "chat", provider: "openai", model: "gpt-5.5", effort: "high", fastMode: false,
+        historyRev, contextTokens: null, toolOutputsIncluded: false,
+        entries: [{ type: "ai", metadata: null, blocks: [
+          { type: "tool_call", toolCallId: "run", toolName: "bash", input: {}, summary: "$ make" },
+          { type: "tool_result", toolCallId: "run", toolName: "bash", output: "", isError: false },
+        ] }],
+      }, state, actions);
+      presentHistory(state);
+    };
+    const reply = (reqId: string, output: string) => handleEvent({
+      type: "tool_outputs_loaded", convId: "chat", reqId, outputs: [{ toolCallId: "run", output }],
+    }, state, actions);
+    state.showTurnWork = true;
+    load("first");
+    return { state, actions, calls, load, reply };
+  }
+
+  test("a trim while disconnected invalidates fetched output even when the compact rows are identical", () => {
+    const { state, actions, calls, load, reply } = outputReload();
+    state.showToolOutput = true;
+    presentHistory(state);
+    requestVisibleToolOutputs(state, actions);
+    reply("fetch-1", "before trim");
+    load("first");
+    requestVisibleToolOutputs(state, actions);
+    expect(calls).toEqual([["run"]]);
+    expect(assistantBlocks(state)[1]).toMatchObject({ output: "before trim" });
+    load("after-trim");
+    requestVisibleToolOutputs(state, actions);
+    expect(calls).toEqual([["run"], ["run"]]);
+    reply("fetch-2", "[Output removed by /trim]");
+    expect(assistantBlocks(state)[1]).toMatchObject({ output: "[Output removed by /trim]" });
+  });
+
+  test("a reload during tool expansion replaces its outstanding fetch without losing the expansion", () => {
+    const { state, actions, calls, load, reply } = outputReload();
+    state.showToolOutputAfterLoad = true;
+    requestToolOutputs(state, actions, ["run"]);
+    load("after-trim");
+    requestElidedBlocksIfNeeded(state, actions);
+    reply("fetch-1", "before trim");
+    expect(calls).toEqual([["run"], ["run"]]);
+    expect(assistantBlocks(state)[1]).toMatchObject({ output: "" });
+    reply("fetch-2", "after trim");
+    expect(state.showToolOutput).toBe(true);
+    expect(assistantBlocks(state)[1]).toMatchObject({ output: "after trim" });
   });
 
   test("fetches only the result a compact same-conversation load introduced", () => {

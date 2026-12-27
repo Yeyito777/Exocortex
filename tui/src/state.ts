@@ -223,6 +223,8 @@ export interface RenderState {
   historyTotalEntries: number;
   /** Whether another page exists before historyStartIndex. */
   historyHasOlder: boolean;
+  /** Revision on the last accepted open, for reusing output bodies across compact reloads. */
+  loadedHistoryRev?: string;
   /**
    * The folded history Ctrl+I or Ctrl+Shift+I's unfold dropped above the view
    * (events/history-trim.ts), put back when the view folds again.
@@ -729,6 +731,7 @@ export function cancelPendingHistoryNavigation(state: RenderState): void {
 }
 
 export function resetHistoryPagination(state: RenderState): void {
+  state.loadedHistoryRev = undefined;
   state.historyStartIndex = 0;
   state.historyStartBlockIndex = 0;
   state.historyStartUserIndex = 0;
@@ -758,6 +761,8 @@ export function resetToolOutputState(state: RenderState): void {
  * never arrive (reconnects), and loaded bodies are carried over separately.
  */
 export function clearToolOutputRequests(state: RenderState): void {
+  // A refresh invalidates the old request, but the reader still wants the rows expanded.
+  if (state.showToolOutputAfterLoad) state.unfoldAfterElidedLoad = "tool_output";
   state.toolOutputsLoading = false;
   state.toolOutputsRequestId = null;
   state.supersededToolOutputRequests.clear();

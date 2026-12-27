@@ -350,9 +350,10 @@ export function handleConversationLoaded(
     event.hasOlderHistory ?? false,
   );
   const pendingBefore = sameConversation ? capturePendingBlocks(state) : null;
-  // Bodies already fetched (or streamed) survive a compact same-conversation
-  // reload; only results scrolled into view without one are fetched afterward.
-  const preservedToolOutputs = sameConversation && !event.toolOutputsIncluded
+  // A trim while disconnected can leave the same call IDs and compact rows
+  // but replace the bodies. Reuse them only across matching revisions (or
+  // two legacy snapshots). The viewport fetches missing results on demand.
+  const preservedToolOutputs = sameConversation && !event.toolOutputsIncluded && state.loadedHistoryRev === event.historyRev
     ? collectDisplayedToolResultOutputs(state)
     : new Map();
 
@@ -433,6 +434,7 @@ export function handleConversationLoaded(
     state.historyCursor = { row: Number.MAX_SAFE_INTEGER, col: 0 };
     state.historyCurswant = null;
   }
+  state.loadedHistoryRev = event.historyRev;
   state.historyStartIndex = event.historyStartIndex ?? 0;
   state.historyStartBlockIndex = event.historyStartBlockIndex ?? 0;
   state.historyStartUserIndex = event.historyStartUserIndex ?? 0;
