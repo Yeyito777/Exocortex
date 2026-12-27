@@ -3,8 +3,13 @@ import { convDisplayName } from "./messages";
 import { conversationById, type SidebarState } from "./sidebar/state";
 import { theme } from "./theme";
 
-// Only complete conversation IDs. Keep paths, URLs and longer identifiers literal.
-const ID = /(?<![\w/\-])\d{13}-[a-z0-9]{6}(?![\w/\-])/g;
+// Skip paths and URLs in the same pass. An ID can occur well after the
+// slash, e.g. in a query or fragment, and replacing it changes the target.
+function* chatIds(text: string) {
+  for (const match of text.matchAll(/\/[^\s<>"`]*|(?<![\w/-])\d{13}-[a-z0-9]{6}(?![\w/-])/g)) {
+    if (match[0][0] !== "/") yield match;
+  }
+}
 
 export type ChatTitles = ReadonlyMap<string, string>;
 const byOwner = new WeakMap<object, { text: string; titles?: ChatTitles }>();
@@ -28,7 +33,7 @@ export function chatTitles(sidebar: SidebarState, owner: object, text: string): 
   if (cached?.text === text && titlesCurrent(sidebar, cached.titles)) return cached.titles;
   let titles: Map<string, string> | undefined;
   if (text.length >= 20 && text.includes("-")) {
-    for (const [id] of text.matchAll(ID)) {
+    for (const [id] of chatIds(text)) {
       titles ??= new Map();
       if (!titles.has(id)) titles.set(id, titleFor(sidebar, id));
     }
@@ -58,7 +63,7 @@ export function projectChats(
   if (!titles) return { text, refs };
   let display = "";
   let from = 0;
-  for (const match of text.matchAll(ID)) {
+  for (const match of chatIds(text)) {
     const id = match[0];
     const title = titles.get(id);
     if (!title || reveal?.(match.index, match.index + id.length)) continue;
@@ -133,7 +138,7 @@ export function promptChatRange(state: RenderState, start: number, end: number) 
   const titles = chatTitles(state.sidebar, state, inputBuffer);
   if (!titles) return;
   let touched = false;
-  for (const match of inputBuffer.matchAll(ID)) {
+  for (const match of chatIds(inputBuffer)) {
     if (match.index >= end) break;
     const after = match.index + match[0].length;
     if (after <= start || !titles.get(match[0])) continue;

@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createInitialState, type RenderState } from "./state";
 import { computeBottomLayout } from "./chatlayout";
 import { layoutHistory } from "./historylayout";
-import { rowRefs } from "./chatrefs";
+import { promptChatRange, rowRefs } from "./chatrefs";
+import { openableTargetAtHistoryCursor } from "./historyopenable";
 import { wrapLinkedParagraphs } from "./markdown/linkwrap";
 import { getHistoryVisualSelection, joinLogicalLines, stripAnsi } from "./historycursor";
 import { handleFocusedKey } from "./focus";
@@ -188,6 +189,21 @@ describe("conversation references", () => {
     expect(rows[0].slice(link.start, link.end)).toBe("site");
     expect(rows[0]).toContain(label);
     expect(rows.slice(1).join("")).toContain(id);
+  });
+
+  test("a chat ID in a URL parameter stays literal even when the same ID has a label", () => {
+    const state = setup();
+    const url = `https://example.org/?chat=${id}#${other}`;
+    const text = `${id} at ${url}`;
+    handleFocusedKey({ type: "paste", text }, state);
+    state.messages = [{ role: "user", text, metadata: null }];
+    const rows = history(state, 64);
+    const row = rows.findIndex(line => line.includes("https"));
+    state.historyCursor = { row, col: rows[row]!.indexOf("https") };
+    expect(openableTargetAtHistoryCursor(state)).toBe(url);
+    expect(computeBottomLayout(state, 140, 40).input.lines).toEqual([`${label} at ${url}`]);
+    const at = text.lastIndexOf(id);
+    expect(promptChatRange(state, at, at + 1)).toBeUndefined();
   });
 
   test("keeps unknown IDs, paths and longer tokens literal", () => {
