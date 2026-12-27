@@ -258,7 +258,10 @@ type DeferredEditResend = { convId: string; message: UserMessage; startedAt: num
 // A dictated correction needs both its transcript and the edit receipt.
 type VoiceCorrection = { submission: SubmittedVoiceTranscription; settle: (failure: string | null) => void };
 const voiceReceipts = new WeakMap<SubmittedVoiceTranscription, Promise<string | null>>();
-const pendingEdits = new Map<string, PendingEditMessageUnwind & { resend?: DeferredEditResend; voice?: VoiceCorrection }>();
+type HeldSubmit = { generation: number; prompt: PromptSnapshot };
+const pendingEdits = new Map<string, PendingEditMessageUnwind & {
+  resend?: DeferredEditResend; voice?: VoiceCorrection; submit?: HeldSubmit;
+}>();
 const currentEdit = () => state.convId ? pendingEdits.get(state.convId) : undefined;
 // Ctrl-W puts the queue entry in the prompt immediately. An Enter typed
 // before the reply must not race the delivery it is trying to replace.
@@ -280,7 +283,7 @@ interface Pullback {
   recalled: PromptSnapshot;
   disconnected?: true;
   voice?: VoiceCorrection;
-  submit?: { generation: number; prompt: PromptSnapshot };
+  submit?: HeldSubmit;
 }
 const pullbacks = new Map<string, Pullback>();
 const currentPullback = () => pullbacks.values().find(p => p.convId === state.convId);
@@ -860,6 +863,7 @@ function onDaemonEvent(event: Event): void {
     return;
   }
   let flushAfterEvent: DeferredEditResend | undefined;
+  let submitAfterEvent: HeldSubmit | undefined;
   const pending = "convId" in event && event.convId ? pendingEdits.get(event.convId) : undefined;
   if (pending) {
     const unwindEvent = classifyPendingEditMessageUnwindEvent(pending, event, state.conversationOpenRequest?.reqId ?? null);
@@ -867,6 +871,7 @@ function onDaemonEvent(event: Event): void {
     if (unwindEvent === "complete") {
       pendingEdits.delete(pending.convId);
       pending.voice?.settle(null);
+      if (state.convId === pending.convId) submitAfterEvent = pending.submit;
       if (pending.resend && state.convId !== pending.convId) {
         // A legacy conversation_loaded may be discarded below when the
         // owner has navigated away. Its receipt still releases this send.
@@ -988,6 +993,8 @@ function onDaemonEvent(event: Event): void {
     state.sshConnecting = null;
   }
   if (flushAfterEvent) flushDeferredEditResend(flushAfterEvent);
+  if (submitAfterEvent && state.convId === pending?.convId && inputGeneration === submitAfterEvent.generation
+      && stillInPrompt(submitAfterEvent.prompt)) handleSubmit();
   if ((event.type === "ack" || event.type === "error") && event.reqId) {
     const recall = pullbacks.get(event.reqId);
     if (recall) {
@@ -1476,6 +1483,22 @@ function handleSubmit(): void {
     return;
   }
 
+  const edit = currentEdit();
+  if (edit) {
+    if (edit.resend || awaitingVoiceCorrection(edit)) {
+      pushSystemMessage(state, "Finishing conversation rewind; submit again in a moment.", theme.warning);
+      scheduleRender();
+      return;
+    }
+    // Direct text takes the optimistic path in sendDirectly. Commands and
+    // sign-in holds can dispatch independently, so leave the prompt intact
+    // until the cut succeeds and only submit it if it is still unchanged.
+    if (!state.authByProvider[state.provider] || /(?:^|\s)\/\S/.test(text)) {
+      edit.submit = { generation: inputGeneration, prompt: promptSnapshot() };
+      return;
+    }
+  }
+
   // /macro's text (its "= text" part may hold slash words and several lines)
   // must reach it verbatim, before shorthand or inline-command parsing.
   if (!hasImages && isMacroCommandText(text)) {
@@ -1486,15 +1509,6 @@ function handleSubmit(): void {
 
   // Expand slash shorthands such as "/model opus" before command and inline parsing.
   text = resolveSlashShorthands(state, text);
-
-  // The first message after an edit is shown at once and sent when the
-  // daemon's durable unwind lands (see sendDirectly). A second one would race
-  // the deferred send through the queue, so it waits; the prompt stays intact.
-  if (currentEdit()?.resend || awaitingVoiceCorrection(currentEdit())) {
-    pushSystemMessage(state, "Finishing conversation rewind; submit again in a moment.", theme.warning);
-    scheduleRender();
-    return;
-  }
 
   // Slash commands (only when no images attached — pure text commands)
   if (text && !hasImages) {
@@ -1996,7 +2010,12 @@ function restoreDeferredEditResend(resend: DeferredEditResend | undefined, reaso
   if (index !== -1) state.messages.splice(index, 1);
   if (state.convId === resend.convId && state.pendingAI?.metadata?.startedAt === resend.startedAt
       && !state.pendingAI.metadata.streamTurnId && state.pendingAI.blocks.length === 0) clearPendingAI(state);
-  restoreRefusedPrompt(state, resend, reason);
+  if (state.convId === resend.convId && (state.inputBuffer || state.pendingImages.length || state.replyTarget || state.queuePrompt)) {
+    state.keptDrafts.set(resend.message, resend.convId);
+    pushSystemMessage(state, "Message not sent. Draft kept.", theme.warning);
+  } else {
+    restoreRefusedPrompt(state, resend, reason);
+  }
 }
 
 function submitPendingVoiceTranscription(
