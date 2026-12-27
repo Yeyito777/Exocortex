@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { chronoDir, configDir } from "@exocortex/shared/paths";
 import { chronoMigrationInternalsForTest, migrateLegacyCronJobs } from "./chrono-migration";
@@ -27,14 +27,70 @@ describe("legacy cron migration", () => {
       .toBe("1774169062894-038twc");
   });
 
-  test("atomically imports executable scripts as durable command soft-wakes", () => {
+  function script(name = "demo.sh"): string {
+    const dir = join(configDir(), "cron");
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, name);
+    writeFileSync(path, "#!/bin/bash\n# schedule: */30 * * * *\nprintf demo\n", { mode: 0o700 });
+    return path;
+  }
+
+  test("a refused schedule save leaves every legacy source discoverable on retry", async () => {
+    const sources = [script("one.sh"), script("two.sh")];
+    const path = chronoInternalsForTest.statePath();
+    mkdirSync(path, { recursive: true });
+    try {
+      await expect(Promise.resolve(migrateLegacyCronJobs())).rejects.toThrow();
+      expect(sources.map(existsSync)).toEqual([true, true]);
+      expect(listChronoSchedules()).toHaveLength(2);
+    } finally {
+      rmSync(path, { recursive: true, force: true });
+    }
+    // The schedules may still be known in memory. Retry the write before cleaning up.
+    expect(await migrateLegacyCronJobs()).toBe(0);
+    expect(JSON.parse(readFileSync(path, "utf8")).schedules).toHaveLength(2);
+    expect(sources.map(existsSync)).toEqual([false, false]);
+  });
+
+  test.each(["edited", "replaced", "disabled"])("leave a script %s during the schedule save alone", async change => {
+    const path = script();
+    const original = readFileSync(path, "utf8");
+    const migration = migrateLegacyCronJobs();
+    expect(existsSync(path)).toBe(true);
+    if (change === "edited") writeFileSync(path, original.replace("demo", "edit"));
+    if (change === "replaced") renameSync(script("replacement.sh"), path);
+    if (change === "disabled") chmodSync(path, 0o600);
+    expect(await migration).toBe(1);
+    expect(readFileSync(path, "utf8")).toBe(change === "edited" ? original.replace("demo", "edit") : original);
+  });
+
+  test("a damaged copy keeps its original without delaying another migration", async () => {
+    const source = script("first.sh"), other = script("second.sh");
+    const migration = migrateLegacyCronJobs();
+    const first = listChronoSchedules().find(schedule => schedule.title === "first")!;
+    if (first.target.kind !== "command") throw new Error("expected command target");
+    const copy = JSON.parse(first.target.command.match(/&& bash (.+)$/)![1]);
+    writeFileSync(copy, "changed while saving");
+    expect(await migration).toBe(2);
+    expect(readFileSync(source, "utf8")).toContain("printf demo");
+    expect(existsSync(other)).toBe(false);
+    expect(await migrateLegacyCronJobs()).toBe(0);
+    expect(readFileSync(copy, "utf8")).toContain("printf demo");
+    expect(existsSync(source)).toBe(false);
+  });
+
+  test("atomically imports executable scripts as durable command soft-wakes", async () => {
     const legacyDir = join(configDir(), "cron");
     mkdirSync(legacyDir, { recursive: true });
     const source = join(legacyDir, "backup.sh");
     writeFileSync(source, "#!/bin/bash\n# schedule: */30 * * * *\n# description: Backup data\n# timeout: 180\nprintf ok\n");
     chmodSync(source, 0o700);
 
-    expect(migrateLegacyCronJobs(Date.parse("2026-07-11T12:01:00Z"))).toBe(1);
+    const migration = migrateLegacyCronJobs(Date.parse("2026-07-11T12:01:00Z"));
+    expect(existsSync(source)).toBe(true);
+    expect(await migration).toBe(1);
+    const saved = JSON.parse(readFileSync(chronoInternalsForTest.statePath(), "utf8"));
+    expect(saved.schedules[0].id).toBe(listChronoSchedules()[0].id);
     expect(existsSync(source)).toBe(false);
     const schedules = listChronoSchedules();
     expect(schedules).toHaveLength(1);

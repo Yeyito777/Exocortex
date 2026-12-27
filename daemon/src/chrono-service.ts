@@ -1663,7 +1663,7 @@ export async function startChronoService(options: { deferWaitSubscriptions?: boo
   if (pruned) persist();
   try {
     const { migrateLegacyCronJobs } = await import("./chrono-migration");
-    const migrated = migrateLegacyCronJobs();
+    const migrated = await migrateLegacyCronJobs();
     if (migrated > 0) log("info", `chrono: migrated ${migrated} legacy cron job(s)`);
   } catch (err) {
     log("error", `chrono: legacy cron migration failed: ${err instanceof Error ? err.message : String(err)}`);

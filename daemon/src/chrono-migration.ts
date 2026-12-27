@@ -2,9 +2,10 @@
 
 import { createHash } from "node:crypto";
 import {
+  type BigIntStats,
   chmodSync,
-  copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -12,10 +13,12 @@ import {
   rmSync,
   statSync,
   unlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { basename, join } from "node:path";
 import { chronoDir, configDir } from "@exocortex/shared/paths";
 import {
+  chronoSaved,
   installMigratedSchedule,
   listChronoSchedules,
   nextMigratedCronOccurrence,
@@ -63,12 +66,13 @@ function safeExecutable(path: string): boolean {
  * Copy first, persist the deterministic schedule, then unlink the old source.
  * Re-running after any crash window is idempotent.
  */
-export function migrateLegacyCronJobs(now = Date.now()): number {
+export async function migrateLegacyCronJobs(now = Date.now()): Promise<number> {
   const legacyDir = join(configDir(), "cron");
   if (!existsSync(legacyDir)) return 0;
   const scriptsDir = join(chronoDir(), "scripts");
   mkdirSync(scriptsDir, { recursive: true, mode: 0o700 });
   const existing = new Set(listChronoSchedules().map(schedule => schedule.id));
+  const copies: { sourcePath: string; destinationPath: string; original: BigIntStats; bytes: Buffer }[] = [];
   let migrated = 0;
 
   for (const entry of readdirSync(legacyDir)) {
@@ -76,16 +80,18 @@ export function migrateLegacyCronJobs(now = Date.now()): number {
     const sourcePath = join(legacyDir, entry);
     if (!safeExecutable(sourcePath)) continue;
     try {
-      const content = readFileSync(sourcePath, "utf8");
+      const original = lstatSync(sourcePath, { bigint: true });
+      const bytes = readFileSync(sourcePath);
+      const content = bytes.toString("utf8");
       const headers = parseHeaders(content);
       if (!headers) continue;
       const digest = createHash("sha256").update(entry).update("\0").update(content).digest("hex").slice(0, 20);
       const id = `chrono:migrated:${digest}`;
       const destinationPath = join(scriptsDir, basename(entry).replace(/\.sh$/, `-${digest.slice(0, 8)}.sh`));
-      if (!existsSync(destinationPath) || readFileSync(destinationPath, "utf8") !== content) {
+      if (!existsSync(destinationPath) || !readFileSync(destinationPath).equals(bytes)) {
         const tempPath = `${destinationPath}.${process.pid}.${Date.now()}.tmp`;
         try {
-          copyFileSync(sourcePath, tempPath);
+          writeFileSync(tempPath, bytes, { mode: 0o700 });
           chmodSync(tempPath, 0o700);
           renameSync(tempPath, destinationPath);
         } finally {
@@ -121,9 +127,28 @@ export function migrateLegacyCronJobs(now = Date.now()): number {
         existing.add(id);
         migrated++;
       }
-      unlinkSync(sourcePath);
+      copies.push({ sourcePath, destinationPath, original, bytes });
     } catch (err) {
       log("error", `chrono migration: could not migrate ${entry}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  if (!copies.length) return 0;
+  // One save covers the batch. A previous attempt may already have installed
+  // the schedules in memory even though its write failed.
+  await chronoSaved({ retryFailed: true });
+  for (const { sourcePath, destinationPath, original, bytes } of copies) {
+    try {
+      // An editor may have replaced the file while Chrono saved its state.
+      const current = lstatSync(sourcePath, { bigint: true });
+      if (current.dev !== original.dev || current.ino !== original.ino || current.ctimeNs !== original.ctimeNs
+          || !safeExecutable(sourcePath) || !readFileSync(sourcePath).equals(bytes)
+          || !safeExecutable(destinationPath) || !readFileSync(destinationPath).equals(bytes)) {
+        log("warn", `chrono migration: keeping ${basename(sourcePath)} because the source or copy changed`);
+        continue;
+      }
+      unlinkSync(sourcePath);
+    } catch (err) {
+      log("error", `chrono migration: could not retire ${basename(sourcePath)}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   return migrated;
