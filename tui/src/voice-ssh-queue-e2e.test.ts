@@ -64,4 +64,31 @@ describe("voice recall real TUI flow", () => {
     expect(localDaemon.commands.filter(isUserMessageDispatchCommand)).toEqual([]);
     expect(stderrText()).not.toContain("Fatal:");
   }, 20_000);
+
+  test("an SSH voice send waits for the replacement daemon to advertise its receipt support", async () => {
+    if (process.platform === "win32") return;
+    const { proc, screen, holdSpace, fakeDaemon, localDaemon } = await launchVoiceTui("ssh");
+    const { broadcast, commands } = fakeDaemon;
+    const convId = "held-dictation";
+    broadcast({ type: "conversation_created", convId, provider: "openai", model: "gpt-5.5", effort: "high", fastMode: false });
+    await waitFor(() => commands.some(c => c.type === "subscribe" && c.convId === convId));
+    await holdSpace();
+    proc.stdin.write("\r");
+    const upload = await waitFor(() => localDaemon.commands.find(isTranscribeAudioCommand));
+    const before = commands.length;
+    fakeDaemon.holdPong();
+    fakeDaemon.dropConnections();
+    const rows = () => screen.plainRows().join("\n");
+    const ping = await waitFor(() => commands.slice(before).find(c => c.type === "ping"));
+    localDaemon.broadcast({ type: "transcription_result", reqId: upload.reqId, text: "waiting for network" });
+    const sends = () => commands.filter(isUserMessageDispatchCommand);
+    await waitFor(() => sends().length || rows().includes("waiting for network"));
+    expect(sends()).toEqual([]);
+    expect(rows()).not.toContain("Working");
+    broadcast({ type: "pong", reqId: ping.reqId, directSendIds: true });
+    await waitFor(() => sends().length);
+    expect(sends()).toEqual([expect.objectContaining({
+      type: "send_message", convId, text: "waiting for network", directSendId: expect.any(String),
+    })]);
+  }, 15_000);
 });

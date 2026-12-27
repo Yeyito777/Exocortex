@@ -2082,6 +2082,33 @@ function restoreVoiceTranscript(submission: SubmittedVoiceTranscription, finalTe
   scheduleRender();
 }
 
+/** The local recorder can finish while its chat is hidden or its link
+ * is still negotiating receipts. Keep the original bubble in both cases. */
+function sendDirectTranscript(convId: string, submission: SubmittedVoiceTranscription): void {
+  const { message, startedAt, fromChat } = submission;
+  const visible = state.convId === convId;
+  const provider = visible ? state.provider : conversationById(state.sidebar, convId)?.provider ?? submission.provider;
+  if (!state.authByProvider[provider]) {
+    if (visible) {
+      waitForSignIn(state, message);
+      showLoginRequired(state);
+    } else {
+      state.pendingAuthQueue.push({ convId, echo: message });
+    }
+    return;
+  }
+  if (!daemon.connected || state.daemonLinkDown) {
+    holdOfflineSend(state, convId, message, Date.now(), fromChat);
+    return;
+  }
+  if (visible) {
+    state.pendingAI = createPendingAI(startedAt, state.model);
+    firstTextUX.start(convId, startedAt);
+  }
+  const directSendId = daemon.sendMessage(convId, message.text, startedAt, message.images, message.metadata?.replyTo?.id);
+  trackDirectSend(state, convId, message, directSendId, fromChat);
+}
+
 function sendVoiceTranscript(submission: SubmittedVoiceTranscription, finalText: string): void {
   const visible = isPendingVoiceVisible(submission);
   const replyQuote = submission.message.metadata?.replyTo;
@@ -2132,9 +2159,7 @@ function sendVoiceTranscript(submission: SubmittedVoiceTranscription, finalText:
       if (visible && !isStreaming(state)) {
         removePendingVoiceEcho(submission);
         state.messages.push(submission.message);
-        state.pendingAI = createPendingAI(submission.startedAt, submission.model);
-        const directSendId = daemon.sendMessage(submission.convId, messageText, submission.startedAt, submission.images, replyTo);
-        trackDirectSend(state, submission.convId, submission.message, directSendId, submission.fromChat);
+        sendDirectTranscript(submission.convId, submission);
       } else {
         const queueId = submission.queuedMessage.id ?? randomUUID();
         submission.queuedMessage.id = queueId;
@@ -2165,11 +2190,7 @@ function sendVoiceTranscript(submission: SubmittedVoiceTranscription, finalText:
   }
 
   if (submission.convId) {
-    if (visible) {
-      state.pendingAI = createPendingAI(submission.startedAt, submission.model);
-    }
-    const directSendId = daemon.sendMessage(submission.convId, messageText, submission.startedAt, submission.images, replyTo);
-    trackDirectSend(state, submission.convId, submission.message, directSendId, submission.fromChat);
+    sendDirectTranscript(submission.convId, submission);
     scheduleRender();
     return;
   }

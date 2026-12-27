@@ -186,3 +186,43 @@ for (const destination of ["draft", "queued", "another chat", "newer typing"] as
     expect(commands.filter(c => c.type === "unwind_conversation" || c.type === "unqueue_message")).toEqual([]);
   }, 15_000);
 }
+
+for (const when of ["idle", "queue drained", "offscreen"] as const) {
+  test(`a submitted transcript waits for sign-in on its original conversation (${when})`, async () => {
+    if (process.platform === "win32") return;
+    const { type, rows, commands, open, submit, broadcast } = await recording();
+    const convId = "signed-out";
+    const choice = { convId, provider: "anthropic", model: "claude-opus-5-6", effort: "high", fastMode: false } as const;
+    broadcast({ type: "conversation_created", ...choice });
+    await waitFor(() => commands.some(c => c.type === "subscribe" && c.convId === convId));
+    if (when === "queue drained") {
+      broadcast({ type: "streaming_started", convId, provider: choice.provider, model: choice.model, startedAt: Date.now() });
+      await waitFor(() => rows().includes("Working"));
+    }
+    await submit();
+    if (when === "queue drained") {
+      broadcast({ type: "streaming_stopped", convId });
+      await waitFor(() => !rows().includes("Working"));
+    } else if (when === "offscreen") {
+      type("\x10");
+      await waitFor(() => commands.some(c => c.type === "unsubscribe" && c.convId === convId));
+      await open("other");
+    }
+    const upload = commands.find(isTranscribeAudioCommand)!;
+    broadcast({ type: "transcription_result", reqId: upload.reqId, text: "original audio" });
+    const sends = () => commands.filter(isUserMessageDispatchCommand);
+    if (when === "offscreen") {
+      broadcast({ type: "system_message", convId: "other", text: "after audio" });
+      await waitFor(() => rows().includes("after audio"));
+      expect(rows()).not.toContain("original audio");
+      broadcast({ type: "conversation_loaded", ...choice, entries: [], contextTokens: 0, toolOutputsIncluded: false });
+    }
+    await waitFor(() => sends().length || rows().includes("Sign in to send"));
+    expect(sends()).toEqual([]);
+    expect(rows()).toContain("original audio");
+    expect(rows()).not.toContain("Working");
+    await open(convId);
+    await waitFor(() => sends().length);
+    expect(sends()).toEqual([expect.objectContaining({ type: "send_message", convId, text: "original audio" })]);
+  }, 15_000);
+}

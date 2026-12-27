@@ -71,11 +71,11 @@ export function trackDirectSend(state: RenderState, convId: string, message: Use
 }
 
 /** A send made while the link is down: shown at once, pending, and sent once it is back. */
-export function holdOfflineSend(state: RenderState, convId: string, message: UserMessage, now = Date.now()): void {
+export function holdOfflineSend(state: RenderState, convId: string, message: UserMessage, now = Date.now(), fromChat = chatViewActive(state)): void {
   const startedAt = message.metadata?.startedAt;
   if (typeof startedAt !== "number") return;
   state.unconfirmedSends = state.unconfirmedSends.filter(send => send.message !== message);
-  state.unconfirmedSends.push({ convId, startedAt, message, sentAt: now, offline: true, ...(chatViewActive(state) ? { fromChat: true } : {}) });
+  state.unconfirmedSends.push({ convId, startedAt, message, sentAt: now, offline: true, ...(fromChat ? { fromChat: true } : {}) });
 }
 
 /** Whether `message` is a send still waiting for the link (shown pending, no Working row yet). */
