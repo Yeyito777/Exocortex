@@ -691,7 +691,9 @@ describe("quiet subagent notices", () => {
     const move = (parent: string) => exo.execute({ reparent: { conversations: [child], parent } }, top);
     mkdirSync(tmp);
     try {
-      expect((await move(middle)).isError).not.toBe(true);
+      const result = await move(middle);
+      expect(result.isError).not.toBe(true);
+      expect(JSON.parse(result.output).warning).toContain("lost on restart");
       if (mode === "delivered") {
         runtime.complete(child, text("Report."));
         await queuedChangesStored();

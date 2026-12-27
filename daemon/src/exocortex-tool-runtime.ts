@@ -227,12 +227,6 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
     controller?.abort();
     return controller || admitting || endedSuspended ? "aborted" : pausing ? "paused" : "idle";
   };
-  /** Queue an automated note from `senderId`; a busy receiver takes it at its next tool boundary. */
-  const queueNote = async (convId: string, text: string, senderId: string) => {
-    await convStore.pushQueuedMessage(convId, text, "next-turn", undefined, convStore.getPolicyMetadata(convId)?.subagentMaxDepth ?? null,
-      undefined, undefined, undefined, { kind: "exo_send", sourceId: senderId });
-  };
-
   /**
    * Move subagents (and everything under them) under another parent. All
    * targets are checked before any moves. Their parent link, depth, Tasks
@@ -375,25 +369,28 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
 
   const applyReparent = async (callerId: string, { toId, plans, newDepth, depthLimit }: ReturnType<typeof planReparent>) => {
     const instructions = convStore.getEffectiveSystemInstructions(toId) ?? "";
+    const policies = new Map<string, Promise<void>>();
+    let transferred = 0;
     const setPlace = (id: string, depth: number, moved?: { parentId: string }) => {
       const conv = convStore.get(id);
       const policy = conv?.subagentPolicy;
       if (!conv || !policy) return;
       conv.subagentMaxDepth = Math.max(0, depthLimit - depth);
       const { detached: _detached, ...kept } = policy;
-      convStore.setSubagentPolicy(id, moved
+      policies.set(id, convStore.saveMovedSubagentPolicy(id, moved
         // Adopted to report: a detached child reports to its new parent.
         ? { ...kept, parentConversationId: moved.parentId, depth, parentSystemInstructions: instructions, reparented: true }
-        : { ...policy, depth });
+        : { ...policy, depth }));
     };
     const touched = new Set<string>([toId]);
     for (const { id, from, below } of plans) {
       setPlace(id, newDepth, { parentId: toId });
       below.forEach((level, index) => { for (const child of level) setPlace(child, newDepth + 1 + index); });
       if (moveSubagentTask(id, from, toId)) touched.add(from);
-      deps.retargetNotifications?.(id, from, toId, Math.max(0, depthLimit - newDepth));
+      transferred += deps.retargetNotifications?.(id, from, toId, Math.max(0, depthLimit - newDepth)) ?? 0;
       touched.add(id);
     }
+    const stored = Promise.allSettled([...policies.values(), ...(transferred ? [pendingSubagentNotificationsStored()] : [])]);
     for (const id of touched) broadcastConversationUpdated(server, id);
 
     const stateOf = (id: string) => {
@@ -405,14 +402,23 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
     const list = (items: typeof moved, withState: boolean) =>
       items.map(item => `- ${conversationLabel(item.id)}${withState ? `: ${item.state}` : ""}`).join("\n");
     const by = conversationLabel(callerId);
+    // The tree has moved. A refused announcement must not make the caller
+    // repeat the move or prevent the remaining recipients from hearing it.
+    const missed: string[] = [];
+    const notify = async (id: string, text: string) => {
+      try {
+        await convStore.pushQueuedMessage(id, text, "next-turn", undefined, convStore.getPolicyMetadata(id)?.subagentMaxDepth ?? null,
+          undefined, undefined, undefined, { kind: "exo_send", sourceId: callerId });
+      } catch { missed.push(id); }
+    };
     for (const item of moved) {
       // One mid-turn hears now; an idle one is told at its next turn (turn notice and Delegation section).
       if (convStore.isStreaming(item.id)) {
-        await queueNote(item.id, `[exo] ${by} moved you under another parent: your parent is now ${conversationLabel(toId)}, no longer exo:${item.from}. Report to it with exo message {conversation: \"parent\", text}.`, callerId);
+        await notify(item.id, `[exo] ${by} moved you under another parent: your parent is now ${conversationLabel(toId)}, no longer exo:${item.from}. Report to it with exo message {conversation: \"parent\", text}.`);
       }
     }
     if (toId !== callerId) {
-      await queueNote(toId, `[exo] ${by} moved these subagents under you. Their reports now come to you; follow up with exo message, and exo status shows where each stands.\n${list(moved, true)}`, callerId);
+      await notify(toId, `[exo] ${by} moved these subagents under you. Their reports now come to you; follow up with exo message, and exo status shows where each stands.\n${list(moved, true)}`);
     }
     const byOldParent = new Map<string, typeof moved>();
     for (const item of moved) {
@@ -420,14 +426,22 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
       byOldParent.set(item.from, [...(byOldParent.get(item.from) ?? []), item]);
     }
     for (const [oldParentId, items] of byOldParent) {
-      await queueNote(oldParentId, `[exo] ${by} moved your subagents under ${conversationLabel(toId)}; they no longer report to you.\n${list(items, false)}`, callerId);
+      await notify(oldParentId, `[exo] ${by} moved your subagents under ${conversationLabel(toId)}; they no longer report to you.\n${list(items, false)}`);
     }
+    const writes = await stored;
+    const unsaved = [...policies.keys()].filter((_, i) => writes[i].status === "rejected");
+    const warnings: string[] = [];
+    if (unsaved.length) warnings.push(`The move took effect in memory, but changes to ${unsaved.join(", ")} could be lost on restart.`);
+    if (writes[policies.size]?.status === "rejected") warnings.push("The new destination for pending reports could be lost on restart.");
+    if (missed.length) warnings.push(`Could not notify ${missed.join(", ")} of the move.`);
     return {
-      status: "moved",
+      status: unsaved.length ? "moved_in_memory" : "moved",
+      ...(warnings.length ? { warning: warnings.join(" ") } : {}),
       parent: toId,
       conversations: moved.map(item => ({ conversation_id: item.id, from: item.from, depth: newDepth, state: item.state })),
       note: toId === callerId
         ? "Their replies and reports now come to you."
+        : missed.includes(toId) ? "Their replies and reports now go to the new parent."
         : "Their replies and reports now go to the new parent, which has been told.",
     };
   };

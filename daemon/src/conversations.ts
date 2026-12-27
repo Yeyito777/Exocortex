@@ -845,6 +845,22 @@ export function setSubagentPolicy(id: string, policy: SubagentPolicy): boolean {
   return true;
 }
 
+/** A validated reparent changes the whole tree in memory. An inline
+ * refusal must leave the same visible policy and retry as a writer refusal. */
+export async function saveMovedSubagentPolicy(id: string, policy: SubagentPolicy): Promise<void> {
+  try {
+    setSubagentPolicy(id, policy);
+  } catch (error) {
+    const conv = conversations.get(id);
+    if (conv) {
+      updateSummaryFromConversation(conv);
+      saveEvents.failed(conv, error instanceof Error ? error : new Error(String(error)));
+    }
+    throw error;
+  }
+  await saved(id);
+}
+
 /** Copy the latest checkpoint/tail with a new ID, placed right after the original. */
 export async function clone(id: string): Promise<ConversationSummary | null> {
   if (dirty.has(id)) flush(id);

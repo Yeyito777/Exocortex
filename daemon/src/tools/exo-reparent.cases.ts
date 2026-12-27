@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import * as conversations from "../conversations";
+import { sqliteConversationStorePath } from "../persistence";
+import { refuseWrites } from "../slow-disk-test-helper";
 import { createExocortexToolRuntime } from "../exocortex-tool-runtime";
 
 conversations.requireAsyncConversationLoading();
@@ -86,3 +89,57 @@ for (const interruption of ["abort", "new child"] as const) {
     }
   });
 }
+
+test.each(["policy", "child notice", "new parent notice"])("a refused %s after reparent reports the move and still tells the other recipients", async mode => {
+  const runtime = createExocortexToolRuntime({
+    server: { broadcast() {}, sendToSubscribers() {}, hasSubscribers: () => false } as never,
+    runTurn: async () => { throw new Error("unexpected turn"); },
+  });
+  const ids = Array.from({ length: 5 }, () => conversations.generateId());
+  const [caller, old, manager, first, second] = ids;
+  for (const id of ids) conversations.create(id, "openai", "gpt-6.3-astra");
+  for (const child of [first, second]) conversations.setSubagentPolicy(child, {
+    parentConversationId: old, allowEdits: true, parentSystemInstructions: "", depth: 1,
+  });
+  conversations.setActiveJob(first, new AbortController(), Date.now());
+  conversations.flushAll();
+  await Promise.all(ids.map(id => conversations.saved(id)));
+  const refused = mode === "new parent notice" ? manager : first;
+  const path = sqliteConversationStorePath();
+  const restore = mode === "policy"
+    ? refuseWrites(path, "UPDATE ON conversations", `NEW.id='${refused}'`)
+    : refuseWrites(path, "INSERT ON queued_messages", `NEW.conversation_id='${refused}'`);
+  try {
+    const reply = await runtime.execute({ reparent: { conversations: [first, second], parent: manager } }, caller);
+    expect(reply.isError, reply.output).toBe(false);
+    const result = JSON.parse(reply.output);
+    expect(result.status).toBe(mode === "policy" ? "moved_in_memory" : "moved");
+    expect(result.warning).toContain(refused);
+    if (mode === "policy") expect(result.warning).toContain("lost on restart");
+    else expect(result.warning).toContain("notify");
+    if (mode === "new parent notice") expect(result.note).not.toContain("has been told");
+    for (const child of [first, second]) {
+      expect(conversations.getPolicyMetadata(child)?.subagentPolicy?.parentConversationId).toBe(manager);
+      expect(conversations.getIndexedSummary(child)?.parentConversationId).toBe(manager);
+    }
+    expect(conversations.countQueuedMessages(first)).toBe(mode === "child notice" ? 0 : 1);
+    expect(conversations.countQueuedMessages(manager)).toBe(mode === "new parent notice" ? 0 : 1);
+    expect(conversations.countQueuedMessages(old)).toBe(1);
+    // Inspect the committed rows before allowing a retry.
+    const db = new Database(path, { readonly: true });
+    try {
+      const owner = db.query<{ parent: string }, [string]>(
+        "SELECT json_extract(subagent_policy_json, '$.parentConversationId') AS parent FROM conversations WHERE id=?",
+      );
+      expect(owner.get(first)?.parent).toBe(mode === "policy" ? old : manager);
+      expect(owner.get(second)?.parent).toBe(manager);
+      expect(db.query("SELECT id FROM queued_messages WHERE conversation_id=?").get(old)).not.toBeNull();
+    } finally { db.close(); }
+  } finally {
+    restore();
+    conversations.clearActiveJob(first);
+    conversations.flushAll();
+    await Promise.all(ids.map(id => conversations.saved(id)));
+    for (const id of ids) conversations.remove(id);
+  }
+});
