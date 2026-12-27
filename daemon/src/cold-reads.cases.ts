@@ -103,8 +103,9 @@ test("taking back an entry while its reconnect retry is still being looked up", 
 });
 
 test("without its worker the main thread looks it up itself", async () => {
-  const id = cold(prompt("sent once", LONG_AGO + 1, "sent-once"));
-  const resent = queue(id, "sent-once");
+  const key = crypto.randomUUID();
+  const id = cold(prompt("sent once", LONG_AGO + 1, key));
+  const resent = queue(id, key);
   loader.stopConversationLoader();
   await resent;
   expect(convStore.getQueuedMessages(id)).toEqual([]);
