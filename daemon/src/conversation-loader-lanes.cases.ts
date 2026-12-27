@@ -227,6 +227,14 @@ test("ordinary writes cannot seal a structurally valid checkpoint with an unprov
 
 test("oversize tails skip speculative verification and retention, but foreground reads still verify", async () => {
   const { store, conv } = fixture();
+  const { tail, checkpoint } = store.db.query<{ tail: number; checkpoint: string }, [string]>(`
+    SELECT c.content_bytes-i.archived_bytes AS tail, a.payload_json AS checkpoint
+    FROM conversations c JOIN checkpoint_integrity i ON i.conversation_id=c.id
+    JOIN active_contexts a ON a.conversation_id=c.id WHERE c.id=?
+  `).get(conv.id)!;
+  const bytes = tail + Buffer.byteLength(checkpoint);
+  expect(store.runtimeArchiveFitsCache(conv.id, bytes)).toBe(true);
+  expect(store.runtimeArchiveFitsCache(conv.id, bytes - 1)).toBe(false);
   // Simulate an oversize tail without allocating a giant fixture. The counter
   // influences cache eligibility only, never the underlying validity proof.
   store.db.query("UPDATE conversations SET content_bytes=content_bytes+? WHERE id=?").run(16 * 1024 * 1024, conv.id);

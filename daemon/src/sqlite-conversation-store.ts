@@ -1785,13 +1785,14 @@ export class SqliteConversationStore implements ConversationRepository {
     return row ? `${this.openFileIdentity}:${version}:${row.revision ?? 0}:${row.storage_generation}:${row.stored_message_count}` : null;
   }
 
-  /** Cheap rejection only. These counters never establish integrity or freshness. */
+  /** Cheap rejection only. SQLite can measure the checkpoint without
+   * reading its overflow pages. The counters prove neither freshness nor integrity. */
   runtimeArchiveFitsCache(id: string, limit: number): boolean {
     return this.db.query(`
       SELECT 1 FROM conversations c JOIN checkpoint_integrity i ON i.conversation_id=c.id
       JOIN active_contexts a ON a.conversation_id=c.id
       WHERE c.id=? AND c.deleted_at IS NULL AND i.sequence_floor>0
-        AND c.content_bytes-i.archived_bytes BETWEEN 0 AND ?
+        AND c.content_bytes-i.archived_bytes BETWEEN 0 AND (? - octet_length(a.payload_json))
     `).get(id, limit) != null;
   }
 
