@@ -152,6 +152,8 @@ export interface ClaudeStreamState {
   openToolUses: Set<string>;
   /** API message id shared by the SDK's separate blocks of one tool round. */
   toolMessageId?: string;
+  /** Possible start of a reply when the SDK omitted the API message boundary. */
+  hostAnswer?: { blockStart: number; contentStart: number; uuid?: string };
   /** Local replies until their SDK tool_result arrives or the turn is interrupted. */
   hostResults: Map<string, { output: string; isError: boolean; attachments?: ImageRef[] }>;
   /** Output tokens already reported with committed rounds. */
@@ -453,17 +455,25 @@ function handleAssistantMessage(state: ClaudeStreamState, message: SdkRecord): v
   }
   const payload = asRecord(message.message);
   const messageId = str(payload?.id);
-  if (state.hostResults.size && Array.isArray(payload?.content)) {
-    // Separate SDK frames can belong to one API message. Preserve all its
-    // prose and parallel uses together. Older frames omit the message id;
-    // there a standalone answer after the calls is the only boundary.
-    const next = state.toolMessageId && messageId
-      ? state.toolMessageId !== messageId
-      : payload.content.length > 0 && payload.content.every(block => {
-        const type = asRecord(block)?.type;
-        return type === "text" || type === "thinking";
-      });
-    if (next) commitFinishedHostRound(state);
+  if (state.hostResults.size && state.hostResults.size === state.openToolUses.size && Array.isArray(payload?.content)) {
+    if (state.toolMessageId && messageId) {
+      if (state.toolMessageId !== messageId) commitFinishedHostRound(state);
+    } else if (payload.content.length && payload.content.every(block => {
+      const part = asRecord(block);
+      return (part?.type === "text" && str(part.text)) || (part?.type === "thinking" && str(part.thinking));
+    })) {
+      // Prose can still be part of the tool's own API call. Wait for the
+      // SDK echo or final result before assigning it to the next answer.
+      // Keep leading thinking with the text it precedes.
+      const last = state.messages.at(-1);
+      if (!state.hostAnswer || state.blocks.at(-1)?.type === "text") {
+        state.hostAnswer = {
+          blockStart: state.blocks.length,
+          contentStart: last?.role === "assistant" && Array.isArray(last.content) ? last.content.length : 0,
+        };
+      }
+      state.hostAnswer.uuid = uuid;
+    }
   }
   let missingDeltas = false;
   for (const block of newMessageBlocks(state, message)) {
@@ -484,6 +494,7 @@ function handleAssistantMessage(state: ClaudeStreamState, message: SdkRecord): v
       state.blocks.push({ type: "thinking", text: thinking, signature });
       pushMessageContent(state, "assistant", { type: "thinking", thinking, signature });
     } else if (block.type === "tool_use") {
+      state.hostAnswer = undefined;
       state.toolMessageId = messageId;
       const id = str(block.id) ?? "";
       const rawName = str(block.name) ?? "tool";
@@ -599,6 +610,7 @@ function noteAgentTitle(state: ClaudeStreamState, toolUseId: string, toolUseResu
 }
 
 function recordToolResult(state: ClaudeStreamState, toolUseId: string, raw: string, isError: boolean, images?: ImageRef[]): void {
+  state.hostAnswer = undefined;
   const toolName = state.toolNames.get(toolUseId) ?? "";
   const output = claudeCodeResultText(toolName, raw);
   const shown = images?.length ? { images } : {};
@@ -659,6 +671,27 @@ function commitFinishedHostRound(state: ClaudeStreamState): void {
   if (!state.hostResults.size || state.hostResults.size !== state.openToolUses.size) return;
   finishHostResults(state);
   commitRound(state, false);
+}
+
+/** Separate a confirmed answer from same-call prose when no SDK result was echoed. */
+function finishHostAnswer(state: ClaudeStreamState, result: SdkRecord): void {
+  const start = state.hostAnswer;
+  const last = state.messages.at(-1);
+  if (!start || last?.role !== "assistant" || !Array.isArray(last.content)) return finishHostResults(state);
+  const answer = state.blocks.slice(start.blockStart);
+  const text = answer.filter(block => block.type === "text").map(block => block.text).join("\n\n");
+  // If the result says something else, this was pre-tool prose. Leave it
+  // with the call and let recoverResultText append the missing reply.
+  const reported = str(result.result);
+  if (!answer.length || (text && reported && text !== reported)) return finishHostResults(state);
+  const content = last.content.splice(start.contentStart);
+  if (!last.content.length) state.messages.pop();
+  state.blocks.length = start.blockStart;
+  commitFinishedHostRound(state);
+  state.blocks.push(...answer);
+  state.messages.push({ role: "assistant", content });
+  state.lastChainUuid = start.uuid ?? null;
+  syncLiveTail(state);
 }
 
 /**
@@ -857,7 +890,7 @@ function pushMessage(state: ClaudeStreamState, message: SdkRecord): void {
       if (message.subtype !== "success" || message.is_error === true) {
         failTurn(state, resultError(message, state));
       }
-      finishHostResults(state);
+      finishHostAnswer(state, message);
       recoverResultText(state, message);
       state.done = true;
       state.stopReason = str(message.stop_reason) ?? "end_turn";

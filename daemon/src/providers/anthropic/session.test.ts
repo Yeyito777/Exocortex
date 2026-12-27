@@ -824,7 +824,7 @@ describe("Claude Code processes outliving a turn", () => {
     expect(done.text).toEndWith("No luck.");
   });
 
-  test.each(["same frame", "same message id"])("prose beside a host call is not the missing answer (%s)", async shape => {
+  test.each(["same frame", "same message id", "no ids"])("prose beside a host call is not the missing answer (%s)", async shape => {
     const { session, runtime, bind } = open();
     const rounds: ProviderRound[] = [];
     const state = createClaudeStreamState(callbacks(rounds), "/work", "p1");
@@ -832,12 +832,13 @@ describe("Claude Code processes outliving a turn", () => {
     const tool = toolCall("tool", "t", "mcp__exocortex__exo", {}).message.content[0];
     const note = { type: "text", text: "Checking." };
     runtime().emit(init, {
-      type: "assistant", uuid: "first", message: { id: "msg1", content: shape === "same frame" ? [tool, note] : [tool] },
+      type: "assistant", uuid: "first", message: { id: shape === "no ids" ? undefined : "msg1", content: shape === "same frame" ? [tool, note] : [tool] },
     });
     await runtime().flush();
     const host = await bind();
     await host.execute([{ id: "t", name: "exo", input: {} }], host.signal);
     if (shape === "same message id") runtime().emit({ type: "assistant", uuid: "note", message: { id: "msg1", content: [note] } });
+    if (shape === "no ids") runtime().emit(text("note", note.text));
     runtime().emit({ ...result("p1"), result: "Finished." });
     const done = await turn;
     const messages = [...rounds.flatMap(round => round.messages), ...done.transcriptMessages!];
@@ -848,6 +849,43 @@ describe("Claude Code processes outliving a turn", () => {
     ]);
     expect(done.assistantProviderData).toBeUndefined();
     expect([...rounds.flatMap(round => round.blocks), ...done.blocks].map(block => block.type)).toEqual(["tool_call", "text", "tool_result", "text"]);
+  });
+
+  test.each(["echoed", "lost"])("an id-less prose frame cannot preempt a later tool echo (%s)", async echo => {
+    const { session, runtime, bind } = open();
+    const rounds: ProviderRound[] = [];
+    const results: string[] = [];
+    const state = createClaudeStreamState({
+      ...callbacks(rounds), onToolResult: block => { results.push(block.output); },
+    }, "/work", "p1");
+    const turn = session.run(state, "go", async () => [{ toolCallId: "t", toolName: "exo", output: "host", isError: false }], undefined);
+    runtime().emit(init, toolCall("first", "t", "mcp__exocortex__exo", {}));
+    await runtime().flush();
+    const host = await bind();
+    await host.execute([{ id: "t", name: "exo", input: {} }], host.signal);
+    runtime().emit(text("note", "Checking."));
+    if (echo === "echoed") runtime().emit(output("u1", "t", "SDK reply"));
+    const thinking = { type: "thinking", thinking: "Checked.", signature: "sig" };
+    runtime().emit(
+      { type: "assistant", uuid: "thought", message: { content: [thinking] } },
+      text("answer", "Finished."), { ...result("p1"), result: "Finished." },
+    );
+    const done = await turn;
+    const expected = echo === "echoed" ? "SDK reply" : "host";
+    expect(results).toEqual([expected]);
+    const messages = [...rounds.flatMap(round => round.messages), ...done.transcriptMessages!];
+    expect(messages).toMatchObject([
+      { role: "assistant", content: [{ id: "t" }, { type: "text", text: "Checking." }] },
+      { role: "user", content: [{ tool_use_id: "t", content: expected }] },
+      { role: "assistant", content: [thinking, { type: "text", text: "Finished." }] },
+    ]);
+    expect(messages[1].providerData?.anthropic?.resumeAt).toBe(echo === "echoed" ? "u1" : undefined);
+    expect(done.assistantProviderData?.anthropic?.resumeAt).toBe("answer");
+    expect(done.text).toBe("Finished.");
+    const followup: ApiMessage = { role: "user", content: "Next." };
+    const plan = planClaudePrompt(JSON.parse(JSON.stringify([...messages, followup])), "/work");
+    expect(plan.resume?.resumeAt).toBe("answer");
+    expect(plan.pending).toEqual([followup]);
   });
 
   test.each(["message_start", "message id"])("parallel lost host echoes stay in their own round before the next call (%s)", async boundary => {
