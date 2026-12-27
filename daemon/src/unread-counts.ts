@@ -11,3 +11,8 @@ export function parseUnreadCounts(value: string | null | undefined): Record<stri
     return {};
   }
 }
+
+/** In order of marking, with only the counts that differ from one. */
+export interface UnreadState { ids: string[]; counts: Record<string, number> }
+/** Null clears the mark. Zero is an unread inbox notice. */
+export interface UnreadChange { id: string; count: number | null; previousCount: number | null }

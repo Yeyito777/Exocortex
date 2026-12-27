@@ -247,18 +247,19 @@ function retainConversation(conv: Conversation, isNew = false): void {
   pruneConversationCache(conv.id);
 }
 
-function saveUnreadState(): void {
+function unreadState() {
   const ids = [...unread].filter((id) =>
     (summaries.has(id) || conversations.has(id)) && !areConversationNotificationsMuted(id)
   );
-  persistence.saveUnreadConversationIds(ids);
   const counts: Record<string, number> = {};
   for (const id of ids) {
     const count = unreadCounts.get(id) ?? 1;
     if (count !== 1) counts[id] = count;
   }
-  persistence.saveUnreadCounts(counts);
+  return { ids, counts };
 }
+
+function saveUnreadState(): void { persistence.saveUnreadState(unreadState); }
 
 // ── Summary/index persistence helpers ──────────────────────────────
 
@@ -2566,11 +2567,14 @@ export function loadFromDisk(): LoadFromDiskStats {
   unread.clear();
   unreadCounts.clear();
   let staleUnreadCount = 0;
-  for (const id of persistence.loadUnreadConversationIds(summaries)) {
+  for (const id of persistence.loadUnreadConversationIds({ includeDeleted: true })) {
     if (summaries.has(id) && !areConversationNotificationsMuted(id)) unread.add(id);
     else staleUnreadCount++;
   }
-  for (const [id, count] of Object.entries(persistence.loadUnreadCounts())) if (unread.has(id)) unreadCounts.set(id, count);
+  for (const [id, count] of Object.entries(persistence.loadUnreadCounts())) {
+    if (unread.has(id) && count !== 1) unreadCounts.set(id, count);
+    else staleUnreadCount++;
+  }
   if (staleUnreadCount > 0) saveUnreadState();
 
   log("info", `conversations: loaded ${summaries.size} summaries from disk (index reused=${index.reused}, rebuilt=${index.rebuilt})`);
@@ -4023,10 +4027,11 @@ export function markUnread(convId: string, newMessages = 1): void {
 function setUnreadCount(convId: string, count: number): void {
   if (!summaries.has(convId) && !conversations.has(convId)) return;
   if (areConversationNotificationsMuted(convId)) return;
-  if (unread.has(convId) && (unreadCounts.get(convId) ?? 1) === count) return;
+  const previousCount = unread.has(convId) ? unreadCounts.get(convId) ?? 1 : null;
+  if (previousCount === count) return;
   unread.add(convId);
   unreadCounts.set(convId, count);
-  saveUnreadState();
+  persistence.saveUnreadState(unreadState, { id: convId, count, previousCount });
 }
 
 /** Messages for him since he last read the conversation; 0 when it is read. */
@@ -4063,9 +4068,10 @@ export async function appendExternalInboxNotification(
 }
 
 export function clearUnread(convId: string): boolean {
+  const previousCount = unreadCounts.get(convId) ?? 1;
   unreadCounts.delete(convId);
   const changed = unread.delete(convId);
-  if (changed) saveUnreadState();
+  if (changed) persistence.saveUnreadState(unreadState, { id: convId, count: null, previousCount });
   return changed;
 }
 

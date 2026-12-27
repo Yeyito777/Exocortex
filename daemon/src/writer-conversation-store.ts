@@ -10,6 +10,7 @@
  * still has a write under way, so a read always sees the writes made before it.
  */
 import type { Conversation } from "./messages";
+import type { UnreadChange, UnreadState } from "./unread-counts";
 import type { ChatBase, ChatWriteResult, LoadedConversationState, PreparedChatWrite } from "./chat-writes";
 import { OUR_LAST_WRITE, savedRow } from "./chat-writes";
 import type { ConversationWriter } from "./conversation-writer";
@@ -62,7 +63,7 @@ const NEVER_BEHIND = new Set<string>(["hasMessageMetadata", "hasConversationUnwi
 const NEITHER = new Set<string>([
   "constructor", "close", "save", "appendMessages", "saveContextAttribution", "saveUnwind", "storeChat", "configure", "assertOpen",
   "cloneSmallConversation", "storeCopyPiece", "finishCopy", "discardCopy", "updateConversationPresentation", "saveConversationSidebarState", "hasConversationSidebarState", "restoreConversationsFromTrash",
-  "sqliteVersion", "storeSplitEntry", "finishSplitting", "applyChatColumns", "remove", "readPages", "ownSubagentTest", "displayBlocks",
+  "sqliteVersion", "storeSplitEntry", "finishSplitting", "applyChatColumns", "applyUnreadState", "remove", "readPages", "ownSubagentTest", "displayBlocks",
 ]);
 
 /** A posted write that is not stored yet. */
@@ -294,6 +295,17 @@ export class WriterConversationStore extends SqliteConversationStore {
         if (method === "purgeConversations") this.trashed?.delete(id);
       }
       stored?.();
+    });
+  }
+
+  private unreadGeneration = 0;
+
+  /** A refused mark must never overwrite a later clear or folder mute. Retry
+   * with current memory once for all failures since the last full snapshot. */
+  postUnreadState(snapshot: () => UnreadState, change?: UnreadChange): void {
+    const generation = change ? this.unreadGeneration : ++this.unreadGeneration;
+    void this.post(null, "applyUnreadState", [change ?? snapshot()], null, () => {
+      if (this.unreadGeneration === generation) this.postUnreadState(snapshot);
     });
   }
 

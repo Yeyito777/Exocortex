@@ -50,9 +50,8 @@ test("startup reads the live conversation list once for summaries, counts, and u
   const queries = spyOn(store.db, "query");
   try {
     const index = store.loadConversationIndex();
-    const live = new Map(index.summaries.map(row => [row.id, row]));
     expect(index.reused).toBe(2);
-    expect(store.loadUnreadConversationIds(live)).toEqual(["two", "one"]);
+    expect(store.loadUnreadConversationIds({ includeDeleted: true })).toEqual(["two", "old", "one"]);
     expect(queries.mock.calls.filter(([sql]) => /\b(?:FROM|JOIN)\s+conversations\b/i.test(sql))).toHaveLength(1);
   } finally { queries.mockRestore(); }
   expect(store.loadUnreadConversationIds()).toEqual(["two", "one"]);

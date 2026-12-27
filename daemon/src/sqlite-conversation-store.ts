@@ -76,7 +76,7 @@ import { MAX_TITLE_CONTEXT_CHARS, setArchivedTitleContext, titleUserText } from 
 import type { ConversationInstructionsRead, ConversationLoadResult } from "./conversation-load-protocol";
 import { canonicalArchiveContent } from "./canonical-archive-content";
 import { buildParts, PART_BYTES, storedAIEntry, storedAIHead, unpackBlocks, withoutImageBytes, type DisplayPart } from "./display-parts";
-import { parseUnreadCounts } from "./unread-counts";
+import { parseUnreadCounts, type UnreadChange, type UnreadState } from "./unread-counts";
 import { copyStoredImages } from "./attachments";
 import { sqliteConversationStorePath } from "./live-database";
 import { SHORT_LOAD_MIN_ROWS, SHORT_LOAD_ROWS, loadStartAt, matchesLoadStart, storedLoadStart, type LeftLoadStart } from "./load-start";
@@ -3572,13 +3572,42 @@ export class SqliteConversationStore implements ConversationRepository {
 
   /** Startup already has the live index in memory. Joining it again can
    * scan every chat on disk even when there isn't a single unread row. */
-  loadUnreadConversationIds(live?: ReadonlyMap<string, PersistedConversationSummary>): string[] {
-    const ids = this.db.query<{ conversation_id: string }, []>(`
+  loadUnreadConversationIds({ includeDeleted = false }: { includeDeleted?: boolean } = {}): string[] {
+    return this.db.query<{ conversation_id: string }, []>(`
       SELECT u.conversation_id FROM unread_conversations u
-      ${live ? "" : "JOIN conversations c ON c.id=u.conversation_id WHERE c.deleted_at IS NULL"}
+      ${includeDeleted ? "" : "JOIN conversations c ON c.id=u.conversation_id WHERE c.deleted_at IS NULL"}
       ORDER BY u.marked_at, u.conversation_id
     `).all().map((row) => row.conversation_id);
-    return live ? ids.filter(id => live.has(id)) : ids;
+  }
+
+  /** Change the unread mark and its optional badge together. A count change
+   * keeps the original position, a newly marked chat follows all the rest. */
+  applyUnreadState(state: UnreadState | UnreadChange): void {
+    this.db.transaction(() => {
+      if ("ids" in state) {
+        this.saveUnreadConversationIds(state.ids);
+        this.saveUnreadCounts(state.counts);
+        return;
+      }
+      const { id, count } = state;
+      if (count === null) this.db.query("DELETE FROM unread_conversations WHERE conversation_id=?").run(id);
+      else {
+        if (!this.has(id)) return;
+        this.db.query(`
+          INSERT INTO unread_conversations(conversation_id, marked_at)
+          SELECT ?, MAX(?, COALESCE((SELECT MAX(marked_at) + 1 FROM unread_conversations), 0))
+          WHERE NOT EXISTS (SELECT 1 FROM unread_conversations WHERE conversation_id=?)
+        `).run(id, Date.now(), id);
+      }
+      // A plain dot toggles only the mark. Don't parse every badge for it.
+      if ((state.previousCount ?? 1) === (count ?? 1)) return;
+      const counts = this.loadUnreadCounts();
+      if (count === null || count === 1) {
+        if (!Object.hasOwn(counts, id)) return;
+        delete counts[id];
+      } else counts[id] = count;
+      this.saveUnreadCounts(counts);
+    }).immediate();
   }
 
   saveUnreadConversationIds(ids: Iterable<string>): void {

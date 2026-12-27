@@ -18,6 +18,8 @@ let progress: Int32Array;
 let checkpointsItself = false;
 let idle: ReturnType<typeof setTimeout> | undefined;
 let scheduled = false;
+let unreadUntil = 0;
+let unreadTimer: ReturnType<typeof setTimeout> | undefined;
 const queue: WriterOp[] = [];
 
 /** Whoever blocks on an answer sees this; the others get the worker's error or close event. */
@@ -69,6 +71,7 @@ function answer(ops: WriterOp[], outcomes: Array<{ value?: unknown; error?: unkn
 
 function work(): void {
   scheduled = false;
+  unreadTimer = undefined;
   clearTimeout(idle);
   try {
     while (queue.length) {
@@ -91,6 +94,20 @@ function work(): void {
 globalThis.onmessage = ({ data }: MessageEvent<WriterRequest>) => {
   if (data.type === "op") {
     queue.push(data.op);
+    // After the first mark of a burst, let more share the same commit.
+    // Single marks and all other writes use the usual schedule.
+    if (data.op.method === "applyUnreadState") {
+      const now = performance.now();
+      if (!scheduled && now < unreadUntil) {
+        scheduled = true;
+        unreadTimer = setTimeout(work, 0);
+      }
+      unreadUntil = now + 2;
+    } else if (unreadTimer) {
+      clearTimeout(unreadTimer);
+      unreadTimer = undefined;
+      scheduled = false;
+    }
     // After the messages already here, so that they can share a commit.
     if (!scheduled) { scheduled = true; setImmediate(work); }
     return;

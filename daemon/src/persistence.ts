@@ -14,6 +14,7 @@ import type { StoredDisplayHistoryPage } from "./display-page-store";
 import type { HistoryWindowOptions } from "./history-pagination";
 import type { DisplayBlocksRequest } from "./display-blocks";
 import type { DisplayEntry } from "./display";
+import type { UnreadChange, UnreadState } from "./unread-counts";
 import { clonedConversationValue, type ConversationCloneTarget } from "./conversation-clone";
 import type { ConversationLoadResult } from "./conversation-load-protocol";
 import { jobMethods } from "./freeze-monitor";
@@ -312,13 +313,22 @@ export function saveUnreadCounts(counts: Record<string, number>): void {
   else jsonPersistence.saveUnreadCounts(counts);
 }
 
-export function loadUnreadConversationIds(live?: ReadonlyMap<string, PersistedConversationSummary>): string[] {
-  return backend === "sqlite" ? store().loadUnreadConversationIds(live) : jsonPersistence.loadUnreadConversationIds();
+export function loadUnreadConversationIds(options?: { includeDeleted?: boolean }): string[] {
+  return backend === "sqlite" ? store().loadUnreadConversationIds(options) : jsonPersistence.loadUnreadConversationIds();
 }
 
 export function saveUnreadConversationIds(ids: Iterable<string>): void {
   if (backend === "sqlite") store().saveUnreadConversationIds(ids);
   else jsonPersistence.saveUnreadConversationIds(ids);
+}
+
+/** A single mark or clear needs the full snapshot only for JSON or after a failed write. */
+export function saveUnreadState(snapshot: () => UnreadState, change?: UnreadChange): void {
+  if (written) return written.postUnreadState(snapshot, change);
+  if (backend === "sqlite") return store().applyUnreadState(change ?? snapshot());
+  const { ids, counts } = snapshot();
+  jsonPersistence.saveUnreadConversationIds(ids);
+  jsonPersistence.saveUnreadCounts(counts);
 }
 
 export function loadConversationBtwState(): ConversationBtwPersistenceState {

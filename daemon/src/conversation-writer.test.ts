@@ -208,6 +208,31 @@ test("a rename under way holds up neither what does not read it nor who waits fo
   expect([store.saving("a"), store.getSummary("a")!.title]).toEqual([false, "new"]);
 });
 
+test("a refused unread badge rolls back the mark and retries the latest set once", async () => {
+  const { store, writer, path } = await open();
+  for (const id of ["a", "b", "c"]) chat(store, id);
+  await writer.settled();
+  let snapshots = 0;
+  const snapshot = () => {
+    snapshots++;
+    return { ids: ["b", "c"], counts: { b: 3, c: 0 } };
+  };
+  const allow = refuseWrites(path, "INSERT ON store_metadata", "NEW.key = 'unread_counts'");
+  try {
+    store.postUnreadState(snapshot, { id: "a", count: 2, previousCount: null });
+    store.postUnreadState(snapshot, { id: "b", count: 3, previousCount: null });
+    await writer.settled();
+    expect(store.loadUnreadConversationIds()).toEqual([]);
+  } finally { allow(); }
+  store.postUnreadState(snapshot, { id: "a", count: null, previousCount: 2 });
+  store.postUnreadState(snapshot, { id: "c", count: 0, previousCount: null });
+  // A blocking call first retries refused writes. Neither should replay its old count.
+  store.popUndoEntry();
+  expect(snapshots).toBe(1);
+  expect(store.loadUnreadConversationIds()).toEqual(["b", "c"]);
+  expect(store.loadUnreadCounts()).toEqual({ b: 3, c: 0 });
+});
+
 test("columns of a conversation that is not loaded, refused and made again, do not undo what was set since", async () => {
   const { store, writer, path } = await open();
   for (const id of ["a", "b"]) chat(store, id);

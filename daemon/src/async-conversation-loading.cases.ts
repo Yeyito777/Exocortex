@@ -1,4 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { sqliteConversationStorePath } from "./sqlite-conversation-store";
 import * as convStore from "./conversations";
 import * as persistence from "./persistence";
 import { prepareArchiveHashes } from "./conversation-loader";
@@ -34,6 +36,56 @@ test("startup repairs duplicate sort orders without loading the conversations", 
     });
   }
   expect(convStore.loadFromDisk().deduplicatedSortOrders).toBe(0);
+});
+
+test("a chat's unread changes leave other rows alone and resume in marking order", async () => {
+  const a = "unread-a", b = "unread-b", c = "unread-c";
+  for (const id of [a, b, c]) {
+    convStore.create(id, "openai", "gpt-6.1-sol");
+    ids.push(id);
+  }
+  convStore.markUnread(b, 2);
+  convStore.markUnread(a);
+  persistence.settleSaves();
+  const db = new Database(sqliteConversationStorePath());
+  try {
+    db.run("CREATE TABLE touched (id TEXT)");
+    db.run("CREATE TRIGGER dropped AFTER DELETE ON unread_conversations BEGIN INSERT INTO touched VALUES (OLD.conversation_id); END");
+    convStore.markUnread(c);
+    convStore.markUnread(b);
+    convStore.clearUnread(a);
+    convStore.markUnread(a);
+    persistence.settleSaves();
+    expect(db.query("SELECT id FROM touched").all()).toEqual([{ id: a }]);
+    expect(persistence.loadUnreadConversationIds()).toEqual([b, c, a]);
+    expect(persistence.loadUnreadCounts()).toEqual({ [b]: 3 });
+    convStore.loadFromDisk();
+    expect(convStore.unreadCount(b)).toBe(3);
+  } finally {
+    db.run("DROP TRIGGER dropped");
+    db.run("DROP TABLE touched");
+    db.close();
+  }
+  expect(convStore.removeMany([a, b])).toEqual([a, b]);
+  expect(persistence.loadUnreadConversationIds()).toEqual([c]);
+  expect(persistence.loadUnreadCounts()).toEqual({});
+  expect((await convStore.undoDeleteAsync())?.type).toBe("conversations");
+  convStore.loadFromDisk();
+  expect([a, b, c].map(convStore.unreadCount)).toEqual([0, 0, 1]);
+  convStore.markUnread(a);
+  expect((await convStore.redoDeleteAsync())?.type).toBe("sidebar_state");
+  expect(persistence.loadUnreadConversationIds()).toEqual([c]);
+  // A deleted row left behind by an older writer must not revive on undo.
+  const stale = new Database(sqliteConversationStorePath());
+  try {
+    stale.run("INSERT INTO unread_conversations VALUES (?, 1)", [b]);
+  } finally { stale.close(); }
+  persistence.saveUnreadCounts({ [b]: 7, missing: 4 });
+  convStore.loadFromDisk();
+  expect(persistence.loadUnreadConversationIds({ includeDeleted: true })).toEqual([c]);
+  expect(persistence.loadUnreadCounts()).toEqual({});
+  expect((await convStore.undoDeleteAsync())?.type).toBe("conversations");
+  expect([a, b, c].map(convStore.unreadCount)).toEqual([0, 0, 1]);
 });
 
 test("cold get coalesces and strict synchronous access cannot block IPC", async () => {
