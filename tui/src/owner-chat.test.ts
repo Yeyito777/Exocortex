@@ -125,6 +125,42 @@ describe("the chat view", () => {
     expect(shows(state, "partial")).toBe(false);
   });
 
+  test("prepending a queued prompt updates a send's duration across an interruption", () => {
+    const state = chatState();
+    state.historyHasOlder = true;
+    state.historyStartIndex = 5;
+    state.messages = [
+      reply("work", undefined, 40_000), reply("done", true, 50_000),
+      { role: "system", text: "✗ Interrupted", metadata: meta(60_000) },
+      at(sent("resumed"), 120_000),
+      at(user("next"), 150_000), reply("later", true, 150_000),
+    ];
+    rows(state);
+    const prompt = at(user("first"), 40_000);
+    prompt.metadata!.queuedAt = 1_000;
+    state.messages.unshift(prompt);
+    const after = rows(state);
+    const fresh = rows({ ...state });
+    expect(fresh[fresh.findIndex(row => row.includes("resumed")) + 1]).toContain("1m 59s");
+    expect(after).toEqual(fresh);
+  });
+
+  test("a send inserted after a queued bubble can change the margin across hidden work", () => {
+    const state = chatState();
+    state.historyHasOlder = true;
+    state.historyStartIndex = 5;
+    const prompt = at(user("first"), 40_000);
+    prompt.metadata!.queuedAt = 1_000;
+    state.messages = [
+      prompt, reply("quiet", false, 40_000), at(wake("scan"), 50_000),
+      { role: "system", text: "✗ Daemon restarted", metadata: meta(50_000) },
+      at(user("next"), 900_000),
+    ];
+    rows(state);
+    state.messages.unshift(at(sent("progress"), 20_000));
+    expect(buildMessageLines(state, 100).lines).toEqual(buildMessageLines({ ...state }, 100).lines);
+  });
+
   test("history from before owner chat shows his turns and keeps automated ones out of the chat", () => {
     const state = chatState();
     state.messages.push(user("old question"), reply("old answer"), wake("old wake"), reply("old wake work"), user("new question"), reply("new answer", true), wake("w"), reply("quiet", false));

@@ -992,15 +992,6 @@ function withPendingErroredToolCalls(committed: Set<string>, pending: Message | 
   return ids;
 }
 
-/**
- * Whether rows after this message are independent of every message before it:
- * assistant metadata and segment images stop accumulating here, and a
- * following user message gets its top margin either way.
- */
-function isSegmentBoundary(message: Message): boolean {
-  return message.role !== "assistant" && isAssistantMetadataBoundary(message);
-}
-
 function firstChangedErroredToolCallMessage(
   messages: Message[],
   start: number,
@@ -1571,7 +1562,11 @@ export function buildMessageLines(
           if (index >= 0) lowestBelow = Math.min(lowestBelow, index);
         }
       }
-      while (boundary <= messageCount && (!isSegmentBoundary(messages[boundary - 1]) || (order !== null && !settled[boundary - 1]))) boundary++;
+      // A terminal notice ends the assistant segment. In Chat, a later
+      // send still reads back to the prompt for its duration, so when
+      // earlier messages changed keep rebuilding through that prompt.
+      const independentAfter = chatView && suffixStart > s ? isRealUserMessage : isAssistantMetadataBoundary;
+      while (boundary <= messageCount && (!independentAfter(messages[boundary - 1]) || (order !== null && !settled[boundary - 1]))) boundary++;
       const lastDirty = Math.max(-1, ...dirty.filter(index => index < messageCount));
       // A user message (or notification) right after the boundary shares the boundary's bottom margin, so it
       // reads the rows before it; those can still change, so it is rebuilt.
@@ -1647,9 +1642,16 @@ export function buildMessageLines(
       // page brought the same day in above), their first day row is wrong, so they are built too.
       if (!reusedSuffix || !chatView) break;
       const before = reusedSuffix.oldStart - startMessageIndex - 1;
+      // A hidden prompt can end a segment without emitting any rows.
+      // The first kept message still takes its margin from the visible
+      // row above it, which may have changed during a prepend.
+      const previous = reusedSuffix.cached;
+      const lastRow = previous.lineStarts[before + 1]! - 1;
       // When the rebuilt front is all quiet work, the first divider still lies in the kept rows.
-      if ((before >= 0 ? reusedSuffix.cached.dayStates[before] : null) === shownDay
-        && (shownDay !== null || reusedSuffix.cached.dayStartUnknown === dayStartUnknown)) break;
+      if (previous.lineAnchors[lastRow]?.segment === lineAnchors.at(-1)?.segment
+        && previous.lines[lastRow] === lines.at(-1)
+        && (before >= 0 ? previous.dayStates[before] : null) === shownDay
+        && (shownDay !== null || previous.dayStartUnknown === dayStartUnknown)) break;
       reusedSuffix = null;
       rebuildTo = messageCount;
       if (messageIndex >= rebuildTo) break;
