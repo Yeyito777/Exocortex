@@ -406,8 +406,9 @@ async function runTurn(
         const error = (params.error as Json | undefined) ?? {};
         if (params.willRetry === true) {
           retries += 1;
-          discardUnfinishedText(state);
+          const kept = discardUnfinishedText(state);
           callbacks.onRetry?.(retries, CODEX_STREAM_RETRIES, String(error.message ?? "Codex is retrying the request"), 0, { kind: "transient", sameTurn: true });
+          if (kept.length) callbacks.onBlocksUpdate?.(kept);
         } else {
           lastError = error;
         }

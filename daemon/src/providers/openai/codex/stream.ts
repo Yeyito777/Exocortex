@@ -57,8 +57,8 @@ export interface CodexStreamState {
   /** Item the streaming text/thinking block belongs to. */
   textItem: string | null;
   thinkingItem: string | null;
-  /** What each agentMessage/reasoning item streamed, to complete it from item/completed. */
-  streamed: Map<string, string>;
+  /** Text streamed so far, or null once the item finished or was abandoned. */
+  streamed: Map<string, string | null>;
   openToolUses: Set<string>;
   toolNames: Map<string, string>;
   /** Open or backgrounded calls that can outlive the request that started them. */
@@ -175,17 +175,29 @@ function flushPending(state: CodexStreamState): void {
   state.answerBoundary = undefined;
 }
 
+function retireTextItem(state: CodexStreamState, id: string): void {
+  // Release the text but remember the id against duplicate or late frames.
+  // Unidentified items share the empty key and cannot be deduplicated.
+  if (id) state.streamed.set(id, null);
+  else state.streamed.delete(id);
+}
+
 /**
- * The model stream dropped and Codex samples the request again: the item cut
- * off mid-stream comes back whole as a new item, so its partial text is not kept.
+ * Codex samples a dropped request again. Discard the item it cut off and
+ * return the confirmed text/summary blocks to restore after the retry reset.
  */
-export function discardUnfinishedText(state: CodexStreamState): void {
-  if (state.answerBoundary) return;
-  for (const itemId of [state.thinkingItem, state.textItem]) if (itemId !== null) state.streamed.delete(itemId);
-  state.pendingThinking = "";
-  state.pendingText = "";
-  state.thinkingItem = null;
-  state.textItem = null;
+export function discardUnfinishedText(state: CodexStreamState): ContentBlock[] {
+  const kept = state.blocks.filter(block => block.type === "text" || block.type === "thinking");
+  if (state.answerBoundary) {
+    kept.push({ type: "text", text: state.pendingText });
+  } else {
+    for (const itemId of [state.thinkingItem, state.textItem]) if (itemId !== null) retireTextItem(state, itemId);
+    state.pendingThinking = "";
+    state.pendingText = "";
+    state.thinkingItem = null;
+    state.textItem = null;
+  }
+  return kept;
 }
 
 function streamText(state: CodexStreamState, itemId: string, text: string): void {
@@ -213,7 +225,7 @@ function completeStreamed(state: CodexStreamState, itemId: string, full: string,
   const sent = state.streamed.get(itemId) ?? "";
   if (full.startsWith(sent)) stream(full.slice(sent.length));
   else if (!sent) stream(full);
-  state.streamed.delete(itemId);
+  retireTextItem(state, itemId);
 }
 
 function resumePoint(state: CodexStreamState): CodexAssistantProviderData {
@@ -435,6 +447,8 @@ function noteRequestOutput(state: CodexStreamState): void {
 function handleItemStarted(state: CodexStreamState, item: Json): void {
   const id = str(item.id) ?? "";
   if (item.type === "agentMessage" || item.type === "reasoning") {
+    // An explicit new start can reuse an id after a retry.
+    if (state.streamed.get(id) === null) state.streamed.delete(id);
     noteRequestOutput(state);
     state.callbacks.onActivity?.();
     return;
@@ -444,9 +458,9 @@ function handleItemStarted(state: CodexStreamState, item: Json): void {
     state.callbacks.onActivity?.();
     return;
   }
-  // A late start must not mark a tool already closed by its RPC as
-  // backgrounded and create a second result on item/completed.
-  if (item.type === "dynamicToolCall" && state.toolNames.has(id)) return;
+  // A late start must not mark a closed tool as backgrounded or split
+  // the answer now streaming when its result is repeated.
+  if (state.toolNames.has(id)) return;
   noteRequestOutput(state);
   if (item.type === "commandExecution" && item.source === "unifiedExecStartup") state.yieldableTools.set(id, "command");
   if (item.type === "dynamicToolCall") state.yieldableTools.set(id, "host");
@@ -456,6 +470,7 @@ function handleItemStarted(state: CodexStreamState, item: Json): void {
 
 function handleItemCompleted(state: CodexStreamState, item: Json): void {
   const id = str(item.id) ?? "";
+  if ((item.type === "agentMessage" || item.type === "reasoning") && state.streamed.get(id) === null) return;
   switch (item.type) {
     case "agentMessage":
       completeStreamed(state, id, str(item.text) ?? "", text => streamText(state, id, text));
@@ -532,6 +547,8 @@ function handleUsage(state: CodexStreamState, params: Json): void {
 /** Feed one app-server notification for this turn's thread into the turn. */
 export function pushCodexNotification(state: CodexStreamState, method: string, params: Json): void {
   if (state.done) return;
+  if (typeof params.itemId === "string" && state.streamed.get(params.itemId) === null
+      && (method === "item/agentMessage/delta" || method.startsWith("item/reasoning/"))) return;
   state.lastUpdateAt = state.now();
   switch (method) {
     case "item/agentMessage/delta":

@@ -179,7 +179,7 @@ describe("Codex turn translation", () => {
     pushCodexNotification(state, "item/completed", { item: { ...answer, text: "Built." } });
     pushCodexNotification(state, "thread/tokenUsage/updated", { tokenUsage: { last: { inputTokens: 120, outputTokens: 2 } } });
     if (end !== "still running") pushCodexNotification(state, "item/completed", { item: { ...command, exitCode: 0, aggregatedOutput: "ok" } });
-    discardUnfinishedText(state);
+    expect(discardUnfinishedText(state)).toEqual([{ type: "text", text: "Built." }]);
     const result = finishCodexTurn(state, "turn-1");
     expect(result.text).toBe("Built.");
     expect(result.transcriptMessages?.[0].content).toEqual([{ type: "text", text: "Built." }]);
@@ -587,10 +587,69 @@ describe("Codex turns on the app-server", () => {
       ["item/completed", { item: { type: "agentMessage", id: "m2", text: "The answer is forty-two." } }],
       ["turn/completed", { turn: { id: "turn-1", status: "completed" } }],
     ]);
-    const result = await runCodexTurn("conv-drop", [{ role: "user", content: "?" }], "gpt-6.2-astra", turnCallbacks([]), { tools: toolDefs, workingDirectory: cwd }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+    const updates: unknown[] = [];
+    const result = await runCodexTurn("conv-drop", [{ role: "user", content: "?" }], "gpt-6.2-astra", turnCallbacks([], {
+      onRetry: () => { updates.push("reset"); },
+      onBlocksUpdate: blocks => { updates.push(blocks); },
+    }), { tools: toolDefs, workingDirectory: cwd }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
     // What had finished before the drop stays.
+    expect(updates).toEqual(["reset", [{ type: "text", text: "Looking." }]]);
     expect(result.transcriptMessages?.map(message => message.content)).toEqual([[{ type: "text", text: "Looking." }, { type: "text", text: "The answer is forty-two." }]]);
     expect(result.text).toBe("Looking.\n\nThe answer is forty-two.");
+  });
+
+  test.each(["agentMessage", "reasoning"] as const)("late %s frames cannot bring an abandoned item back into a retry", async type => {
+    const delta = type === "agentMessage" ? "item/agentMessage/delta" : "item/reasoning/summaryTextDelta";
+    const complete = (id: string, value: string) => ({ item: type === "agentMessage" ? { type, id, text: value } : { type, id, summary: [value] } });
+    useScriptedServer([
+      [delta, { itemId: "old", delta: "Drop" }],
+      ["error", { willRetry: true, error: { message: "Reconnecting..." } }],
+      [delta, { itemId: "current", delta: "Ret" }],
+      [delta, { itemId: "old", delta: " me" }],
+      ["item/completed", complete("old", "Drop me")],
+      ["item/completed", complete("current", "Retry.")],
+      ["item/completed", complete("current", "Retry.")],
+      ["turn/completed", { turn: { id: "turn-1", status: "completed" } }],
+    ]);
+    const live: string[] = [];
+    const result = await runCodexTurn("conv-late-retry", [{ role: "user", content: "go" }], "gpt-6.3-astra", turnCallbacks([], {
+      onText: text => { live.push(text); }, onThinking: text => { live.push(text); }, onRetry: () => { live.length = 0; },
+    }), { tools: toolDefs, workingDirectory: cwd }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+    expect(live.join("")).toBe("Retry.");
+    expect(result[type === "agentMessage" ? "text" : "thinking"]).toBe("Retry.");
+    expect(result.blocks).toHaveLength(1);
+  });
+
+  test("a fresh start after a retry can reuse an id and unidentified items never suppress one another", async () => {
+    useScriptedServer([
+      ["item/agentMessage/delta", { itemId: "retry", delta: "Abandoned" }],
+      ["error", { willRetry: true, error: { message: "Reconnecting..." } }],
+      ["item/started", { item: { type: "agentMessage", id: "retry" } }],
+      ["item/completed", { item: { type: "agentMessage", id: "retry", text: "Fresh." } }],
+      ["item/completed", { item: { type: "agentMessage", text: "Next." } }],
+      ["item/completed", { item: { type: "agentMessage", text: "Done." } }],
+      ["turn/completed", { turn: { id: "turn-1", status: "completed" } }],
+    ]);
+    const result = await runCodexTurn("conv-reused-id", [{ role: "user", content: "go" }], "gpt-6.3-astra", turnCallbacks([]),
+      { tools: toolDefs, workingDirectory: cwd }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+    expect(result.text).toBe("Fresh.\n\nNext.\n\nDone.");
+  });
+
+  test("a repeated command start and result cannot open a second round in the middle of an answer", async () => {
+    const command = { type: "commandExecution", id: "c1", command: "build", source: "unifiedExecStartup" };
+    const done = { ...command, status: "completed", exitCode: 0 };
+    useScriptedServer([
+      ["item/started", { item: command }], ["item/completed", { item: done }],
+      ["item/agentMessage/delta", { itemId: "answer", delta: "Built" }],
+      ["item/started", { item: command }], ["item/completed", { item: done }],
+      ["item/completed", { item: { type: "agentMessage", id: "answer", text: "Built." } }],
+      ["turn/completed", { turn: { id: "turn-1", status: "completed" } }],
+    ]);
+    const rounds: ProviderRound[] = [];
+    const result = await runCodexTurn("conv-repeat-command", [{ role: "user", content: "go" }], "gpt-6.3-astra", turnCallbacks(rounds),
+      { tools: toolDefs, workingDirectory: cwd }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+    expect(rounds).toHaveLength(1);
+    expect(result.text).toBe("Built.");
   });
 
   for (const retry of [false, true]) {
