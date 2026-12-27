@@ -448,8 +448,17 @@ export class ViewCacheStore {
     const entries = this.entries!;
     while (entries.size > this.limits.maxEntries || (entries.size > 0 && this.bytes > this.limits.maxBytes)) {
       let oldest: string | null = null;
-      for (const [id, entry] of entries) if (oldest === null || entry.usedAt < entries.get(oldest)!.usedAt) oldest = id;
-      this.remove(oldest!);
+      let oldestPeek: string | null = null;
+      let opened = 0;
+      for (const [id, entry] of entries) {
+        if (oldest === null || entry.usedAt < entries.get(oldest)!.usedAt) oldest = id;
+        if (!entry.prefetchedOnly) opened++;
+        else if (oldestPeek === null || entry.usedAt < entries.get(oldestPeek)!.usedAt) oldestPeek = id;
+      }
+      // Give the latest selection its usual place in the LRU, but don't
+      // let older unclicked previews displace the chats kept current.
+      const olderPeeks = entries.size - opened > 1;
+      this.remove(opened <= WARM_SET && olderPeeks ? oldestPeek! : oldest!);
     }
   }
 }

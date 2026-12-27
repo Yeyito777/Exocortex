@@ -127,6 +127,35 @@ describe("on-disk view store", () => {
     expect(small.ids()).toEqual(["b"]);
   });
 
+  test("sidebar browsing evicts older previews before the twelve watched opens", async () => {
+    const dir = tempDir();
+    const limits = { maxEntries: 14, maxBytes: 1_000_000, maxEntryBytes: 100_000 };
+    const store = new ViewCacheStore(dir, limits);
+    const opened = Array.from({ length: 13 }, (_, i) => "open" + i);
+    opened.forEach((id, i) => store.put(view(id), 1_000 + i));
+    for (let i = 0; i < 10; i++) store.put(view("peek" + i), 2_000 + i, true);
+    // Ordinary LRU outside the working set. Both spare slots are usable.
+    expect(store.ids()).toEqual(["peek9", "peek8", ...opened.slice(1).reverse()]);
+    await store.flush();
+    const restarted = new ViewCacheStore(dir, limits);
+    restarted.put(view("next"), 3_000, true);
+    expect(restarted.ids()).toEqual(["next", "peek9", ...opened.slice(1).reverse()]);
+    // An old on-screen fetch can still lose to every existing copy.
+    expect(restarted.put(view("old"), 1, true)).toBe(false);
+    await restarted.flush();
+  });
+
+  test("a full cache keeps the newest selection even when only one preview fits", async () => {
+    const store = new ViewCacheStore(tempDir(), { maxEntries: 2, maxBytes: 1_000_000, maxEntryBytes: 100_000 });
+    store.put(view("old"), 1);
+    store.put(view("read"), 2);
+    store.put(view("first"), 3, true);
+    expect(store.ids()).toEqual(["first", "read"]);
+    store.put(view("second"), 4, true);
+    expect(store.ids()).toEqual(["second", "read"]);
+    await store.flush();
+  });
+
   test("drops damaged files, leftovers and duplicates instead of trusting them", async () => {
     const dir = tempDir();
     writeFileSync(join(dir, "bad@e.1@f.json"), "{not json");
