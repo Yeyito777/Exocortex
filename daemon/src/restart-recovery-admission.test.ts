@@ -11,6 +11,7 @@ import * as convStore from "./conversations";
 import * as persistence from "./persistence";
 import { beginDaemonShutdown, resetDaemonShutdownModeForTest } from "./daemon-lifecycle";
 import * as orchestrator from "./orchestrator";
+import * as workspaces from "./workspace-service";
 import * as claude from "./providers/anthropic/session";
 import * as fs from "fs";
 import * as files from "node:fs/promises";
@@ -122,6 +123,69 @@ test.each([false, true])("Stop retracts an already prepared replay (shutdown wai
     for (const id of [child, parent, other]) convStore.remove(id);
   }
 });
+
+test.each(["loading", "refused", "Stop before restart", "Stop while loading", "Stop after refusal", "crash"])(
+  "a stored first prompt remains replayable during workspace preparation (%s)", async mode => {
+    const id = convStore.generateId(), startedAt = Date.now();
+    const replies: string[] = [];
+    const server = {
+      broadcast() {}, subscribe() {}, sendToSubscribers() {},
+      sendTo(_client: unknown, event: { type: string }) { replies.push(event.type); },
+    } as never;
+    const handle = createHandler(server);
+    const loading = Promise.withResolvers<void>(), ready = Promise.withResolvers<string>();
+    const workspace = spyOn(workspaces, "readyConversationWorkspace").mockImplementationOnce(() => {
+      loading.resolve();
+      return ready.promise;
+    });
+    const credentials = spyOn(auth, "hasConfiguredCredentials").mockReturnValue(false).mockReturnValueOnce(true);
+    const stop = (expectedStartedAt: number) => handle({} as never, { type: "abort", convId: id, reason: "user", expectedStartedAt });
+    setRestartRecoverableJobsListener(journalLiveTurns);
+    const created = handle({} as never, {
+      type: "new_conversation", convId: id, provider: "openai", model: "gpt-6.1-sol", title: "chat",
+      initialMessage: { text: "first", startedAt },
+    });
+    try {
+      await Promise.race([loading.promise, created]);
+      expect(replies).toContain("conversation_created");
+      const turnId = convStore.getStreamTurnId(id);
+      expect(turnId).toBeDefined();
+      expect(convStore.getActiveJob(id)).toBeUndefined();
+      if (mode === "crash") {
+        await diskSettled(liveTurnsPath());
+        expect(takeLiveTurnsLeftByUncleanExit()).toEqual([id]);
+        expect(readInterruptedTurns().get(id)?.turnId).toBe(turnId);
+        return;
+      }
+      if (mode === "Stop before restart") await stop(startedAt);
+      beginDaemonShutdown("restart");
+      if (mode !== "refused") {
+        await prepareCatchableShutdownForReplay(0);
+        expect(readInterruptedStreamIds()).toEqual(mode === "Stop before restart" ? [] : [id]);
+      }
+      if (mode === "Stop while loading") await stop(startedAt);
+      ready.resolve("/work");
+      await created;
+      if (mode === "Stop after refusal") await stop(startedAt);
+      else await stop(startedAt - 1);
+      const expected = mode.startsWith("Stop") ? [] : [id];
+      expect((await prepareCatchableShutdownForReplay(0)).convIds).toEqual(expected);
+      if (expected.length) expect(readInterruptedTurns().get(id)?.turnId).toBe(turnId);
+    } finally {
+      beginDaemonShutdown("restart");
+      ready.resolve("/work");
+      await created;
+      await handle({} as never, { type: "abort", convId: id, expectedTurnId: readInterruptedTurns().get(id)?.turnId });
+      setRestartRecoverableJobsListener(null);
+      workspace.mockRestore();
+      credentials.mockRestore();
+      await handle.stop();
+      resetDaemonShutdownModeForTest();
+      clearInterruptedStreamIds();
+      if (convStore.hasConversation(id)) convStore.remove(id);
+    }
+  },
+);
 
 test("a stale Stop never cancels a new cold admission, even if both prompts share a timestamp", async () => {
   const id = crypto.randomUUID();

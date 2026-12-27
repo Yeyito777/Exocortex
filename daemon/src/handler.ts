@@ -112,7 +112,7 @@ import {
 } from "./subagent-notifications";
 import { beginDaemonShutdown, getDaemonShutdownMode } from "./daemon-lifecycle";
 import { deliveryEpoch, directSendStored, noteDirectSendStored, runDirectSendOnce } from "./direct-send";
-import { acceptStreamStop, cancelDeferredTaskReplays, holdFirstPromptForRestart, prepareCatchableShutdownForReplay } from "./restart-recovery";
+import { acceptStreamStop, cancelDeferredTaskReplays, holdFirstPromptForRestart, prepareCatchableShutdownForReplay, trackFirstPromptAdmission } from "./restart-recovery";
 import { liveTurnsPath, PREPARE_RESTART_MAX_SETTLE_MS, writeActiveGoalRestartMarker } from "./restart-markers";
 import { buildBackgroundTaskNotificationText } from "./background-task-notifications";
 import { configureChronoService, cancelDeferredChronoSleep, hasPendingDeferredChronoSleep, queuedWakeBeforeWithdrawal } from "./chrono-service";
@@ -3082,7 +3082,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           const shutdown = getDaemonShutdownMode();
           if (!stopped && shutdown === "restart") {
             try {
-              holdFirstPromptForRestart(id);
+              holdFirstPromptForRestart(id, initialMessage.startedAt);
             } catch (error) {
               convStore.clearStreamHandoff(id);
               // Rejecting the creation now would give the client another copy.
@@ -3168,6 +3168,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             buildOrchestrationCallbacks(id),
             { subagentMaxDepth: null },
           );
+          trackFirstPromptAdmission(id, initialMessage.startedAt, turn);
           maybeStartAutoTitleGeneration(id);
           await turn;
         }

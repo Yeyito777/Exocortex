@@ -74,33 +74,43 @@ export interface PrepareShutdownReplayResult {
  */
 const SHUTDOWN_SETTLE_POLL_MS = 10;
 
+interface ReplaySource {
+  notificationId?: string;
+  /** A local Stop may name a newly saved prompt before learning its turn id. */
+  firstPromptStartedAt?: number;
+  adopted?: ReturnType<typeof getClaudeCodeSession>;
+}
+
 /**
  * Conversations this daemon is to replay whose turn has not begun: a big one
  * takes seconds to load. Stopped again before that, it leaves them to the next.
  */
-const notReplayedYet = new Map<string, {
+const notReplayedYet = new Map<string, ReplaySource & {
   turnId?: string;
   handoff?: symbol;
-  notificationId?: string;
-  savedFirstPrompt?: boolean;
-  adopted?: ReturnType<typeof getClaudeCodeSession>;
 }>();
 
 /** A first prompt committed after restart preparation began. Keep its
  * reservation so a late Stop still identifies it by timestamp or turn id. */
-export function holdFirstPromptForRestart(id: string): void {
+export function holdFirstPromptForRestart(id: string, startedAt: number): void {
   const turnId = convStore.getStreamTurnId(id);
   const turns = preparedTurns();
   turns.set(id, { turnId });
   writeInterruptedTurns(turns);
-  notReplayedYet.set(id, { turnId, handoff: convStore.getStreamHandoffToken(id), savedFirstPrompt: true });
+  notReplayedYet.set(id, { turnId, handoff: convStore.getStreamHandoffToken(id), firstPromptStartedAt: startedAt });
 }
 
-function trackReplay<T extends AssistantTurnOutcome>(
-  convId: string, turn: Promise<T>, adopted: ReturnType<typeof getClaudeCodeSession>, notificationId?: string,
-): Promise<T> {
+/** Creation already committed the prompt. Until its workspace is ready it
+ * needs the same journal and shutdown coverage as a cold startup replay. */
+export function trackFirstPromptAdmission(id: string, startedAt: number, turn: Promise<AssistantTurnOutcome>): void {
+  if (!convStore.isStreamHandoffActive(id)) return;
+  trackReplay(id, turn, { firstPromptStartedAt: startedAt });
+  journalReplayHandoffs([id]);
+}
+
+function trackReplay<T extends AssistantTurnOutcome>(convId: string, turn: Promise<T>, source: ReplaySource): Promise<T> {
   // The orchestrator reserves the handoff synchronously before loading.
-  const pending = { turnId: convStore.getStreamTurnId(convId), handoff: convStore.getStreamHandoffToken(convId), adopted, notificationId };
+  const pending = { turnId: convStore.getStreamTurnId(convId), handoff: convStore.getStreamHandoffToken(convId), ...source };
   notReplayedYet.set(convId, pending);
   const forget = () => {
     if (notReplayedYet.get(convId) === pending) notReplayedYet.delete(convId);
@@ -158,7 +168,9 @@ export function acceptStreamStop(cmd: AbortCommand): boolean {
   const loading = notReplayedYet.get(id);
   const restarting = getDaemonShutdownMode() === "restart";
   // A replay refused by shutdown can already have released its reservation.
-  const current = convStore.getStreamTurnId(id) ?? (restarting && !loading?.handoff ? loading?.turnId : undefined);
+  const active = convStore.getStreamTurnId(id);
+  const refused = restarting && !active && !loading?.handoff ? loading : undefined;
+  const current = active ?? refused?.turnId;
   // A failed startup can release waiting Stops without having consumed the
   // marker. Consult it only for an idle, explicitly named turn or at shutdown.
   const checkMarker = restarting || (!current && cmd.expectedTurnId !== undefined);
@@ -170,7 +182,7 @@ export function acceptStreamStop(cmd: AbortCommand): boolean {
   if (cmd.expectedTurnId !== undefined) {
     if (target !== cmd.expectedTurnId) return false;
   } else if (cmd.expectedStartedAt !== undefined
-      && cmd.expectedStartedAt !== (convStore.getStreamingStartedAt(id) ?? convStore.getHandoffStartedAt(id))) {
+      && cmd.expectedStartedAt !== (convStore.getStreamingStartedAt(id) ?? convStore.getHandoffStartedAt(id) ?? refused?.firstPromptStartedAt)) {
     return false;
   }
   if (cmd.reason === "daemon-restart") return true;
@@ -198,9 +210,9 @@ function sleep(ms: number): Promise<void> {
 
 /** Cancel every daemon-owned source of autonomous work on a later startup. */
 export function clearRestartRecoveryForStop(): number {
-  // Unlike a replay still loading, these have no orchestrator to release them.
+  // A saved first prompt may have no orchestrator left to release it.
   for (const [id, pending] of notReplayedYet) {
-    if (!pending.savedFirstPrompt) continue;
+    if (pending.firstPromptStartedAt === undefined) continue;
     if (pending.handoff === convStore.getStreamHandoffToken(id)) convStore.clearStreamHandoff(id);
     notReplayedYet.delete(id);
   }
@@ -590,7 +602,7 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
               },
             },
           );
-      void trackReplay(convId, turn, adopted, pendingNotification.id).then((outcome) => {
+      void trackReplay(convId, turn, { adopted, notificationId: pendingNotification.id }).then((outcome) => {
         // The running record may still be the only copy of the task prompt.
         // Settling it as failed would leave an empty conversation to replay.
         if (!committed || outcome.shutdownRefused || outcome.retryableAdmission || !canFinishSubagentAdmission(convId, pendingNotification.id)) return;
@@ -627,7 +639,7 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
       Date.now(),
       callbacks,
       { resumesInterruptedRun: true, replayTurnId },
-    ), adopted).then((outcome) => {
+    ), { adopted }).then((outcome) => {
       if (outcome.ok) {
         log("info", `restart-recovery: replay completed for ${convId}`);
       } else {
