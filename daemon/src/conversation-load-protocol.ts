@@ -44,15 +44,19 @@ export interface ConversationInstructionsRead {
 /** Small questions, most about a chat's stored prompts, answered by the store's method of that name. */
 export type StoreQuestion = "hasMessageMetadata" | "hasUserTask" | "completedTaskReply" | "unsplitConversations" | "unfinishedCopies" | "findChatMessage" | "findImage";
 
-export type ConversationLoadRequest =
-  | { type: "ask"; requestId: number; question: StoreQuestion; args: unknown[]; path: string }
-  | { type: "instructions"; requestId: number; id: string; path: string }
-  | { type: "load"; requestId: number; id: string; full: boolean; short: boolean; path: string; readAhead: Int32Array }
-  | { type: "prefetch"; requestId: number; id: string; path: string; readAhead: Int32Array }
-  | { type: "tools"; requestId: number; id: string; toolCallIds?: readonly string[]; path: string; readAhead: Int32Array }
-  | { type: "hash"; requestId: number; window: NonNullable<ConversationLoadResult["window"]>; path: string;
+export type ConversationRead = { path: string } & (
+  | { type: "ask"; question: StoreQuestion; args: unknown[] }
+  | { type: "instructions"; id: string }
+  | { type: "load"; id: string; full: boolean; short: boolean }
+  | { type: "prefetch"; id: string }
+  | { type: "tools"; id: string; toolCallIds?: readonly string[] }
+  | { type: "hash"; window: NonNullable<ConversationLoadResult["window"]>;
       /** Tail messages from `from` on, or all of them. */
       tail: StoredMessage[]; from?: ArchiveHashCursor }
+);
+
+export type ConversationLoadRequest =
+  | (ConversationRead & { requestId: number; readAhead: Int32Array })
   /** A piece of a load's rows was taken: send another. */
   | { type: "more"; requestId: number }
   | { type: "release"; handle: string };

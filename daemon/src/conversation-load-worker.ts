@@ -50,9 +50,9 @@ const PIECE_ROWS = 64;
 const PIECES_AHEAD = 8;
 const deliveries = new Map<number, { ahead: number; more?: () => void }>();
 
-function urgentStore(path: string) {
+function urgentStore({ path, readAhead }: { path: string; readAhead: Int32Array }) {
   let store = urgentStores.get(path);
-  if (!store) { store = new SqliteConversationStore({ path, readonly: true }); urgentStores.set(path, store); }
+  if (!store) { store = new SqliteConversationStore({ path, readonly: true, readAhead }); urgentStores.set(path, store); }
   return store;
 }
 function takeStore({ path, readAhead }: JobRequest) {
@@ -226,12 +226,12 @@ globalThis.onmessage = (event: MessageEvent<ConversationLoadRequest>) => {
     return;
   }
   if (request.type === "instructions") {
-    try { send({ requestId: request.requestId, instructions: urgentStore(request.path).loadSystemInstructions(request.id) }); }
+    try { send({ requestId: request.requestId, instructions: urgentStore(request).loadSystemInstructions(request.id) }); }
     catch (error) { fail(request.requestId, error); }
     return;
   }
   if (request.type === "ask") {
-    try { send({ requestId: request.requestId, answer: (urgentStore(request.path)[request.question] as (...args: unknown[]) => unknown)(...request.args) }); }
+    try { send({ requestId: request.requestId, answer: (urgentStore(request)[request.question] as (...args: unknown[]) => unknown)(...request.args) }); }
     catch (error) { fail(request.requestId, error); }
     return;
   }
@@ -245,7 +245,7 @@ globalThis.onmessage = (event: MessageEvent<ConversationLoadRequest>) => {
       prefixes.set(request.window.handle,prefix);
     }
     if (!prefix) {
-      const restored = urgentStore(request.path).loadPrefixHash(request.window.conversationId, request.window.prefixSequence);
+      const restored = urgentStore(request).loadPrefixHash(request.window.conversationId, request.window.prefixSequence);
       if (restored.historyCount !== request.window.prefixHistoryCount
           || digest(restored.hash) !== request.window.prefixHash) {
         throw new Error("Archived prefix changed while restoring its hash state");

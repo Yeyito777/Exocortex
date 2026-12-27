@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { CONTEXT_COMPACTION_FINISHED_KIND, LEGACY_CALL_STATUS_KIND, createConversation, historyPrefixHash, summarizeConversation, type MessageMetadata, type StoredMessage } from "./messages";
 import { SqliteConversationStore, sqliteConversationStoreIsCurrent } from "./sqlite-conversation-store";
 import { openEmptyTestStore } from "./sqlite-store-test-helper";
+import { RowPages } from "./chat-read-ahead";
 import { clonedConversationValue } from "./conversation-clone";
 import { collectToolOutputs } from "./display";
 import { buildConversationApiContext } from "./context-compaction";
@@ -58,6 +59,39 @@ test("startup reads the live conversation list once for summaries, counts, and u
   } finally { queries.mockRestore(); }
   expect(store.loadUnreadConversationIds()).toEqual(["two", "one"]);
   store.close();
+});
+
+test.skipIf(process.platform !== "linux")("cold receipt hints follow the exact prompt scan and never supply an answer", () => {
+  const path = pathFor("prompt-hints").path;
+  const writer = openEmptyTestStore({ path });
+  const chat = createConversation("receipts", "openai", "gpt-5.6-sol", 0);
+  for (let i = 0; i < 1200; i++) chat.messages.push({
+    role: i % 2 ? "assistant" : "user", content: String(i),
+    metadata: { model: chat.model, tokens: 0, startedAt: i, endedAt: null },
+  });
+  writer.save(chat);
+  writer.close();
+  const store = new SqliteConversationStore({ path, readonly: true, readAhead: true });
+  let elapsed = 0, step = 0;
+  const clock = spyOn(performance, "now").mockImplementation(() => elapsed += step);
+  const ask = spyOn(RowPages.prototype, "askPrompts");
+  const has = (startedAt: number) => store.hasMessageMetadata(chat.id, { startedAt });
+  try {
+    expect(has(601)).toBe(false); // Warm scan, and an assistant is not a receipt.
+    step = 2;
+    expect(has(1198)).toBe(true);
+    expect(has(64)).toBe(true);
+    expect(ask).not.toHaveBeenCalled();
+    expect(has(354)).toBe(true);
+    expect(ask.mock.calls.map(([, keys]) => [keys[0]![1], keys.at(-1)![1]])).toEqual([[96, 350], [352, 606]]);
+    ask.mockImplementation(() => { throw new Error("file was replaced"); });
+    expect(store.hasUserTask(chat.id, 600, "600")).toBe(true);
+    expect(has(601)).toBe(false);
+  } finally {
+    ask.mockRestore();
+    clock.mockRestore();
+    store.close();
+  }
 });
 
 test("a queue change preserves the identical prefix and atomically replaces the remaining positions", () => {

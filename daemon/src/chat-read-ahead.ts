@@ -81,6 +81,46 @@ export class RowPages {
     return asked;
   }
 
+  /** Follow only the branches containing prompts. Stop at the leaves:
+   * walking overflow for every assistant reply in between costs more
+   * than the query. Return the bytes left for the rest of this scan. */
+  askPrompts(root: number, keys: Key[], budget: number): number {
+    const id = Buffer.from(keys[0]![0]);
+    let level = new Map([[root, keys]]);
+    // Cluster nearby leaves when prompts are frequent. Leave gaps alone
+    // for sparse prompts or when the pages are out of sequence on disk.
+    const sparse = keys.at(-1)![1]! - keys[0]![1]! > 16 * keys.length;
+    const gap = sparse ? 1 : 192 * 1024 / this.size;
+    for (let depth = 0; level.size && depth < MAX_DEPTH; depth++) {
+      const below = new Map<number, Key[]>();
+      for (const [number, rows] of level) {
+        if (!this.file.read(number, this.page)) continue;
+        if (this.page[0] === LEAF_INDEX_PAGE) return budget;
+        for (const key of rows) {
+          const children: number[] = [];
+          this.visit(id, key, key, children);
+          // A single key descends one branch unless it is already here.
+          const child = children[0];
+          if (!child) continue;
+          const bucket = below.get(child);
+          if (bucket) bucket.push(key); else below.set(child, [key]);
+        }
+      }
+      const pages = [...below.keys()];
+      for (let i = 0; i < pages.length;) {
+        const first = pages[i++]!;
+        while (i < pages.length && pages[i]! > pages[i - 1]! && pages[i]! - pages[i - 1]! <= gap) i++;
+        const count = Math.min(Math.floor(budget / this.size), pages[i - 1]! - first + 1);
+        if (!count) return 0;
+        this.file.ask(first, count);
+        budget -= count * this.size;
+        if (!budget) return 0;
+      }
+      level = below;
+    }
+    return budget;
+  }
+
   /** A covering index of chat ids and numbers. The count needs no
    * overflow, so stop at the first leaf instead of decoding every key. */
   askIndex(root: number, from: Key, to: Key): void {
@@ -359,6 +399,26 @@ export class ChatReadAhead {
     private readonly slot?: Int32Array,
     private readonly laneFull?: () => boolean,
   ) {}
+
+  /** Follow an exact lookup's forward cursor, one batch ahead. */
+  promptScan(id: string, before: number): ((sequence: number) => void) | undefined {
+    if (process.platform !== "linux" || before <= 2 * STEP_ROWS) return;
+    let through = 0, budget = 128 * 1024 * 1024;
+    return sequence => {
+      if (sequence < through) return;
+      through = Infinity;
+      try {
+        const rows = this.db.query<{ sequence: number }, [string, number, number]>(`
+          SELECT sequence FROM messages INDEXED BY messages_page_idx
+          WHERE conversation_id=? AND is_real_user=1 AND sequence>? AND sequence<? ORDER BY sequence LIMIT 128
+        `).all(id, sequence, before);
+        if (!rows.length) return;
+        this.open();
+        budget = this.pages!.askPrompts(this.roots[0]!, rows.map(row => [id, row.sequence]), budget);
+        if (budget && rows.length === 128) through = rows.at(-1)!.sequence;
+      } catch { /* File replaced or unavailable. Only the SQLite cursor gives the answer. */ }
+    };
+  }
 
   /** Short loads still count the replay rows and the users before the prompt. */
   countBefore(id: string, sequence: number, kind: "replay" | "user"): void {

@@ -2459,6 +2459,24 @@ export class SqliteConversationStore implements ConversationRepository {
       if (count < recent || !before) return null;
     }
     const source = "FROM messages m INDEXED BY messages_page_idx WHERE conversation_id=? AND is_real_user=1 AND sequence<?";
+    let advance = this.ahead?.promptScan(id, before);
+    if (advance) {
+      const start = performance.now();
+      let seen = 0, last = null;
+      for (const row of this.iterateRows<{ sequence: number; found: number | null }, SQLQueryBindings[]>(`
+        SELECT sequence, CASE WHEN ${match} THEN 1 END AS found ${source} ORDER BY sequence
+      `, ...params, id, before)) {
+        if (row.found) {
+          if (order !== "last") return row.sequence;
+          last = row.sequence;
+        }
+        // Keep a warm scan entirely in SQLite. On cold scans give early
+        // matches 48 prompts before fetching a whole batch of leaves.
+        if (++seen === 8 && performance.now() - start < 1) { advance = undefined; break; }
+        if (seen >= 48) advance(row.sequence);
+      }
+      if (advance) return last;
+    }
     if (order === "last") {
       return this.db.query<{ sequence: number | null }, SQLQueryBindings[]>(`
         SELECT max(CASE WHEN ${match} THEN sequence END) AS sequence ${source}

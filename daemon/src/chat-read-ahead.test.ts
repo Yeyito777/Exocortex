@@ -101,6 +101,28 @@ for (const [kind, count, length] of [["leaf", 1_000, 120], ["overflow", 128, 1_8
   }));
 }
 
+test("prompt hints skip distant leaves and charge only the remaining budget", () => withDatabase((db, path) => {
+  db.run(`WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i<3999)
+    INSERT INTO messages SELECT 'chat', i, zeroblob(100) FROM seq`);
+  db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+  const bytes = readFileSync(path), root = rootOf(db);
+  const keys = Array.from({ length: 15 }, (_, i) => ["chat", 250 * i] as const);
+  const { file, pages } = recorded(bytes);
+  const budget = SIZE * 100;
+  const remaining = new RowPages(file, SIZE).askPrompts(root, keys, budget);
+  expect(remaining).toBe(budget - pages.size * SIZE);
+  const leaves = db.query<{ pageno: number }, []>("SELECT pageno FROM dbstat WHERE name='messages' AND pagetype='leaf'").all();
+  expect(leaves.filter(row => pages.has(row.pageno))).toHaveLength(keys.length);
+  for (const key of keys) {
+    const point = recorded(bytes);
+    new RowPages(point.file, SIZE).ask(root, key, key);
+    expect(leaves.some(row => pages.has(row.pageno) && point.pages.has(row.pageno))).toBe(true);
+  }
+  const limited = recorded(bytes);
+  expect(new RowPages(limited.file, SIZE).askPrompts(root, keys, SIZE * 3)).toBe(0);
+  expect(limited.pages.size).toBe(3);
+}));
+
 test("a short load asks only for the index ranges counted before its prompt", () => withDatabase((db, path, dir) => {
   db.run("CREATE TABLE flags (id TEXT, sequence INTEGER, user INTEGER, replay INTEGER)");
   db.run("CREATE INDEX messages_page_idx ON flags(id,user,sequence)");
