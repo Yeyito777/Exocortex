@@ -305,7 +305,7 @@ interface AssistantTurnOptions {
   onUserMessageCommitted?: () => void;
 }
 
-export type SubagentTurnPolicy = Pick<AssistantTurnOptions, "expectedLastUser" | "subagentMaxDepth" | "subagentNotificationId" | "directSendId" | "queueEntryId" | "automation" | "replyAwaited" | "replayTurnId" | "resumesInterruptedRun" | "resumedRunChargesGap" | "resumesChronoSleepId" | "onUserMessageCommitted">;
+export type SubagentTurnPolicy = Pick<AssistantTurnOptions, "expectedLastUser" | "subagentMaxDepth" | "subagentNotificationId" | "directSendId" | "queueEntryId" | "replyTo" | "automation" | "replyAwaited" | "replayTurnId" | "resumesInterruptedRun" | "resumedRunChargesGap" | "resumesChronoSleepId" | "onUserMessageCommitted">;
 
 export async function orchestrateSendMessage(
   server: DaemonServer,
@@ -567,15 +567,15 @@ async function orchestrateAssistantTurn(
   }
 }
 
-/** The chat message with this id, looked for among all stored when the one in memory begin at a recent prompt and do not have it. */
-async function findOlderChatTarget(conv: Conversation, id: string | undefined): Promise<ChatTarget | null> {
+/** null means no older match, undefined means we could not check. */
+async function findOlderChatTarget(conv: Conversation, id: string | undefined): Promise<ChatTarget | null | undefined> {
   if (!id || !isRecentPart(conv.messages) || findChatTarget(conv.messages, id)) return null;
   try {
     const message = await convStore.askOffThread("findChatMessage", conv.id, id);
     return message ? findChatTarget([message], id) : null;
   } catch (error) {
     log("warn", `orchestrator: could not look up chat message ${id} of ${conv.id}: ${error instanceof Error ? error.message : error}`);
-    return null;
+    return undefined;
   }
 }
 
@@ -849,6 +849,19 @@ async function orchestrateAdmittedAssistantTurn(
   let admittedReplyTo = options.replyTo;
   let admittedQueuedAt: number | undefined;
   if (userMessage) {
+    // Resolve a reply before interrupting a sleep or appending notices.
+    // A missing target is allowed, a failed read cannot authorize dropping
+    // the quote. Queue edits preserve the reply ID.
+    const targetId = options.queueEntryId ? convStore.getQueuedMessageById(options.queueEntryId)?.replyTo : admittedReplyTo;
+    let olderTarget: ChatTarget | null | undefined = null;
+    if (targetId && !automation && isRecentPart(conv.messages) && qualifiesForOwnerChat(convId, conv)) {
+      olderTarget = await findOlderChatTarget(conv, targetId);
+      if (handoffLost()) return refuse("Turn handoff cancelled.");
+      if (olderTarget === undefined) {
+        const error = refuse("Message not sent. Could not load the message you are replying to.");
+        return options.queueEntryId ? { ...error, retryableAdmission: true } : error;
+      }
+    }
     // Waking a suspended turn appends a tool result before its next prompt.
     // Settle edits first and reserve this input from that first side effect
     // through preparation. Ordinary prompts stay editable until their save.
@@ -903,7 +916,6 @@ async function orchestrateAdmittedAssistantTurn(
         const cancelledAfterNotice = handoffCancelled();
         if (cancelledAfterNotice) return cancelledAfterNotice;
       }
-      const olderTarget = await findOlderChatTarget(conv, options.queueEntryId ? convStore.getQueuedMessageById(options.queueEntryId)?.replyTo : admittedReplyTo);
       // An edit can race the archive reads. Admit only the version the
       // writer accepted, including the original when the edit was refused.
       if (options.queueEntryId) {
@@ -1105,29 +1117,45 @@ async function orchestrateAdmittedAssistantTurn(
   const offeredQueueEntries = new Map<string, QueuedMessage>();
   /** What queued replies name from before the messages in memory. An entry is offered once that is looked up. */
   const olderTargets = new Map<string, ChatTarget | null>();
-  const lookedUp = new Set<string>();
+  const ownerChat = qualifiesForOwnerChat(convId, conv);
+  const lookingUp = new Map<string, Promise<ChatTarget | null | undefined>>();
   const inputListeners = new Set<() => void>();
-  const targetKnown = ({ replyTo }: QueuedMessage): boolean => {
-    if (!replyTo || olderTargets.has(replyTo) || !isRecentPart(liveConv.messages) || findChatTarget(transcriptSoFar(), replyTo)) return true;
-    if (lookedUp.has(replyTo)) return false;
-    lookedUp.add(replyTo);
-    void findOlderChatTarget(liveConv, replyTo).then(target => {
-      olderTargets.set(replyTo, target);
-      for (const listener of inputListeners) listener();
+  const lookupNeeded = ({ replyTo, automation }: QueuedMessage) => {
+    if (!replyTo || automation || !ownerChat || olderTargets.has(replyTo) || !isRecentPart(liveConv.messages)) return;
+    if (!findChatTarget(transcriptSoFar(), replyTo)) return replyTo;
+  };
+  const lookup = (id: string) => {
+    const existing = lookingUp.get(id);
+    if (existing) return existing;
+    const read = findOlderChatTarget(liveConv, id).then(target => {
+      lookingUp.delete(id);
+      if (target !== undefined) olderTargets.set(id, target);
+      return target;
     });
-    return false;
+    lookingUp.set(id, read);
+    return read;
   };
   const queuedInput: QueuedInputSource = {
     pending() {
-      return convStore.getQueuedMessages(convId, { forDelivery: true })
-        .filter(entry => !convStore.waitsForTurnEnd(entry) && targetKnown(entry))
-        .map((entry) => {
-          offeredQueueEntries.set(entry.id, entry);
-          const text = ownerChatPrompt(convId, liveConv, entry.text, entry.automation, entry.id, {
-            id: entry.replyTo, messages: () => transcriptSoFar(), older: olderTargets.get(entry.replyTo ?? ""),
-          }).text;
-          return { id: entry.id, timing: inputTiming(entry), text, ...(entry.images ? { images: entry.images } : {}) };
-        });
+      // A later prompt cannot overtake an unresolved reply. Wake the
+      // provider on a definite answer, never spin on a read failure.
+      const pending: QueuedInput[] = [];
+      for (const entry of convStore.getQueuedMessages(convId, { forDelivery: true })) {
+        if (convStore.waitsForTurnEnd(entry)) continue;
+        const id = lookupNeeded(entry);
+        if (id) {
+          if (!lookingUp.has(id)) void lookup(id).then(target => {
+            if (target !== undefined) for (const listener of inputListeners) listener();
+          });
+          break;
+        }
+        offeredQueueEntries.set(entry.id, entry);
+        const text = ownerChatPrompt(convId, liveConv, entry.text, entry.automation, entry.id, {
+          id: entry.replyTo, messages: () => transcriptSoFar(), older: olderTargets.get(entry.replyTo ?? ""),
+        }).text;
+        pending.push({ id: entry.id, timing: inputTiming(entry), text, ...(entry.images ? { images: entry.images } : {}) });
+      }
+      return pending;
     },
     subscribe(listener, offers) {
       const unsubscribe = convStore.observeQueuedMessages(listener, convId, offers);
@@ -1415,7 +1443,6 @@ async function orchestrateAdmittedAssistantTurn(
   // chronological order in both live snapshots and persisted history.
   const transcriptMarkers: TranscriptMarker[] = [];
 
-  const ownerChat = qualifiesForOwnerChat(convId, conv);
   const toolContext: ToolExecutionContext = {
     goalAtTurnStart,
     provider: conv.provider,
@@ -2301,7 +2328,6 @@ async function orchestrateAdmittedAssistantTurn(
         },
       };
 
-      hadNextTurnInjections = true;
       const apiMsgs: import("./messages").ApiMessage[] = [];
       const injectedStored: StoredMessage[] = [];
       // Multiple queued prompts can be accepted in one drain. Build each rewind
@@ -2325,8 +2351,12 @@ async function orchestrateAdmittedAssistantTurn(
           checkpointTranscript,
           checkpointContextTokens,
         );
+        // A provider receipt records the exact input it already took.
+        // For a new batch, leave the queue intact until every reply is known.
+        const targetId = lookupNeeded(qm);
+        if (targetId && (await lookup(targetId)) === undefined && !taken) return [];
         const prompt = ownerChatPrompt(convId, liveConv, qm.text, qm.automation, qm.id, {
-          id: qm.replyTo, messages: () => transcriptSoFar(), older: olderTargets.get(qm.replyTo ?? "") ?? await findOlderChatTarget(liveConv, qm.replyTo),
+          id: qm.replyTo, messages: () => transcriptSoFar(), older: olderTargets.get(qm.replyTo ?? ""),
         });
         const storedUser = createStoredUserMessage(prompt.text, conv.model, injectedStartedAt, qm.images, {
           subagentNotificationId: qm.subagentNotificationId,
@@ -2369,6 +2399,7 @@ async function orchestrateAdmittedAssistantTurn(
         throw error;
       }
       claim.stored = true;
+      hadNextTurnInjections = true;
       // The footer above a human prompt is final: abort metadata stamps only
       // what follows it. The work timer runs on; the prompt arrived mid-turn.
       if (latestHuman) {

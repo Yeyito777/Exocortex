@@ -8,7 +8,7 @@ import * as convStore from "./conversations";
 import * as persistence from "./persistence";
 import { prepareBtwRun } from "./btw/runner";
 import { archivedUserCount, isRecentPart, storedMessageCount } from "./conversation-window";
-import { loadConversationOffThread } from "./conversation-loader";
+import * as loader from "./conversation-loader";
 import { SHORT_LOAD_MIN_ROWS } from "./load-start";
 import { GOAL_NOTICE_KIND, isRealUserMessage, type ApiMessage, type Conversation, type StoredMessage } from "./messages";
 import { orchestrateCompactConversation, orchestrateGoalCycle, orchestrateSendMessage } from "./orchestrator";
@@ -52,7 +52,8 @@ const answers = (id: string, count: number, from: number): StoredMessage[] => Ar
 
 interface Asked { messages: ApiMessage[]; recent: boolean }
 /** One turn; what the provider was asked, and whether the chat was in memory from a recent prompt on. */
-async function turn(id: string, text: string, answer: (messages: ApiMessage[], options: any, callbacks: any) => unknown = () => reply(id, text), events: any[] = []) {
+async function turn(id: string, text: string, answer: (messages: ApiMessage[], options: any, callbacks: any) => unknown = () => reply(id, text),
+  events: any[] = [], policy?: Parameters<typeof orchestrateSendMessage>[8]) {
   const asked: Asked[] = [];
   const outcome = await orchestrateSendMessage(server(events), null, undefined, id, text, clock++, {
     onHeaders() {}, onComplete() {},
@@ -60,7 +61,7 @@ async function turn(id: string, text: string, answer: (messages: ApiMessage[], o
       asked.push({ messages: [...messages], recent: isRecentPart(cached(id).messages) });
       return await answer(messages, options, callbacks);
     }) as never,
-  });
+  }, undefined, policy);
   return { outcome, asked, plan: planClaudePrompt(asked[0]?.messages ?? [], conversationWorkspaceDir(id)) };
 }
 
@@ -73,6 +74,11 @@ async function longChat(label: string, rows = SHORT_LOAD_MIN_ROWS + 200): Promis
   convStore.updateGoalStatus(id, "paused");
   await turn(id, "first");
   expect(conv.messages.filter(message => message.metadata?.kind === GOAL_NOTICE_KIND)).toHaveLength(1);
+  return await fillHistory(conv, rows);
+}
+
+async function fillHistory(conv: Conversation, rows: number) {
+  const id = conv.id;
   const more: StoredMessage[] = [];
   let history = conv.messages.length;
   for (let n = 0; history < rows; n++) {
@@ -382,7 +388,7 @@ test("a compaction, asked for or forced by a lost session, summarizes the whole 
   expect(isRecentPart(inMemory.messages)).toBe(true);
   expect(await convStore.readOlderMessages(inMemory, "/btw")).toEqual([]);
   expect(JSON.stringify(prepareBtwRun(inMemory, { type: "btw_query", convId: forced, sessionId: "s", query: "?", startedAt: 1 }, "?", []).messages)).toContain("the summary");
-  const { conversation } = (await loadConversationOffThread(forced, false, sqliteConversationStorePath(), true))!;
+  const { conversation } = (await loader.loadConversationOffThread(forced, false, sqliteConversationStorePath(), true))!;
   expect(conversation.activeContext).toBeDefined();
   // A short load wrote this checkpoint; the store takes it and later turns start from it.
   await evict();
@@ -464,6 +470,100 @@ test("trimming and new instructions work on all of the chat", async () => {
   expect((await turn(id, "again")).asked[0]!.recent).toBe(true);
   expect(convStore.getEffectiveSystemInstructions(id)).toContain("be brief");
 }, 60_000);
+
+async function replyChat(label: string) {
+  const id = `short-quote-${label}`;
+  IDS.push(id);
+  const conv = convStore.create(id, "anthropic", MODEL as never, "older replies");
+  await turn(id, "first");
+  await fillHistory(conv, SHORT_LOAD_MIN_ROWS + 200);
+  expect(isRecentPart((await convStore.getAsync(id))!.messages)).toBe(true);
+  return id;
+}
+
+test.each(["direct", "queued"])("an unreadable older quote holds a %s reply before admission", async mode => {
+  const id = await replyChat(mode);
+  const queued = mode === "queued";
+  const policy = queued ? { queueEntryId: "waiting-reply" } : { replyTo: "m3" };
+  if (queued) await convStore.pushQueuedMessage(id, "explain", "next-turn", undefined, null, undefined, "waiting-reply", clock++, undefined, "m3");
+  const worker = spyOn(loader, "askStoreOffThread").mockRejectedValue(new Error("Conversation loader exited"));
+  const fallback = spyOn(persistence, "findChatMessage").mockImplementation(() => { throw new Error("read failed"); });
+  try {
+    const { outcome, asked } = await turn(id, "explain", undefined, [], policy);
+    expect(fallback).toHaveBeenCalledWith(id, "m3");
+    expect(asked).toHaveLength(0);
+    expect(outcome.error).toContain("reply");
+    if (queued) {
+      expect(outcome.retryableAdmission).toBe(true);
+      expect(convStore.getQueuedMessageById("waiting-reply")?.replyTo).toBe("m3");
+    }
+    fallback.mockRestore();
+    // The worker alone can fail as long as the fallback found the quote.
+    const recovered = await turn(id, "explain", undefined, [], policy);
+    expect(recovered.asked).toHaveLength(1);
+    expect(recovered.asked[0]!.messages.at(-1)!.metadata?.replyTo).toMatchObject({ id: "m3", excerpt: "prompt 3" });
+  } finally {
+    fallback.mockRestore();
+    worker.mockRestore();
+  }
+  // A verified miss keeps the existing behavior for old clients with stale reply IDs.
+  expect((await turn(id, "no longer here", undefined, [], { replyTo: "gone" })).outcome.ok).toBe(true);
+}, 60_000);
+
+test("an unavailable older quote keeps its place in provider offers and at a tool boundary", async () => {
+  const id = await replyChat("inject");
+  let round = 0;
+  const offered: string[][] = [];
+  const waiting: string[] = [];
+  const reading = spyOn(convStore, "askOffThread").mockRejectedValue(new Error("reader unavailable"));
+  try {
+    const { asked, outcome } = await turn(id, "start", async (_messages, options) => {
+      if (round++ === 0) {
+        await convStore.pushQueuedMessage(id, "about that", "next-turn", undefined, null, undefined, "earlier", clock++, undefined, "m3");
+        await convStore.pushQueuedMessage(id, "and this", "next-turn", undefined, null, undefined, "later", clock++);
+        const pending = () => options.queuedInput.pending().map((entry: { id: string }) => entry.id);
+        offered.push(pending());
+        await new Promise<void>(resolve => setImmediate(resolve));
+        offered.push(pending());
+        return { ...reply(id, ""), stopReason: "tool_use", blocks: [],
+          toolCalls: [{ id: "r1", name: "send_user_message", input: { message: "answer" } }] };
+      }
+      waiting.push(...convStore.getQueuedMessages(id).map(entry => entry.id));
+      for (const key of waiting) convStore.removeQueuedMessageById(key);
+      return reply(id, "done");
+    });
+    expect(outcome.ok).toBe(true);
+    expect(reading).toHaveBeenCalledWith("findChatMessage", id, "m3");
+    expect(offered).toEqual([[], []]);
+    expect(waiting).toEqual(["earlier", "later"]);
+    expect(asked.at(-1)!.messages.some(m => m.metadata?.queueEntryId)).toBe(false);
+  } finally { reading.mockRestore(); }
+}, 60_000);
+
+test("a provider receipt honors the original older quote lookup even on a verified miss", async () => {
+  const id = await replyChat("miss");
+  const reading = spyOn(convStore, "askOffThread").mockResolvedValue(null);
+  try {
+    const { outcome } = await turn(id, "start", async (_messages, options, callbacks) => {
+      await convStore.pushQueuedMessage(id, "reply", "next-turn", undefined, null, undefined, "reply-id", clock++, undefined, "gone");
+      const source = options.queuedInput;
+      const ready = Promise.withResolvers<void>();
+      const unsubscribe = source.subscribe(() => ready.resolve());
+      expect(source.pending()).toEqual([]);
+      await ready.promise;
+      unsubscribe();
+      const inputs = source.pending();
+      expect(inputs.map((x: { id: string }) => x.id)).toEqual(["reply-id"]);
+      await callbacks.onQueuedInput(inputs);
+      return reply(id, "ok");
+    });
+    expect(outcome.ok).toBe(true);
+    expect(reading.mock.calls.filter(([question]) => question === "findChatMessage")).toHaveLength(1);
+    const prompt = cached(id).messages.find(m => m.metadata?.queueEntryId === "reply-id")!;
+    expect(prompt.metadata?.replyTo).toBeUndefined();
+    expect(prompt.content).toContain("reply");
+  } finally { reading.mockRestore(); }
+}, 10_000);
 
 test("replies and reactions to messages from before the recent part find them", async () => {
   const id = await longChat("chat-target");
