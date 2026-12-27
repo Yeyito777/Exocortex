@@ -26,14 +26,14 @@ const LOG_BLOCKED_MS = 50;
 interface SaveLink {
   promise: Promise<void>;
   nextBase?: LoadedConversationState;
+  newChat?: boolean;
 }
 
 interface SaveUnderWay {
   conv: Conversation;
   /** What was stored before it. */
   before: LoadedConversationState | undefined;
-  messageCount: number;
-  round: number;
+  link: SaveLink;
 }
 
 /** Posted, each time the whole of something memory holds: a newer one takes the place of one that was refused. */
@@ -109,7 +109,11 @@ export class WriterConversationStore extends SqliteConversationStore {
   saving(id: string): boolean { return this.writer.busy(id); }
 
   /** Resolves once the last write to this conversation is stored; rejects when that was a save and it was refused. */
-  saved(id: string): Promise<void> { return this.promises.get(id)?.promise ?? (this.saving(id) ? this.writer.settled() : Promise.resolve()); }
+  saved(id: string, options?: { newChat?: boolean }): Promise<void> {
+    const link = this.promises.get(id);
+    if (link && options?.newChat) link.newChat = true;
+    return link?.promise ?? (this.saving(id) ? this.writer.settled() : Promise.resolve());
+  }
 
   protected override storeChat(conv: Conversation, prepared: PreparedChatWrite): void {
     const before = this.loaded.get(conv);
@@ -174,7 +178,7 @@ export class WriterConversationStore extends SqliteConversationStore {
         }
       },
     });
-    this.saves.set(n, { conv, before, messageCount, round });
+    this.saves.set(n, { conv, before, link });
     const previous = this.promises.get(conv.id);
     if (previous) previous.nextBase = before;
     this.promises.set(conv.id, link);
@@ -361,12 +365,16 @@ export class WriterConversationStore extends SqliteConversationStore {
     }
     for (const [conv, saves] of chains) {
       const states = saves.map(n => this.saves.get(n)!);
-      const from = states[0]!.before?.generation;
+      // A reserved new id has no earlier generation. An untracked save
+      // without such a reservation may be replacing an existing row.
+      const first = states[0]!;
+      const from = !first.before && first.link.newChat ? 0 : first.before?.generation;
       const now = super.storedGeneration(conv.id);
       const count = from == null || now === null ? 0 : Math.max(0, Math.min(now - from, saves.length));
       for (const n of saves.slice(0, count)) stored.add(n);
       const last = states[count];
       const state = last ? last.before : this.loaded.get(conv);
+      if (state && count) state.generation ??= now;
       // What the writer knew of its own writes is gone with it.
       if (state?.readRevision === OUR_LAST_WRITE) state.readRevision = super.runtimeCacheToken(conv.id) ?? undefined;
     }

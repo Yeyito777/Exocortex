@@ -467,3 +467,21 @@ test.each(["message", "rename", "refusal", "external change"])("a replacement wr
   }
   allow?.();
 });
+
+test.each(["die before", "die after"])("a first prompt survives a lost writer exactly when committed (%s)", async when => {
+  const { store, path } = await open(true);
+  const conv = createConversation("new", "openai", "gpt-6.1-sol", 1, when);
+  conv.messages.push({ role: "user", content: "first", metadata: null });
+  store.save(conv);
+  const receipt = store.saved(conv.id, { newChat: true });
+  if (when === "die before") {
+    await expect(receipt).rejects.toThrow(/writer stopped/);
+    expect(storedTexts(path, conv.id)).toEqual([]);
+  } else {
+    await receipt;
+    expect(storedTexts(path, conv.id)).toEqual(["first"]);
+    say(store, conv, "next");
+    await store.saved(conv.id);
+    expect(storedTexts(path, conv.id)).toEqual(["first", "next"]);
+  }
+});

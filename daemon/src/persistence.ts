@@ -119,8 +119,8 @@ export async function startConversationWriter(events: SaveEvents, options: { cre
 }
 
 /** Resolves once what this conversation last saved is stored, and rejects when it was refused. */
-export function saved(id: string): Promise<void> {
-  return written?.saved(id) ?? Promise.resolve();
+export function saved(id: string, options?: { newChat?: boolean }): Promise<void> {
+  return written?.saved(id, options) ?? Promise.resolve();
 }
 
 /** Whether a save of this conversation is under way, so that reading it would wait. */
