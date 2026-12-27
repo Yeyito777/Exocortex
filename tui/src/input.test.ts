@@ -20,6 +20,10 @@ describe("kitty keyboard protocol parsing", () => {
     expect(parseInput("\x1b[97;65;65u")).toEqual([{ type: "char", char: "A", event: "press" }]);
   });
 
+  test("ignores out-of-range key codes even when lock bits are set", () => {
+    expect(parseInput("\x1b[1114112;129ua")).toEqual([{ type: "char", char: "a" }]);
+  });
+
   test("lock bits preserve arrow and Delete events while Ctrl+Left stays unmapped", () => {
     expect(parseInput("\x1b[1;129:2D\x1b[1;66A\x1b[3;193~\x1b[1;133D")).toEqual([
       { type: "left", event: "repeat" }, { type: "shift-up" }, { type: "delete" },

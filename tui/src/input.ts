@@ -202,7 +202,7 @@ function parseCsiU(params: string): KeyEvent | null {
 
   const fields = params.split(";");
   const keyCode = parseInt((fields[0] ?? "").split(":")[0], 10);
-  if (!Number.isFinite(keyCode)) return null;
+  if (!Number.isFinite(keyCode) || keyCode < 0 || keyCode > 0x10ffff) return null;
 
   const modifierParts = (fields[1] ?? "1").split(":");
   const modifiers = keyModifiers(modifierParts[0]);
