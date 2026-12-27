@@ -92,7 +92,7 @@ test("a newer unconfirmed-message format survives startup and another route save
   expect(readFileSync(path, "utf8")).toBe(raw);
 });
 
-test("a failed prompt write leaves the recalled message recoverable through other route changes", () => {
+test("a recalled message stays on its route even if the ordinary draft slot becomes writable", () => {
   dir = mkdtempSync(join(tmpdir(), "route-drafts-"));
   const path = join(dir, "123.json");
   const root = join(dir, "unconfirmed");
@@ -106,7 +106,7 @@ test("a failed prompt write leaves the recalled message recoverable through othe
   route.set(message, null);
   store.save();
   store.flushSync();
-  mkdirSync(path); // refuse the prompt's atomic replacement
+  mkdirSync(path); // the ordinary prompt could not be saved here
   route.delete(message);
   state.inputBuffer = message.text;
   state.cursorPos = message.text.length;
@@ -121,7 +121,15 @@ test("a failed prompt write leaves the recalled message recoverable through othe
   rmdirSync(path);
   prompt.flushSync();
   store.flushSync();
-  expect(JSON.parse(readFileSync(path, "utf8")).text).toBe("unsent");
+  expect(existsSync(path)).toBe(false);
+  state.inputBuffer += " + edit";
+  store.observePrompt(prompt, state);
+  store.flushSync();
+  expect(JSON.parse(readFileSync(source, "utf8")).drafts.map((d: { text: string }) => d.text))
+    .toEqual(["unsent + edit", "other"]);
+  state.inputBuffer = "";
+  store.observePrompt(prompt, state);
+  store.flushSync();
   expect(JSON.parse(readFileSync(source, "utf8")).drafts.map((d: { text: string }) => d.text)).toEqual(["other"]);
 });
 

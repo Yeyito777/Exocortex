@@ -220,14 +220,6 @@ export class PromptDraftStore {
       : JSON.stringify({ format: FORMAT, text, cursor, savedAt: this.disk.now() }));
   }
 
-  /** Hand off an existing saved message without a gap between the two files. */
-  saveNow(text: string, cursor: number, onSaved: () => void): void {
-    this.text = text;
-    this.cursor = cursor;
-    this.save();
-    this.disk.file.whenSaved(onSaved);
-  }
-
   /** Have the draft on disk (or gone) now. Used on exit. */
   flushSync(): void {
     this.save();

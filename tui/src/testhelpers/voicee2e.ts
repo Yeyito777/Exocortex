@@ -289,7 +289,8 @@ socket.on("close", () => process.exit(0));
       chmodSync(fakeSsh, 0o755);
     }
 
-    const relaunch = () => startWindow(route, configDir, fakeBin, remoteSocketPath, fakeDaemon, localDaemon);
+    const relaunch = (mode = route) =>
+      startWindow(mode, configDir, fakeBin, remoteSocketPath, mode === "ssh" ? fakeDaemon : localDaemon, localDaemon);
     return { ...await relaunch(), runtime, relaunch };
   }
 

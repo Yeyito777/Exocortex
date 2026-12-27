@@ -2454,6 +2454,7 @@ function deleteConversationFromUi(convId: string): void {
 }
 
 function handleKey(key: KeyEvent, next?: InputEvent): void {
+  switchedDrafts.finishIfCleared(state);
   if (key.event !== "release") inputGeneration++;
   if (state.sshConnecting) {
     if (key.event === "release") return;

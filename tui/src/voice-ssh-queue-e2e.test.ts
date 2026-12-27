@@ -163,10 +163,11 @@ describe("voice recall real TUI flow", () => {
       next.proc.stdin.write("\x17");
       await waitFor(() => rows().includes("Edit message:"));
       next.proc.stdin.write("\r");
-      await waitFor(() => !rows().includes("Delivery unconfirmed") && !existsSync(path(next.proc.pid)));
+      await waitFor(() => !rows().includes("Delivery unconfirmed") && rows().includes(text));
+      expect(existsSync(path(next.proc.pid))).toBe(true);
       expect(rows()).toContain(text);
       if (signal === "SIGKILL") {
-        // Once the old route file has gone, a crash must still leave the recalled text.
+        // A crash while editing must still leave the recalled text with this daemon.
         next.proc.kill("SIGKILL");
         await next.proc.exited;
         const afterRecall = await relaunch();
@@ -176,6 +177,47 @@ describe("voice recall real TUI flow", () => {
       expect(localDaemon.commands.filter(isUserMessageDispatchCommand)).toEqual([]);
     }, 20_000);
   }
+
+  test("a recalled unconfirmed SSH message never opens in the local prompt after restart", async () => {
+    if (process.platform === "win32") return;
+    const { proc, screen, fakeDaemon, localDaemon, relaunch } = await launchVoiceTui("ssh");
+    const text = "remote report for review";
+    const rows = () => screen.plainRows().join("\n");
+    proc.stdin.write(text + "\r");
+    await waitFor(() => fakeDaemon.commands.some(isUserMessageDispatchCommand));
+    proc.stdin.write("/ssh cancel\r");
+    await waitFor(() => rows().includes("Connected daemon: local"));
+    proc.stdin.write("/ssh fixture\r");
+    await waitFor(() => rows().includes("Delivery unconfirmed"));
+    proc.stdin.write("\x17");
+    await waitFor(() => rows().includes("Edit message:"));
+    proc.stdin.write("\r");
+    await waitFor(() => !rows().includes("Delivery unconfirmed") && rows().includes(text));
+    proc.kill("SIGTERM");
+    await proc.exited;
+    const local = await relaunch("local");
+    const localRows = () => local.screen.plainRows().join("\n");
+    expect(localRows()).not.toContain(text);
+    local.proc.stdin.write("/ssh fixture\r");
+    await waitFor(() => localRows().includes(text));
+    expect(fakeDaemon.commands.filter(isUserMessageDispatchCommand)).toHaveLength(1);
+    expect(localDaemon.commands.filter(isUserMessageDispatchCommand)).toEqual([]);
+
+    // A new draft started in the same input batch as an explicit resend
+    // is an ordinary unsent prompt, independent of that old message.
+    local.proc.stdin.write("\x17");
+    await waitFor(() => localRows().includes("Edit message:"));
+    local.proc.stdin.write("\r");
+    await waitFor(() => localRows().includes(text) && !localRows().includes("Delivery unconfirmed"));
+    const next = "independent draft";
+    local.proc.stdin.write("\r\x1b[200~" + next + "\x1b[201~");
+    await waitFor(() => localRows().includes(next) && fakeDaemon.commands.filter(isUserMessageDispatchCommand).length === 2);
+    local.proc.kill("SIGTERM");
+    await local.proc.exited;
+    const restarted = await relaunch("local");
+    expect(restarted.screen.plainRows().join("\n")).toContain(next);
+    expect(restarted.screen.plainRows().join("\n")).not.toContain(text);
+  }, 20_000);
 
   test("a daemon switch keeps submitted dictation on its original route for manual recall", async () => {
     if (process.platform === "win32") return;

@@ -1,6 +1,6 @@
 import type { ImageAttachment, MessageQuote, UserMessage } from "./messages";
 import type { RenderState } from "./state";
-import { DraftFile, MAX_DRAFT_BYTES, PROMPT_DRAFT_WRITE_DELAY_MS, type PromptDraftStore, type PromptDraftStoreOptions } from "./promptdrafts";
+import { DraftFile, PROMPT_DRAFT_WRITE_DELAY_MS, type PromptDraftStore, type PromptDraftStoreOptions } from "./promptdrafts";
 
 /** A local copy to review. Never part of the daemon queue or its replay log.
  * A null destination belongs to a blank chat on the specified daemon. */
@@ -44,7 +44,7 @@ export class RouteDraftStore {
   private readonly writeDelayMs: number;
   private pendingSave?: ReturnType<typeof setTimeout>;
   private readonly routes = new Map<string, Drafts>();
-  private recall?: { saved: SavedDraft; writing: boolean; needsOriginal: boolean };
+  private recall?: SavedDraft;
 
   constructor(dir: string, options: PromptDraftStoreOptions = {}) {
     this.disk = new DraftFile(dir, options);
@@ -61,57 +61,45 @@ export class RouteDraftStore {
     return drafts;
   }
 
-  /** Ctrl-W removed this entry from the visible list. Keep its disk copy
-   * through any other route saves until the prompt takes ownership. */
+  /** Ctrl-W moves this entry into the prompt. Keep its saved copy bound
+   * to that chat until cleared or sent, even when it contains only text.
+   * A normal prompt file would open on whichever daemon starts next. */
   recalled(route: string, convId: string | null, message: UserMessage): void {
     const { text, images, metadata } = message;
-    const saved = { route, convId, text, images, replyTo: metadata?.replyTo };
-    this.recall = { saved, writing: false,
-      needsOriginal: !!images?.length || !!saved.replyTo || Buffer.byteLength(text) > MAX_DRAFT_BYTES };
+    this.recall = { route, convId, text, images, replyTo: metadata?.replyTo };
+  }
+
+  /** A send can clear the buffer and a new paste fill it before we paint. */
+  finishIfCleared(state: Prompt): void {
+    if (!this.recall || state.inputBuffer || state.pendingImages.length) return;
+    if (this.recall.convId && state.replyTarget?.convId === this.recall.convId) return;
+    this.recall = undefined;
+    this.save();
   }
 
   observePrompt(prompt: PromptDraftStore, state: Prompt): void {
-    const recall = this.recall;
-    if (!recall || recall.writing) {
+    this.finishIfCleared(state);
+    const saved = this.recall;
+    if (!saved) {
       prompt.observe(state.inputBuffer, state.cursorPos);
       return;
     }
-    if (recall.needsOriginal && this.keepWithChat(recall.saved, state)) {
-      prompt.observe("", 0);
-      return;
-    }
-    recall.writing = true;
-    prompt.saveNow(state.inputBuffer, state.cursorPos, () => {
-      if (this.recall !== recall) return;
-      this.recall = undefined;
-      this.save();
-    });
-  }
-
-  /** A plain prompt cannot hold attachments, a quote or a huge paste.
-   * While any of that remains, keep its current caption in the same chat.
-   * Clearing it or replacing the entire prompt ends the recall. */
-  private keepWithChat(saved: SavedDraft, state: Prompt): boolean {
-    const { text, images, replyTo } = saved;
+    prompt.observe("", 0);
+    const quote = saved.convId && state.replyTarget?.convId === saved.convId ? state.replyTarget.quote : undefined;
     // A paste can still be in progress. Its temporary slot isn't a file.
     const ready = state.pendingImages.filter(image => "base64" in image);
-    const sameImages = ready.length === (images?.length ?? 0) && ready.every((image, i) => image === images?.[i]);
-    const quote = saved.convId ? state.replyTarget?.quote : undefined;
-    if (state.inputBuffer === text && sameImages && (!saved.convId || quote === replyTo)) return true;
-    const keptPhoto = images?.some(image => ready.includes(image));
-    const keptReply = replyTo && quote === replyTo;
-    if (!keptPhoto && !keptReply && Buffer.byteLength(state.inputBuffer) <= MAX_DRAFT_BYTES) return false;
+    if (saved.text === state.inputBuffer && saved.replyTo === quote
+        && ready.length === (saved.images?.length ?? 0) && ready.every((image, i) => image === saved.images?.[i])) return;
     saved.text = state.inputBuffer;
     saved.images = ready.length ? ready : undefined;
     saved.replyTo = quote;
     this.pendingSave ??= setTimeout(() => this.save(), this.writeDelayMs);
-    return true;
   }
 
   save(): void {
     if (this.pendingSave) clearTimeout(this.pendingSave);
     this.pendingSave = undefined;
-    const drafts: SavedDraft[] = this.recall ? [this.recall.saved] : [];
+    const drafts: SavedDraft[] = this.recall ? [this.recall] : [];
     for (const [route, entries] of this.routes) {
       for (const [{ text, images, metadata }, convId] of entries) {
         drafts.push({ route, convId, text, images, replyTo: metadata?.replyTo });
