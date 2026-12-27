@@ -654,6 +654,76 @@ describe("quiet subagent notices", () => {
     },
   );
 
+  test.each(["before", "after", "after fallback", "before second boot", "before failed probe", "bystander", "unmarked", "legacy"])(
+    "a moved task remembers a queued question on either side of the move (%s)", async mode => {
+      const store = await import("./conversations");
+      const { stampQueuedSubagentQuestion } = await import("./subagent-notifications");
+      const { top, child, grandchild, server: s, runtime, handle } = family();
+      const manager = mkId("manager");
+      create(manager, "openai", "gpt-5.4", manager);
+      for (const parent of [top, manager]) setActiveJob(parent, new AbortController(), Date.now());
+      const [{ id, task, childStartedAt }] = listPendingSubagentNotifications({ childConvId: child });
+      const path = pendingSubagentNotificationsPath();
+      let blocked = mode === "before failed probe";
+      const read = store.askOffThread, local = persistence.hasMessageMetadata;
+      const lookup = spyOn(store, "askOffThread").mockImplementation(async (kind, ...args) => {
+        if (kind === "hasMessageMetadata" && args[0] === child && (blocked || mode === "after fallback")) throw new Error("read refused");
+        return read(kind, ...args);
+      });
+      const fallback = spyOn(persistence, "hasMessageMetadata").mockImplementation((convId, ...rest) => {
+        if (blocked && convId === child) throw new Error("local read refused");
+        return local(convId, ...rest);
+      });
+      try {
+        markSubagentNotificationsReported(child, top);
+        await diskSettled(path);
+        const paid = JSON.parse(readFileSync(path, "utf8"));
+        if (mode === "legacy") delete paid.notifications[0].followsParent;
+        const before = mode.startsWith("before");
+        const ask = { kind: "exo_send" as const, sourceId: before ? top : mode === "bystander" ? grandchild : manager };
+        const prompt = createStoredUserMessage("Ready yet?", "gpt-5.4", 8, undefined, { queueEntryId: "second-ask", automation: ask });
+        const move = () => {
+          setSubagentPolicy(child, { parentConversationId: manager, allowEdits: true, parentSystemInstructions: "", depth: 1, reparented: true });
+          runtime.retarget!(child, top, manager, 1);
+        };
+        if (!before) move();
+        if (mode !== "unmarked") stampQueuedSubagentQuestion(child, prompt, "Ready yet?");
+        if (mode === "bystander") prompt.metadata = { ...prompt.metadata!, subagentPromptQuestion: { id, number: 1 } };
+        appendMessages(child, [createStoredUserMessage(task, "gpt-5.4", childStartedAt), prompt]);
+        runtime.relayFollowUp!(child, ask, "Ready yet?", 8);
+        if (before) move();
+        await Promise.all([store.saved(child), store.saved(manager), diskSettled(path)]);
+        // The policy and prompt reached disk. The notice still names the first parent.
+        writeFileSync(path, JSON.stringify(paid));
+        reloadPendingSubagentNotifications();
+        resetConversationActivityForTest();
+        if (mode !== "before") store.conversationCacheInternalsForTest.evictClean();
+        if (blocked || mode === "before second boot") {
+          const progress = await readSubagentProgress();
+          if (blocked) expect(recoverInterruptedStreams(s as never, [], progress)).toEqual([]);
+          blocked = false;
+          await diskSettled(path);
+          reloadPendingSubagentNotifications();
+          expect(listPendingSubagentNotifications({ childConvId: child })[0]).toMatchObject({
+            parentConvId: manager, previousParentConvId: top,
+          });
+        }
+        const progress = await readSubagentProgress();
+        expect(recoverInterruptedStreams(s as never, [], progress)).toEqual([child]);
+        await until(() => !listPendingSubagentNotifications({ childConvId: child, state: "running" }).length);
+        runtime.deliverReady();
+        await queuedChangesStored();
+        expect(getQueuedMessages(top)).toHaveLength(0);
+        expect(getQueuedMessages(manager).map(e => e.automation?.kind)).toEqual(before || mode.startsWith("after") ? ["subagent_completion"] : []);
+      } finally {
+        lookup.mockRestore();
+        fallback.mockRestore();
+        clearInterruptedStreamIds();
+        await handle.stop();
+      }
+    },
+  );
+
   test.each(["already queued", "already received", "during queue save", "during a refused save", "new parent's question"])(
     "a report pays only its original question across reparent (%s)", async mode => {
       const { top, child, server: s, runtime, handle } = family();

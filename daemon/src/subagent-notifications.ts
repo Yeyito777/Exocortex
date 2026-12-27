@@ -758,12 +758,17 @@ function markAsked(record: PendingSubagentNotification, questionNumber: number):
 /** The prompt or its answer can reach disk before the question's notification update.
  * A report for this question (or a later one) must still silence its fallback.
  * Recovery may resume a turn that has yet to answer. */
-export function recoverSubagentQuestion(notificationId: string, questionNumber: number): void {
+export function recoverSubagentQuestion(notificationId: string, questionNumber?: number): void {
   const record = notifications.get(notificationId);
-  if (record?.contract === 2 && record.state === "running" && questionNumber > (record.questionNumber ?? 0)) {
-    markAsked(record, questionNumber);
-    save();
-  }
+  if (record?.contract !== 2 || record.state !== "running") return;
+  // Keep both sources through a second restart until this verified question
+  // (or miss) and the earlier parent's receipt check have both been applied.
+  const checkedMove = !!record.previousParentConvId && !uncertain.has(notificationId);
+  const asked = questionNumber !== undefined && questionNumber > (record.questionNumber ?? 0);
+  if (!checkedMove && !asked) return;
+  if (checkedMove) delete record.previousParentConvId;
+  if (asked) markAsked(record, questionNumber);
+  save();
 }
 
 /**
@@ -1019,14 +1024,21 @@ function restoreNoticeRecipients(): void {
 
 /** Only a restored, unfinished task with a potentially silent outcome needs
  * this extra read. A new report would first have saved the new number. */
-function questionProbe(record: PendingSubagentNotification) {
+function* questionProbes(record: PendingSubagentNotification) {
   if (!reopensDebt(record)) return;
   const number = (record.questionNumber ?? 0) + 1;
-  const fields = {
-    "subagentPromptQuestion.id": record.id, "subagentPromptQuestion.number": number,
-    "automation.kind": "exo_send", "automation.sourceId": record.parentConvId,
-  };
-  return { number, args: [record.childConvId, fields, { since: record.childStartedAt }] as const };
+  // The running snapshot predates recipient recovery. The question can
+  // have reached the child on either side of the saved parent change.
+  const moved = record.followsParent && notifications.get(record.id);
+  const other = moved && moved.state === "running" && (moved.previousParentConvId === record.parentConvId
+    ? moved.parentConvId : record.previousParentConvId);
+  for (const source of other ? [record.parentConvId, other] : [record.parentConvId]) {
+    const fields = {
+      "subagentPromptQuestion.id": record.id, "subagentPromptQuestion.number": number,
+      "automation.kind": "exo_send", "automation.sourceId": source,
+    };
+    yield { number, args: [record.childConvId, fields, { since: record.childStartedAt }] as const };
+  }
 }
 
 function taskProgress(childConvId: string, started: boolean, reply: TaskReply | null, restored: boolean, question?: number): TaskProgress {
@@ -1045,8 +1057,12 @@ export function taskProgressFromHistory(
   try {
     started ??= convStore.hasUserTask(childConvId, childStartedAt, task);
     const reply = started ? convStore.completedTaskReply(childConvId, childStartedAt, id) : null;
-    const probe = restored && started && !reply ? questionProbe(record) : undefined;
-    return taskProgress(childConvId, started, reply, restored, probe && hasMessageMetadata(...probe.args) ? probe.number : undefined);
+    if (restored && started && !reply) {
+      for (const probe of questionProbes(record)) {
+        if (hasMessageMetadata(...probe.args)) return taskProgress(childConvId, started, reply, restored, probe.number);
+      }
+    }
+    return taskProgress(childConvId, started, reply, restored);
   } catch (error) {
     log("error", `subagent notifications: cannot read progress for ${childConvId}: ${error}`);
     return { unreadable: { childConvId, startedAt: childStartedAt } };
@@ -1074,8 +1090,15 @@ export async function readSubagentProgress(): Promise<SubagentProgress> {
       try {
         started = await convStore.askOffThread("hasUserTask", childConvId, childStartedAt, task);
         const reply = started ? await convStore.askOffThread("completedTaskReply", childConvId, childStartedAt, id) : null;
-        const probe = restored.has(id) && started && !reply ? questionProbe(record) : undefined;
-        const question = probe && await convStore.askOffThread("hasMessageMetadata", ...probe.args) ? probe.number : undefined;
+        let question: number | undefined;
+        if (restored.has(id) && started && !reply) {
+          for (const probe of questionProbes(record)) {
+            if (await convStore.askOffThread("hasMessageMetadata", ...probe.args)) {
+              question = probe.number;
+              break;
+            }
+          }
+        }
         progress.set(id, taskProgress(childConvId, started, reply, restored.has(id), question));
       } catch (error) {
         // Retry only this task while we still know its ID. A queued or paid
@@ -1142,7 +1165,8 @@ export async function resolveUncertainNotifications(ids: Iterable<string> = unce
         for (const report of reports) clearReport(current, report.queueId);
         changed = true;
       }
-      if (record.previousParentConvId && current.previousParentConvId === record.previousParentConvId) {
+      const pendingQuestion = current.state === "running" && current.followsParent && reopensDebt(current);
+      if (!pendingQuestion && record.previousParentConvId && current.previousParentConvId === record.previousParentConvId) {
         // Preserve the running question's identity for a report saving now.
         delete current.previousParentConvId;
         changed = true;

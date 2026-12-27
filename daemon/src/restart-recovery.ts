@@ -433,7 +433,9 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
   }
   const runningNotifications = persistedRunningNotifications.filter((record) => {
     const known = checked.get(record.id);
-    if (known?.questionNumber) recoverSubagentQuestion(record.id, known.questionNumber);
+    if (known && !known.unreadable && (known.questionNumber || record.previousParentConvId)) {
+      recoverSubagentQuestion(record.id, known.questionNumber);
+    }
     if (sleepingChildren.has(record.childConvId)) return true;
     const completedOutcome = known?.outcome;
     if (!completedOutcome) return true;
