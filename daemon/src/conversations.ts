@@ -1076,9 +1076,12 @@ export function isSubagentNotificationInFlight(id: string, notificationId: strin
 export function hasUserTask(id: string, startedAt: number, task: string): boolean {
   return inMemory.hasUserTask(id, startedAt, task) ?? persistence.hasUserTask(id, startedAt, task);
 }
-export function completedTaskText(id: string, startedAt: number, notificationId?: string): string[] | null {
+export function completedTaskReply(id: string, startedAt: number, notificationId?: string): TaskReply | null {
   const known = inMemory.completedTaskReply(id, startedAt, notificationId);
-  return (known === undefined ? persistence.completedTaskReply(id, startedAt, notificationId) : known)?.text ?? null;
+  return known === undefined ? persistence.completedTaskReply(id, startedAt, notificationId) : known;
+}
+export function completedTaskText(id: string, startedAt: number, notificationId?: string): string[] | null {
+  return completedTaskReply(id, startedAt, notificationId)?.text ?? null;
 }
 /**
  * hasMessageMetadata (whether a prompt with this metadata is stored; give

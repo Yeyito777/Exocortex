@@ -568,6 +568,71 @@ describe("quiet subagent notices", () => {
     },
   );
 
+  test.each(["new input", "manual replay", "queued", "delivered"].flatMap(mode =>
+    [[mode, "same child"], [mode, "both reads of a sibling"]]))(
+    "a failed task read preserves the journal decision (%s, %s)", async (mode, failure) => {
+      const { top, child, grandchild, runtime, server, handle } = family();
+      const store = await import("./conversations");
+      const another = failure !== "same child", newer = mode === "new input" || mode === "manual replay";
+      const failed = another ? grandchild : child;
+      const failAt = mode === "manual replay" || mode === "delivered" ? "hasUserTask" : "completedTaskReply";
+      setActiveJob(top, new AbortController(), Date.now());
+      const read = store.askOffThread, fallback = persistence.completedTaskReply;
+      let refused = false, twice = false;
+      const worker = spyOn(store, "askOffThread").mockImplementation(async (question, ...args) => {
+        if (args[0] === failed && question === failAt) {
+          refused = true;
+          throw new Error("worker read failed");
+        }
+        return read(question, ...args);
+      });
+      const local = spyOn(persistence, "completedTaskReply").mockImplementation((id, ...args) => {
+        if (id === failed && another && !twice) {
+          twice = true;
+          throw new Error("fallback read failed");
+        }
+        return fallback(id, ...args);
+      });
+      try {
+        if (another) runtime.begin({ convId: top }, grandchild, "other task", 8, 1, true);
+        const [{ id }] = listPendingSubagentNotifications({ childConvId: child });
+        for (const record of listPendingSubagentNotifications()) {
+          const startedAt = record.childStartedAt;
+          appendMessages(record.childConvId, [
+            createStoredUserMessage(record.task, "gpt-5.4", startedAt),
+            { role: "assistant", content: "done", metadata: {
+              startedAt, endedAt: startedAt + 1, model: "gpt-5.4", tokens: 1,
+              subagentTaskResult: record.id, subagentTaskTurnId: "old",
+            } },
+          ]);
+          await store.saved(record.childConvId);
+        }
+        if (mode === "new input") appendMessages(child, [createStoredUserMessage("new input", "gpt-5.4", 3)]);
+        if (mode === "queued") await pushQueuedMessage(top, "done", "next-turn", undefined, null, id, undefined, undefined,
+          { kind: "subagent_completion", sourceId: child });
+        if (mode === "delivered") appendMessages(top, [
+          createStoredUserMessage("done", "gpt-5.4", 3, undefined, { subagentNotificationId: id }),
+        ]);
+        await diskSettled(pendingSubagentNotificationsPath());
+        store.flushAll();
+        await store.saved(child);
+        store.conversationCacheInternalsForTest.evictClean();
+        reloadPendingSubagentNotifications();
+        writeInterruptedTurns(new Map([[child, { turnId: newer ? "new" : "old" }]]));
+        const progress = await readSubagentProgress();
+        expect(refused).toBe(true);
+        expect(twice).toBe(another);
+        expect(progress.get(id)?.completed).toMatchObject({ childConvId: child, turnId: "old" });
+        expect(recoverInterruptedStreams(server as never, [], progress)).toEqual(newer ? [child] : []);
+      } finally {
+        local.mockRestore();
+        worker.mockRestore();
+        clearInterruptedStreamIds();
+        await handle.stop();
+      }
+    },
+  );
+
   test.each(["queued", "delivered", "held queued", "held delivered", "moved queued", "moved delivered"])(
     "startup honors a report written ahead of its notice file (%s)", async mode => {
       const { top, child, grandchild, runtime, server, handle } = family();

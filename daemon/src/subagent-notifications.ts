@@ -23,7 +23,7 @@ import { copyFileSync, existsSync, readFileSync } from "fs";
 import { join } from "path";
 import { dataDir } from "@exocortex/shared/paths";
 import type { ParentNotificationTarget } from "./protocol";
-import { MAX_EXO_SUBAGENT_DEPTH, type Block, type UserMessageAutomation } from "./messages";
+import { MAX_EXO_SUBAGENT_DEPTH, type Block, type TaskReply, type UserMessageAutomation } from "./messages";
 import * as convStore from "./conversations";
 import { diskSettled, flushDiskSync, removeFileSoon, writeFileSoon } from "./disk-queue";
 import { log } from "./log";
@@ -857,8 +857,24 @@ export async function readSubagentProgress(): Promise<SubagentProgress> {
   });
   await Promise.all(Array.from({ length: 4 }, async () => {
     for (const { id, childConvId, childStartedAt, task } of remaining) {
-      const started = await convStore.askOffThread("hasUserTask", childConvId, childStartedAt, task);
-      const reply = started ? await convStore.askOffThread("completedTaskReply", childConvId, childStartedAt, id) : null;
+      let started: boolean | undefined, reply: TaskReply | null;
+      try {
+        started = await convStore.askOffThread("hasUserTask", childConvId, childStartedAt, task);
+        reply = started ? await convStore.askOffThread("completedTaskReply", childConvId, childStartedAt, id) : null;
+      } catch (error) {
+        // Retry only this task while we still know its ID. A queued or paid
+        // notice may already be absent by the time the journal is consumed.
+        log("warn", `subagent notifications: retrying progress read for ${childConvId}: ${error}`);
+        try {
+          started ??= convStore.hasUserTask(childConvId, childStartedAt, task);
+          reply = started ? convStore.completedTaskReply(childConvId, childStartedAt, id) : null;
+        } catch (retry) {
+          // Leave this one to ordinary recovery. Losing a sibling's verified
+          // turn ID could suppress new input or replay a finished task.
+          log("error", `subagent notifications: cannot read progress for ${childConvId}: ${retry}`);
+          continue;
+        }
+      }
       progress.set(id, {
         started, outcome: outcomeOf(reply?.text ?? null),
         ...(reply && restored.has(id) ? { completed: { childConvId, newerPrompt: reply.newerPrompt, turnId: reply.turnId } } : {}),
