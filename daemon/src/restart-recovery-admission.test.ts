@@ -1,5 +1,9 @@
 import { expect, mock, spyOn, test } from "bun:test";
 import * as auth from "./auth";
+import {
+  chronoInternalsForTest, deferChronoSleep, interruptDeferredChronoSleep, listDeferredChronoSleeps, startChronoService,
+} from "./chrono-service";
+import { DaemonServer } from "./server";
 import { getExocortexToolRuntime } from "./exocortex-tool-runtime";
 import { createHandler } from "./handler";
 import { getConversationActivityCounts, setSubagentActive } from "./conversation-activity";
@@ -161,6 +165,68 @@ test("Stop during restart quiescence survives exit before the first preparation"
     convStore.remove(id);
   }
 });
+
+test.each(["abort", "replaced", "message", "retry", "shutdown"] as const)(
+  "a prepared Chrono wake held at startup checks ownership after %s", async action => {
+    const parent = crypto.randomUUID(), child = crypto.randomUUID(), peer = crypto.randomUUID();
+    const server = new DaemonServer("unused", () => {});
+    const handle = createHandler(server, { holdQueueDeliveryUntilReady: true });
+    const call = spyOn(orchestrator, "orchestrateReplayConversation").mockResolvedValue({
+      ok: true, blocks: [], tokens: 0, durationMs: 1, endedAt: Date.now(), notificationsSettled: true,
+    });
+    try {
+      for (const id of [parent, child, peer]) convStore.create(id, "openai", "gpt-5.5");
+      await startChronoService();
+      const suspend = (conversationId: string) => {
+        const toolCallId = "call_0";
+        convStore.appendMessages(conversationId, [{
+          role: "assistant", metadata: null,
+          content: [{ type: "tool_use", id: toolCallId, name: "chrono", input: { action: "sleep", duration: "10m" } }],
+        }]);
+        return deferChronoSleep({ conversationId, toolCallId, startedAt: Date.now(), durationMs: 600_000 }).sleep!;
+      };
+      const original = suspend(child);
+      if (action === "retry") interruptDeferredChronoSleep(child);
+      const independent = suspend(peer);
+      await chronoInternalsForTest.processPendingAndDue(independent.dueAt);
+      expect(listDeferredChronoSleeps(child)[0].state).toBe("resuming");
+      expect(call).not.toHaveBeenCalled();
+      if (action === "abort" || action === "replaced") {
+        const result = await getExocortexToolRuntime(server)!.execute({ abort: child }, parent);
+        expect(JSON.parse(result.output)).toMatchObject({ status: "aborted" });
+        expect(listDeferredChronoSleeps(child)).toEqual([]);
+        if (action === "replaced") {
+          beginPendingSubagentNotification({ convId: parent }, child, "replacement task", Date.now(), 0);
+          expect(suspend(child).id).not.toBe(original.id);
+        }
+      } else if (action !== "shutdown") {
+        expect(interruptDeferredChronoSleep(child)?.id).toBe(original.id);
+      }
+      const retained = listDeferredChronoSleeps(child);
+      if (action === "shutdown") {
+        await handle.stop();
+      } else {
+        handle.startQueueDelivery();
+      }
+      // Wait until the released callbacks have given Chrono their outcomes.
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(call.mock.calls.map(args => args[3])).toEqual(action === "shutdown" ? [] : [peer]);
+      if (action === "shutdown") {
+        expect(listDeferredChronoSleeps()).toHaveLength(2);
+      } else {
+        expect(listDeferredChronoSleeps(child)).toEqual(retained);
+        expect(listDeferredChronoSleeps(peer)).toEqual([]);
+      }
+      if (action === "replaced") expect(listPendingSubagentNotifications({ childConvId: child })[0].state).toBe("running");
+    } finally {
+      if (action !== "shutdown") await handle.stop();
+      chronoInternalsForTest.reset();
+      call.mockRestore();
+      resetPendingSubagentNotificationsForTest();
+      for (const id of [parent, child, peer]) convStore.remove(id);
+    }
+  },
+);
 
 test.each(["readFileSync", "unlinkSync"] as const)("Stop released by the startup gate still matches after %s fails", async operation => {
   const id = crypto.randomUUID(), other = crypto.randomUUID();

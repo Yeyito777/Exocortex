@@ -172,7 +172,7 @@ export interface AdoptScheduleInput {
 }
 
 type ConversationChanged = (conversationId: string) => void;
-type DeferredSleepReady = (sleep: DeferredChronoSleep) => Promise<void> | void;
+type DeferredSleepReady = (sleep: DeferredChronoSleep, stillPending: () => boolean) => Promise<void> | void;
 
 const schedules = new Map<string, ChronoSchedule>();
 const pending = new Map<string, PendingOccurrence>();
@@ -969,13 +969,15 @@ export function interruptDeferredChronoSleep(
     candidate.conversationId === conversationId && candidate.state === "resuming"
     && conversationHasSleepToolResult(candidate));
   if (pendingRetry) {
-    if (pendingRetry.resumeReason !== "user_message") {
-      pendingRetry.resumeReason = "user_message";
-      pendingRetry.retryAt = resumedAt + 30_000;
-      persist();
-      armTimer();
-    }
-    return structuredClone(pendingRetry);
+    // Replace the record even on another user-message retry. A replay held
+    // at the startup gate no longer owns this wake or its finalizer.
+    const owned: DeferredChronoSleep = {
+      ...pendingRetry, resumeReason: "user_message", retryAt: resumedAt + DEFERRED_SLEEP_ACTIVE_RETRY_MS,
+    };
+    deferredSleeps.set(owned.id, owned);
+    persist();
+    armTimer();
+    return structuredClone(owned);
   }
   for (const sleep of [...deferredSleeps.values()]
     .filter((candidate) => candidate.conversationId === conversationId && candidate.state === "sleeping")
@@ -1457,9 +1459,16 @@ async function executeDeferredSleep(sleep: DeferredChronoSleep): Promise<void> {
     if (!deferredSleepReadyListener) {
       throw new Error("Deferred Chrono sleep replay runtime is not configured");
     }
-    await deferredSleepReadyListener(prepared);
-    const latest = deferredSleeps.get(prepared.id);
-    if (latest) removeDeferredSleep(latest);
+    const record = deferredSleeps.get(prepared.id);
+    if (!record) return;
+    const stillPending = () => deferredSleeps.get(prepared.id) === record;
+    try {
+      await deferredSleepReadyListener(prepared, stillPending);
+    } catch (err) {
+      if (stillPending()) throw err;
+      return;
+    }
+    if (stillPending()) removeDeferredSleep(record);
   } catch (err) {
     log("error", `chrono: deferred sleep ${sleep.id} failed to resume: ${err instanceof Error ? err.message : String(err)}`);
     const latest = deferredSleeps.get(sleep.id);

@@ -416,27 +416,33 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   };
   configureChronoService(
     (convId) => broadcastConversationUpdated(server, convId),
-    async (sleep) => {
+    async (sleep, stillPending) => {
       // The scheduler has already attached the missing tool_result. Reconcile
       // clients before replaying so the resumed provider and TUI share history.
       broadcastConversationHistoryUpdated(server, sleep.conversationId);
       broadcastConversationUpdated(server, sleep.conversationId);
       const notificationId = runningSubagentNotificationId(sleep.conversationId);
-      const outcome = await startup.start(() => orchestrateReplayConversation(
-        server,
-        null,
-        undefined,
-        sleep.conversationId,
-        Date.now(),
-        buildOrchestrationCallbacks(sleep.conversationId),
-        // A wait is work: the run goes on and counts it. A sleep past five minutes starts a new timer.
-        {
-          resumesChronoSleepId: sleep.id,
-          ...(sleep.wait
-            ? { resumesInterruptedRun: true, resumedRunChargesGap: true }
-            : { resumesInterruptedRun: !sleptLong(sleep.startedAt, sleep.resumedAt ?? Date.now()) }),
-        },
-      ));
+      const outcome = await startup.start(async () => {
+        // Stop or an incoming turn can claim this wake while recovery is running.
+        if (!stillPending()) return;
+        if (!startup.recovered) throw new Error("Startup stopped before the Chrono replay was admitted.");
+        return orchestrateReplayConversation(
+          server,
+          null,
+          undefined,
+          sleep.conversationId,
+          Date.now(),
+          buildOrchestrationCallbacks(sleep.conversationId),
+          // A wait is work: the run goes on and counts it. A sleep past five minutes starts a new timer.
+          {
+            resumesChronoSleepId: sleep.id,
+            ...(sleep.wait
+              ? { resumesInterruptedRun: true, resumedRunChargesGap: true }
+              : { resumesInterruptedRun: !sleptLong(sleep.startedAt, sleep.resumedAt ?? Date.now()) }),
+          },
+        );
+      });
+      if (!outcome) return;
       // Chrono owns a durable replay, but it does not own an unrelated active
       // detached-send notification. A lost admission must remain retryable;
       // settling by child id here would falsely report that active send failed.
