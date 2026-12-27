@@ -179,7 +179,6 @@ export class ProviderProxyLink {
   private generation = 0;
   private stdoutBuffer = "";
   private decoder = new StringDecoder("utf8");
-  private stderr = "";
   private closed = false;
   private outdated = false;
   private failedAttempts = 0;
@@ -607,7 +606,6 @@ export class ProviderProxyLink {
     this.message = undefined;
     this.stdoutBuffer = "";
     this.decoder = new StringDecoder("utf8");
-    this.stderr = "";
     this.outbox = [];
     this.writing = false;
     this.bytesSent = 0;
@@ -625,9 +623,10 @@ export class ProviderProxyLink {
     }
     this.process = process;
     process.stdout.on("data", (chunk: Buffer | string) => this.onStdout(generation, chunk));
-    process.stderr.on("data", (chunk: Buffer | string) => { this.stderr = appendSshStderr(this.stderr, chunk); });
+    let stderr = "";
+    process.stderr.on("data", (chunk: Buffer | string) => { stderr = appendSshStderr(stderr, chunk); });
     process.once("error", (error: Error) => {
-      const message = `ssh to ${this.alias} failed: ${error.message}${sshStderrSuffix(this.stderr)}`;
+      const message = `ssh to ${this.alias} failed: ${error.message}${sshStderrSuffix(stderr)}`;
       // ENOENT: no ssh binary at all.
       this.teardown(generation, message, { transient: (error as NodeJS.ErrnoException).code !== "ENOENT" && isTransientSshFailure(message) });
     });
@@ -635,14 +634,14 @@ export class ProviderProxyLink {
       const result = signal ? `signal ${signal}` : `exit ${code ?? "unknown"}`;
       const wasConnected = this.state === "connected" && this.generation === generation;
       const message = wasConnected
-        ? `The SSH connection to ${this.alias} was lost (${result})${sshStderrSuffix(this.stderr)}.`
-        : `Could not reach the Exocortex daemon on ${this.alias} over SSH (${result})${sshStderrSuffix(this.stderr)}.`;
+        ? `The SSH connection to ${this.alias} was lost (${result})${sshStderrSuffix(stderr)}.`
+        : `Could not reach the Exocortex daemon on ${this.alias} over SSH (${result})${sshStderrSuffix(stderr)}.`;
       this.teardown(generation, message, { transient: isTransientSshFailure(message) });
     });
     process.stdin.on("error", () => { /* the close handler reports it */ });
 
     const reqId = randomUUID();
-    this.helloTimer = setTimeout(() => this.teardown(generation, `Timed out after ${Math.round(this.helloTimeoutMs / 1000)}s waiting for the Exocortex daemon on ${this.alias}${sshStderrSuffix(this.stderr)}.`), this.helloTimeoutMs);
+    this.helloTimer = setTimeout(() => this.teardown(generation, `Timed out after ${Math.round(this.helloTimeoutMs / 1000)}s waiting for the Exocortex daemon on ${this.alias}${sshStderrSuffix(stderr)}.`), this.helloTimeoutMs);
     this.requests.set(reqId, (event) => {
       if (generation !== this.generation) return;
       if (this.helloTimer) clearTimeout(this.helloTimer);

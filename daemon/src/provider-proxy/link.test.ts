@@ -70,6 +70,23 @@ describe("provider proxy link + remote endpoint", () => {
     await expect(link.waitReady(2_000)).rejects.toThrow(/Could not reach the Exocortex daemon on whale over SSH \(exit 255\): ssh: connect to host whale port 22: Connection refused/);
   });
 
+  test("late stderr from a retired SSH attempt cannot classify its replacement as permanently down", async () => {
+    const ssh = fakeSsh({ ignoredCommands: ["provider_proxy_hello"] });
+    const link = makeLink(ssh.spawn);
+    const first = link.waitReady(2_000);
+    const old = ssh.spawned[0].process;
+    (old as SshProcess & EventEmitter).emit("error", new Error("first attempt failed"));
+    await expect(first).rejects.toThrow("first attempt failed");
+
+    const retry = link.waitReady(2_000);
+    old.stderr.emit("data", "ssh: Bad configuration option\n");
+    ssh.spawned[1].process.stderr.emit("data", "ssh: Connection refused\n");
+    ssh.spawned[1].kill();
+    await expect(retry).rejects.toThrow("Connection refused");
+    expect(link.downTransient).toBe(true);
+    expect(link.message).not.toContain("Bad configuration");
+  });
+
   test("tells failures that may clear up from ones that will not", async () => {
     const failing = (stderr: string, code = 255) => () => {
       const emitter = new EventEmitter();
