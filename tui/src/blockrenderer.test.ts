@@ -151,6 +151,27 @@ describe("rehydrated block render caching", () => {
     }
   });
 
+  test("a completed rule or formula ends a streaming paragraph even without a blank line", () => {
+    const block: Block = { type: "text", text: "" };
+    const update = (text: string) => {
+      block.text = text;
+      const live = paint(block);
+      expect(live).toEqual(renderBlockCached({ ...block }, 80, [], [], false));
+      return live;
+    };
+    paint(block);
+    for (const separator of ["---", "$$x^2$$", "```math\nx^2\n```"]) {
+      const lead = "> [View](https://example.org/)\n" + separator;
+      update(lead);
+      update(lead + " still changing");
+      const first = update(lead + "\nafter");
+      const next = update(block.text + " more");
+      expect(first.links?.[0]).toHaveLength(1);
+      expect(next.links?.[0]).toBe(first.links?.[0]);
+      update(lead.replace("x^2", "x^3") + "\nnew");
+    }
+  });
+
   test("display math reuses settled text rows until a placeholder or its formula changes", () => {
     const block: Block = { type: "text", text: "" };
     paint(block);

@@ -45,7 +45,7 @@ export interface MarkdownWrapResult {
 
 export interface MarkdownWrapOptions {
   titles?: ChatTitles;
-  /** Track rows through the last complete blank line or closing fence. */
+  /** Track rows through the last complete paragraph boundary. */
   trackPrefix?: boolean;
   /** Supply only when retaining the old rows for the same layout and theme. */
   previousPrefix?: MarkdownPrefix;
@@ -152,6 +152,14 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
   let stableRows = 0;
   let sawImageMathFence = false;
   let i = 0;
+  // A rule, display or closed fence ends the preceding paragraph just
+  // like a blank line. Its final line can still change until a newline.
+  const settle = () => {
+    if (trackPrefix && !sawImageMathFence && i < inputLines.length) {
+      stableEnd = i;
+      stableRows = result.length;
+    }
+  };
   while (i < inputLines.length) {
     // Detect fenced code blocks: ```language ... ```
     // Only for assistant messages (bgRestore is the markdown-mode signal)
@@ -174,6 +182,7 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
         sawImageMathFence = !!options.displayMath;
         const fence = "`".repeat(fenceLen);
         pushDisplayMath({ tex, source: [fence + language, ...codeLines, fence].join("\n"), prefix: openingIndent, trailing: "" });
+        settle();
         continue;
       }
       const rendered = renderCodeBlockWrapped(codeLines, language, width, options.previousFence);
@@ -186,10 +195,7 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
       // Until a newline follows the closing ticks they could become code again.
       if (!closed || i === inputLines.length) {
         options.onStreamingFence?.({ language, lines: rendered.lines, copy: rendered.copy });
-      } else if (!sawImageMathFence) {
-        stableEnd = i;
-        stableRows = result.length;
-      }
+      } else settle();
       continue;
     }
 
@@ -197,6 +203,7 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
     if (placeholder) {
       pushDisplayMath(placeholder.block);
       i++;
+      settle();
       continue;
     }
 
@@ -227,6 +234,7 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
       join.push("");
       copy.push(null);
       i++;
+      settle();
       continue;
     }
 
@@ -252,11 +260,7 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
 
     wrapParagraphBlock([inputLines[i]], width, result, cont, join, copy, bgRestore, links, options.titles);
     i++;
-    // The final empty split item can still grow into a nonempty line.
-    if (i < inputLines.length && !sawImageMathFence) {
-      stableEnd = i;
-      stableRows = result.length;
-    }
+    settle();
   }
 
   if (trackPrefix && stableEnd) {
