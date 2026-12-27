@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -194,6 +194,158 @@ test.each(["full", "exited", "changed", "hash", "replay", "stopped", "permanent"
       read.mockRestore();
       adoption.mockRestore();
       broadcast.mockRestore();
+    }
+  },
+);
+
+test.each(["pressure", "provider error", "stop", "replacement", "assignment", "restart",
+  "persistent", "persistent child", "persistent child write error", "newer marker", "later prompt", "later stop"])(
+  "restart keeps the original cold admission while retrying a transient load (%s)", async mode => {
+    const journal = await import("./restart-markers");
+    const recovery = await import("./restart-recovery");
+    const lifecycle = await import("./daemon-lifecycle");
+    const { removePendingSubagentNotificationsForConversation } = await import("./subagent-notifications");
+    const id = cold(prompt("owner", LONG_AGO)), peer = cold(prompt("another", LONG_AGO));
+    await convStore.getAsync(peer);
+    const child = mode.startsWith("persistent child") || mode === "assignment";
+    const refusedWrite = mode === "persistent child write error";
+    const temporary = `${journal.interruptedStreamsPath()}.${process.pid}.tmp`;
+    const report = spyOn(server, "sendToSubscribers");
+    const pending = child && beginPendingSubagentNotification({ convId: peer }, id, "assignment", LONG_AGO + 1, 0);
+    convStore.suspendQueuedMessageDelivery(peer);
+    const turns = new Map([[id, { turnId: "original" }]]);
+    if (mode === "pressure") turns.set(peer, { turnId: "peer" });
+    journal.writeInterruptedTurns(turns);
+    const release = Promise.withResolvers<void>();
+    const now = Date.now;
+    let shift = 0, reads = 0, full = false;
+    const clock = spyOn(Date, "now").mockImplementation(() => now() + shift);
+    let fills: Promise<unknown>[] = [];
+    const load = loader.loadConversationOffThread;
+    const refuse = mode.startsWith("persistent") || mode.startsWith("later") || mode === "newer marker" || mode === "restart";
+    const reader = spyOn(loader, "loadConversationOffThread").mockImplementation(async (...args) => {
+      if (args[0] !== id || ++reads > 2) return load(...args);
+      if (reads === 1) {
+        if (mode === "pressure") {
+          fills = Array.from({ length: 128 }, (_, n) => load(`absent-${n}`).catch(() => null));
+          try { return await load(...args); }
+          catch (error) { full = String(error).includes("queue is full"); throw error; }
+        }
+        throw new Error("Conversation loader exited");
+      }
+      await release.promise;
+      if (refuse) throw new Error("Conversation loader timed out");
+      return load(...args);
+    });
+    const runs: string[] = [];
+    const results = new Map<string, orchestrator.AssistantTurnOutcome>();
+    const callbacks = (convId: string, ext: orchestrator.OrchestrationCallbacks): orchestrator.OrchestrationCallbacks => ({
+      ...ext, onHeaders() {}, onComplete() {},
+      streamMessageFn: async () => {
+        runs.push(convId);
+        if (mode === "provider error") throw new Error("Conversation loader exited");
+        return {
+          text: "resumed", thinking: "", stopReason: "stop",
+          blocks: [{ type: "text", text: "resumed" }], toolCalls: [], inputTokens: 1, outputTokens: 1,
+        };
+      },
+    });
+    const replay = orchestrator.orchestrateReplayConversation, send = orchestrator.orchestrateSendMessage;
+    const resume = spyOn(orchestrator, "orchestrateReplayConversation").mockImplementation(async (...args) => {
+      args[5] = callbacks(args[3], args[5]);
+      const outcome = await replay(...args);
+      results.set(args[3], outcome);
+      return outcome;
+    });
+    const restore = spyOn(orchestrator, "orchestrateSendMessage").mockImplementation(async (...args) => {
+      args[6] = callbacks(args[3], args[6]);
+      const outcome = await send(...args);
+      results.set(args[3], outcome);
+      return outcome;
+    });
+    const stop = { type: "abort", convId: id, expectedTurnId: "original", reason: "user" } as const;
+    try {
+      expect(recoverInterruptedStreams(server)).toEqual([...turns.keys()]);
+      const token = convStore.getStreamHandoffToken(id);
+      await until(() => reads >= 2 || results.has(id));
+      expect(reads).toBe(2);
+      expect(convStore.getStreamHandoffToken(id)).toBe(token);
+      expect(convStore.getStreamTurnId(id)).toBe("original");
+      if (mode === "pressure") {
+        await Promise.all(fills);
+        expect(full).toBe(true);
+        await until(() => results.has(peer));
+        expect(runs).toEqual([peer]);
+      }
+      if (mode === "stop") await handle(client, stop);
+      if (mode === "replacement") {
+        convStore.clearStreamHandoff(id);
+        convStore.tryBeginStreamHandoff(id, Date.now(), "successor");
+      }
+      if (mode === "assignment") {
+        removePendingSubagentNotificationsForConversation(id);
+        beginPendingSubagentNotification({ convId: peer }, id, "new assignment", LONG_AGO + 2, 0);
+      }
+      if (mode === "restart") {
+        lifecycle.beginDaemonShutdown("restart");
+        await recovery.prepareCatchableShutdownForReplay(0);
+      }
+      if (mode === "newer marker") journal.writeInterruptedTurns(new Map([[id, { turnId: "new" }]]));
+      if (refusedWrite) mkdirSync(temporary);
+      if (refuse) shift = 10_000; // The loader timed out beyond the admission budget.
+      release.resolve();
+      await until(() => results.has(id) || (refusedWrite && !convStore.isStreaming(id)));
+      if (mode === "replacement") expect(convStore.getStreamTurnId(id)).toBe("successor");
+      if (mode === "assignment") {
+        expect(listPendingSubagentNotifications({ childConvId: id })).toMatchObject([{ state: "running", task: "new assignment" }]);
+        expect(convStore.get(id)!.messages).toHaveLength(1);
+      }
+      if (mode === "restart") expect(results.get(id)?.shutdownRefused).toBe(true);
+      if (mode === "provider error") expect(results.get(id)?.ok).toBe(false);
+      expect(runs).toEqual(mode === "pressure" ? [peer, id] : mode === "provider error" ? [id] : []);
+      const marker = journal.readInterruptedTurns().get(id);
+      if (refuse && !refusedWrite) expect(marker?.turnId).toBe(mode === "newer marker" ? "new" : "original");
+      else expect(marker).toBeUndefined();
+      if (mode === "later prompt") {
+        convStore.setActiveJob(id, new AbortController(), Date.now());
+        recovery.journalLiveTurns([id]);
+        expect(journal.readInterruptedTurns().has(id)).toBe(false);
+      }
+      if (mode === "later stop") {
+        expect(recovery.acceptStreamStop(stop)).toBe(true);
+        expect(journal.readInterruptedTurns().get(id)?.stopped).toBe(true);
+      }
+      if (mode.startsWith("persistent")) {
+        if (pending) {
+          if (refusedWrite) {
+            rmSync(temporary, { recursive: true, force: true });
+            expect(report.mock.calls.some(([chat, event]) => chat === id && event.type === "error" && event.message.includes("restart record"))).toBe(true);
+          } else expect(marker?.verifyTask?.id).toBe(pending.id);
+          expect(listPendingSubagentNotifications({ childConvId: id })).toMatchObject([{ state: "running" }]);
+        }
+        results.clear();
+        expect(recoverInterruptedStreams(server)).toEqual([id]);
+        await until(() => results.has(id));
+        expect(results.get(id)?.ok).toBe(true);
+        expect(runs).toEqual([id]);
+        expect(journal.readInterruptedTurns().has(id)).toBe(false);
+        if (pending) expect(convStore.get(id)!.messages.filter(m => m.content === "assignment")).toHaveLength(1);
+      }
+    } finally {
+      release.resolve();
+      if (mode === "restart") recovery.acceptStreamStop(stop);
+      lifecycle.resetDaemonShutdownModeForTest();
+      if (refusedWrite) rmSync(temporary, { recursive: true, force: true });
+      report.mockRestore();
+      reader.mockRestore();
+      resume.mockRestore();
+      restore.mockRestore();
+      clock.mockRestore();
+      convStore.clearStreamHandoff(id);
+      convStore.clearActiveJob(id);
+      convStore.resumeQueuedMessageDelivery(peer);
+      journal.clearInterruptedStreamIds();
+      journal.clearLiveTurns();
     }
   },
 );

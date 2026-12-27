@@ -174,6 +174,8 @@ export function setUsageLimitRetryFloorForTest(ms: number | null): void {
 // ── Types ──────────────────────────────────────────────────────────
 
 export interface OrchestrationCallbacks {
+  /** Only the original restart admission may retry a transient loader refusal. */
+  interruptedLoad?: { current(): boolean; defer(): void };
   /** Called with response headers (for usage/rate-limit parsing). */
   onHeaders(headers: Headers): void;
   /** Called after the message completes (for usage refresh). */
@@ -500,8 +502,10 @@ async function orchestrateAssistantTurn(
   // falsely completed its detached notification with "Already streaming".
   // Daemon-owned queue/goal successors already carry their existing handoff.
   const ac = new RetryableStreamAbortController();
+  const recovery = ext.interruptedLoad;
+  if (recovery) ext = { ...ext, interruptedLoad: undefined };
   const run = async (options: AssistantTurnOptions) => {
-    try { return await orchestrateAdmittedAssistantTurn(server, client, reqId, convId, startedAt, ext, options, ac); }
+    try { return await orchestrateAdmittedAssistantTurn(server, client, reqId, convId, startedAt, ext, options, ac, recovery?.current); }
     catch (error) {
       // It threw before the part of the turn that ends its job whatever happens.
       if (convStore.getActiveJob(convId) === ac) {
@@ -526,7 +530,31 @@ async function orchestrateAssistantTurn(
     };
   }
   try {
-    return await run({ ...options, streamChainHandoff: true });
+    const admitted = { ...options, streamChainHandoff: true };
+    if (!recovery) return await run(admitted);
+    // Keep the same reservation across a burst of cold loads. The first
+    // active job consumes it. A successor must never inherit this retry.
+    const deadline = Date.now() + 5_000;
+    const delays = [25, 100, 500, 2_000];
+    let outcome = await run(admitted);
+    while (outcome.retryableAdmission) {
+      const delay = delays.shift();
+      const haveTime = delay !== undefined && Date.now() + delay <= deadline;
+      if (haveTime && !getDaemonShutdownMode()
+          && convStore.getStreamHandoffToken(convId) === admissionToken && recovery.current()) {
+        await Bun.sleep(delay);
+      }
+      if (convStore.getStreamHandoffToken(convId) !== admissionToken || !recovery.current()) {
+        return { ...outcome, retryableAdmission: undefined, aborted: true, error: "Turn handoff cancelled." };
+      }
+      if (getDaemonShutdownMode()) return { ...outcome, shutdownRefused: true };
+      if (!haveTime || Date.now() >= deadline) {
+        recovery.defer();
+        return outcome;
+      }
+      outcome = await run(admitted);
+    }
+    return outcome;
   } finally {
     // setActiveJob consumes this exact marker. Clear only a reservation that
     // survived failed/cancelled preflight; never erase a newer successor.
@@ -568,6 +596,7 @@ async function orchestrateAdmittedAssistantTurn(
   ext: OrchestrationCallbacks,
   options: AssistantTurnOptions,
   ac: RetryableStreamAbortController,
+  recoveryCurrent?: () => boolean,
 ): Promise<AssistantTurnOutcome> {
   using position = options.queueEntryId ? convStore.holdQueuedPosition(options.queueEntryId) : null;
   const acceptedHandoffToken = options.streamChainHandoff === true ? convStore.getStreamHandoffToken(convId) : undefined;
@@ -575,7 +604,8 @@ async function orchestrateAdmittedAssistantTurn(
     if (client) server.sendTo(client, { type: "error", reqId, convId, message });
     return { ok: false, blocks: [], tokens: 0, durationMs: Date.now() - startedAt, endedAt: Date.now(), error: message };
   };
-  const handoffLost = () => !acceptedHandoffToken || convStore.getStreamHandoffToken(convId) !== acceptedHandoffToken;
+  const handoffLost = () => !acceptedHandoffToken || convStore.getStreamHandoffToken(convId) !== acceptedHandoffToken
+    || recoveryCurrent?.() === false;
   const couldNotLoad = (error: unknown, phase: "load" | "prepare" = "load"): AssistantTurnOutcome => {
     const reason = error instanceof Error ? error.message : String(error);
     const message = `Could not ${phase} verified conversation: ${reason}`;
@@ -766,7 +796,7 @@ async function orchestrateAdmittedAssistantTurn(
   }
   // The preflight above can yield: Stop, a goal edit, or queued user input wins
   // over a continuation selected before that await.
-  if (acceptedHandoffToken && convStore.getStreamHandoffToken(convId) !== acceptedHandoffToken) {
+  if (acceptedHandoffToken && handoffLost()) {
     return buildErrorOutcome("Turn handoff cancelled.");
   }
   // Queued /replay and /compact have no prompt to commit. Like ordinary
@@ -843,7 +873,7 @@ async function orchestrateAdmittedAssistantTurn(
     }
     try {
       const handoffCancelled = () => {
-        if (convStore.getStreamHandoffToken(convId) === acceptedHandoffToken) return null;
+        if (!handoffLost()) return null;
         // Stop won after this turn ended a sleep: close the sleep the way Stop
         // does, rather than leaving chrono to replay it 30 s later.
         if (interruptedSleep) completeDeferredChronoSleepResume(interruptedSleep.id);

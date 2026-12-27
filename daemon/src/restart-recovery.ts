@@ -37,10 +37,12 @@ import {
   clearPendingSubagentNotifications,
   getSubagentNotificationRuntime,
   taskProgressFromHistory,
+  type PendingSubagentNotification,
   type SubagentProgress,
   type SubagentNotificationOutcome,
   parentsAwaitingSubagentReports,
   recoverSubagentQuestion,
+  runningSubagentNotificationId,
   listPendingSubagentNotifications,
   pendingSubagentNotificationsPath,
   settlePendingSubagentNotifications,
@@ -326,6 +328,29 @@ function buildRecoveryCallbacks(server: DaemonServer, convId: string) {
   };
 }
 
+/** Only before accepting a prompt or invoking its provider. A concurrent
+ * Stop or a newer journal entry takes precedence over this refused read. */
+function deferInterruptedLoad(server: DaemonServer, convId: string, notification?: PendingSubagentNotification): void {
+  unconsumedRecovery = true;
+  try {
+    const turns = readInterruptedTurns();
+    if (!turns.has(convId)) {
+      const verifyTask = notification && { id: notification.id, startedAt: notification.childStartedAt };
+      turns.set(convId, { turnId: convStore.getStreamTurnId(convId), ...(verifyTask ? { verifyTask } : {}) });
+      writeInterruptedTurns(turns);
+    }
+    log("warn", `restart-recovery: deferred interrupted turn for ${convId} after transient load refusals`);
+  } catch (error) {
+    // The child's independent running notice can still restore its prompt.
+    // Do not convert a journal failure into a terminal reply to its parent.
+    log("error", `restart-recovery: could not retain deferred replay of ${convId}: ${error}`);
+    server.sendToSubscribers(convId, {
+      type: "error", convId,
+      message: "The turn could not resume and its restart record could not be saved. Check the conversation before replaying.",
+    });
+  }
+}
+
 /**
  * `alsoReplay`: conversations to replay even if no stream was recorded as interrupted.
  * `progress`: what readSubagentProgress found; what it lacks is read here.
@@ -505,10 +530,16 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
     }
 
     scheduled.push(convId);
-    const callbacks = buildRecoveryCallbacks(server, convId);
     const replayTurnId = interrupted.get(convId)?.turnId;
     const adopted = alsoReplay.includes(convId) ? getClaudeCodeSession(convId) : undefined;
     const pendingNotification = runningNotifications.find((record) => record.childConvId === convId);
+    const callbacks = {
+      ...buildRecoveryCallbacks(server, convId),
+      interruptedLoad: {
+        current: () => convStore.hasConversation(convId) && runningSubagentNotificationId(convId) === pendingNotification?.id,
+        defer: () => deferInterruptedLoad(server, convId, pendingNotification),
+      },
+    };
     if (pendingNotification) {
       const taskAlreadyStarted = checked.get(pendingNotification.id)?.started ?? alsoReplay.includes(convId);
       log("info", `restart-recovery: ${taskAlreadyStarted ? "replaying" : "restoring"} interrupted subagent ${convId} for parent ${pendingNotification.parentConvId}`);
@@ -543,7 +574,7 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
       void trackReplay(convId, turn, adopted, pendingNotification.id).then((outcome) => {
         // The running record may still be the only copy of the task prompt.
         // Settling it as failed would leave an empty conversation to replay.
-        if (outcome.shutdownRefused || !canFinishSubagentAdmission(convId, pendingNotification.id)) return;
+        if (outcome.shutdownRefused || outcome.retryableAdmission || !canFinishSubagentAdmission(convId, pendingNotification.id)) return;
         getSubagentNotificationRuntime(server)?.complete(convId, outcome);
         if (outcome.ok) {
           log("info", `restart-recovery: subagent replay completed for ${convId}`);
