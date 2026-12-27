@@ -2306,9 +2306,6 @@ async function orchestrateAdmittedAssistantTurn(
       persistCompletedTurnPrefix();
     },
     drainNextTurnMessages: (taken, reason, previousReceipt) => convStore.storeTakenMessages(taken, async () => {
-      // A second receipt needs the first prompt in both the stored
-      // checkpoint prefix and the agent's in-memory transcript.
-      if (previousReceipt) await previousReceipt;
       // A steer can interrupt generation before any tool call. Other input
       // must stay queued until a real boundary, even when a steer arrives.
       const steerOnly = reason === "preemption" && !preemptedAtBoundary;
@@ -2329,6 +2326,9 @@ async function orchestrateAdmittedAssistantTurn(
       if (taken && drained.length < taken.length) {
         log("warn", `orchestrator: ${convId}: provider took ${taken.length - drained.length} queued message(s) already in the turn; not injecting again`);
       }
+      // Claim before waiting so an overlapping duplicate cannot retry
+      // a failed save. Then build on the preceding stored and live prefix.
+      if (previousReceipt) await previousReceipt;
       if (drained.length === 0) return [];
       // Only a durable prompt keeps its claim. An early exit (including a
       // rejected hash lookup) must let the provider repeat the receipt.

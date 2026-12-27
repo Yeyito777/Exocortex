@@ -851,7 +851,9 @@ describe("instant steering", () => {
         const prepare = spyOn(loader, "prepareArchiveHashes");
         for (let i = 0; i < skip; i++) prepare.mockResolvedValueOnce(undefined);
         prepare.mockRejectedValueOnce(new Error("lookup failed"));
-        try { counts.push(await receipt()); }
+        // A concurrent duplicate belongs to the same attempt. Only a
+        // fresh receipt after the failure should try to save again.
+        try { counts.push(...await Promise.all([receipt(), receipt()])); }
         finally { prepare.mockRestore(); }
       }
       counts.push(await receipt(), await receipt());
@@ -859,7 +861,7 @@ describe("instant steering", () => {
     };
     const outcome = await orchestrateSendMessage(server() as never, null, undefined, convId, "start", Date.now(), callbacks(fakeStream));
     expect(outcome.ok).toBe(true);
-    expect(counts).toEqual(["lookup failed", "lookup failed", 2, 0]);
+    expect(counts).toEqual(["lookup failed", 0, "lookup failed", 0, 2, 0]);
     expect(calls).toBe(1);
     expect(loadPersisted(convId)!.messages.flatMap(message => message.metadata?.queueEntryId ?? [])).toEqual(["retry-first", "retry-second"]);
     expect(getQueuedMessages(convId)).toEqual([]);
