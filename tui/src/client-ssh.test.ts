@@ -604,6 +604,37 @@ describe("DaemonClient SSH routing", () => {
     }
   });
 
+  test("a superseded probe cannot steal the next reconnect to the same SSH alias", async () => {
+    const first = respondingProbe();
+    const old = new FakeProcess();
+    const next = respondingProbe();
+    const processes = [first, old, next];
+    const client = new DaemonClient(() => {}, "/tmp/local.sock", false, {
+      spawnSshProcess: () => processes.shift()!,
+    });
+    try {
+      client.ssh("connect", "mock");
+      await waitFor(() => client.remoteAlias === "mock");
+      (await client.connect()).releaseBootstrapEvents?.();
+      first.emit("close", 255, null);
+      const previous = client.connect();
+      old.stdout.write(JSON.stringify({ type: "pong", reqId: probePing(old)!.reqId }) + "\n");
+      // The probe has answered but adoption still waits on its continuation.
+      await Promise.resolve();
+      client.disconnect();
+      client.subscribe("next");
+      const [stale, fresh] = await Promise.allSettled([previous, client.connect()]);
+      expect(stale.status).toBe("rejected");
+      expect(fresh.status).toBe("fulfilled");
+      if (fresh.status === "fulfilled") fresh.value.releaseBootstrapEvents?.();
+      expect(old.killed).toBe(true);
+      expect(old.input).not.toContain('"type":"subscribe"');
+      expect(next.input.match(/"type":"subscribe"/g)).toHaveLength(1);
+    } finally {
+      client.disconnect();
+    }
+  });
+
   test("a blackholed reconnect times out without consuming queued commands and can retry", async () => {
     const first = respondingProbe();
     const stalled = new FakeProcess();

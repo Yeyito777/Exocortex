@@ -453,7 +453,7 @@ export class DaemonClient {
     this.sshProbeRequests = requests;
   }
 
-  private async probeSshReconnect(alias: string): Promise<ProbedSshConnection> {
+  private async probeSshReconnect(alias: string): Promise<{ connection: ProbedSshConnection; transport: ClientTransport }> {
     const probe = probeSshProxyWithFallback(alias, {
       spawnProcess: this.spawnSshProcess,
       timeoutMs: this.sshProbeTimeoutMs,
@@ -472,12 +472,7 @@ export class DaemonClient {
     this.socket = transport;
     this._connected = false;
     try {
-      const connection = await probe.promise;
-      if (this.socket !== transport || this.sshAlias !== alias || this.intentionalDisconnect) {
-        try { connection.process.kill(); } catch { /* already gone */ }
-        throw new Error("SSH route was superseded");
-      }
-      return connection;
+      return { connection: await probe.promise, transport };
     } catch (error) {
       if (this.socket === transport && this.sshAlias === alias && !this.intentionalDisconnect) {
         const message = `Could not connect through SSH alias ${alias}: ${error instanceof Error ? error.message : String(error)}`;
@@ -499,7 +494,15 @@ export class DaemonClient {
       probed = this.pendingSshConnection;
       this.pendingSshConnection = null;
     } else {
-      probed = await this.probeSshReconnect(alias);
+      const { connection, transport } = await this.probeSshReconnect(alias);
+      // Check ownership after the last await. A new attempt for this same
+      // alias may already own the offline queue when this one resumes.
+      if (this.socket !== transport || this.sshAlias !== alias || this.intentionalDisconnect) {
+        try { connection.process.kill(); } catch { /* already gone */ }
+        this.handleSocketClose(transport, false);
+        throw new Error("SSH route was superseded");
+      }
+      probed = connection;
     }
     return new Promise((resolve, reject) => {
       const process = probed.process;
