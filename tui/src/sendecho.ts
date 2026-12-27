@@ -222,7 +222,7 @@ export function takeRejectedDirectSend(state: RenderState, reqId: string | undef
   const index = state.messages.indexOf(send.message);
   if (index !== -1) state.messages.splice(index, 1);
   // A turn the daemon started meanwhile may have taken over pendingAI.
-  if (state.pendingAI?.metadata?.startedAt === startedAt && !state.pendingAI.metadata.streamTurnId && state.pendingAI.blocks.length === 0) clearPendingAI(state);
+  if (send.convId === state.convId && state.pendingAI?.metadata?.startedAt === startedAt && !state.pendingAI.metadata.streamTurnId && state.pendingAI.blocks.length === 0) clearPendingAI(state);
   return send;
 }
 
@@ -251,8 +251,8 @@ export function settleRejectedDirectSend(
     daemon.queueMessage(send.convId, text, "message-end", images, { queueId, ...(replyTo ? { replyTo } : {}) });
     return "queued";
   }
-  restoreToPrompt(state, send.message);
-  if (!chatViewActive(state) || send.convId !== state.convId) return "restored";
+  if (!restoreRefusedPrompt(state, send, message)) return "chat";
+  if (!chatViewActive(state)) return "restored";
   // The chat keeps his bubble where he sent it, marked, as for a send while a turn runs.
   recordFailedSend(state, { convId: send.convId, text, images, reason: message, at: send.startedAt });
   return "chat";
@@ -277,6 +277,8 @@ export interface FailedSend {
   images?: ImageAttachment[];
   /** The entry in the history. */
   message: SystemMessage;
+  /** If refused offscreen, return the send once to its own empty prompt. */
+  restore?: UserMessage;
 }
 
 export function failedSendFor(state: Pick<RenderState, "failedSends">, message: Message): FailedSend | undefined {
@@ -326,10 +328,31 @@ export function recordFailedSend(
   return failed;
 }
 
+/** Never append a background refusal to what the owner is typing elsewhere. */
+export function restoreRefusedPrompt(state: RenderState, send: Pick<UnconfirmedSend, "convId" | "startedAt" | "message">, reason: string): boolean {
+  if (send.convId !== state.convId) {
+    const { text, images } = send.message;
+    recordFailedSend(state, { convId: send.convId, text, images, at: send.startedAt, reason }).restore = send.message;
+    return false;
+  }
+  const quote = send.message.metadata?.replyTo;
+  if (!state.inputBuffer && !state.pendingImages.length && quote && state.replyTarget?.convId !== send.convId) {
+    state.replyTarget = { convId: send.convId, quote };
+  }
+  restoreToPrompt(state, send.message);
+  return true;
+}
+
 /** A snapshot replaced the history: the refused sends of this conversation go back where they were. */
 export function restoreFailedSends(state: RenderState, convId: string): void {
   for (const failed of state.failedSends) {
-    if (failed.convId === convId && !state.messages.includes(failed.message)) insertFailedSend(state, failed);
+    if (failed.convId !== convId) continue;
+    if (!state.messages.includes(failed.message)) insertFailedSend(state, failed);
+    if (failed.restore && state.convId === convId && !state.inputBuffer && !state.pendingImages.length
+        && state.replyTarget?.convId !== convId && !state.queuePrompt) {
+      restoreRefusedPrompt(state, { convId, startedAt: failed.at, message: failed.restore }, failed.reason);
+      delete failed.restore;
+    }
   }
 }
 

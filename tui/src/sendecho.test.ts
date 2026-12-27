@@ -60,6 +60,32 @@ function conversationLoaded(entries: DisplayEntry[]): Event {
 const userTexts = (state: RenderState) => state.messages.filter(message => message.role === "user").map(message => (message as UserMessage).text);
 
 describe("optimistic direct sends", () => {
+  test("a refusal after switching chats returns the send only to its own empty prompt", () => {
+    const state = openState();
+    const daemon = fakeDaemon();
+    const images: ImageAttachment[] = [{ mediaType: "image/png", base64: "YQ==", sizeBytes: 1 }];
+    const old = send(state, "first chat", 1000, images);
+    const reply = { id: "prior", author: "agent" as const, at: 300, excerpt: "first" };
+    old.metadata!.replyTo = reply;
+    handleEvent({ ...conversationLoaded([]), convId: "different" } as Event, state, daemon);
+    state.inputBuffer = "unrelated draft";
+    state.pendingAI = createPendingAI(1000, MODEL);
+    const current = state.pendingAI;
+    handleEvent({ type: "error", reqId: turnRequestId(1000, 1), convId: CONV, message: "not accepted" }, state, daemon);
+    expect(state.inputBuffer).toBe("unrelated draft");
+    expect(state.pendingImages).toEqual([]);
+    expect(state.pendingAI).toBe(current);
+    handleEvent(conversationLoaded([earlierAnswer]), state, daemon);
+    expect(state.inputBuffer).toBe("unrelated draft");
+    state.inputBuffer = "";
+    handleEvent(conversationLoaded([earlierAnswer]), state, daemon);
+    expect(state.inputBuffer).toBe("first chat");
+    expect(state.pendingImages).toEqual(images);
+    expect(state.replyTarget).toMatchObject({ convId: CONV, quote: reply });
+    state.inputBuffer = "";
+    handleEvent(conversationLoaded([earlierAnswer]), state, daemon);
+    expect(state.inputBuffer).toBe("");
+  });
   test("a history refresh that predates the send keeps its bubble and spinner", () => {
     const state = openState();
     const daemon = fakeDaemon();
