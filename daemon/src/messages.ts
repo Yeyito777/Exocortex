@@ -1100,12 +1100,13 @@ export function buildHistoryTurnMap(messages: StoredMessage[]): number[] {
 
 /** Count user-visible turns for summaries/UI, excluding non-turn status entries. */
 export function countConversationMessages(messages: readonly StoredMessage[]): number {
-  return (archiveWindow(messages as StoredMessage[])?.sparse?.messageCount ?? 0) + messages.filter((msg) =>
+  const archived = archiveWindow(messages as StoredMessage[])?.sparse?.messageCount ?? 0;
+  return messages.reduce((count, msg) =>
     msg.role !== "system_instructions"
     && !isModelVisibleSystemNotice(msg)
     && msg.metadata?.kind !== CONTEXT_COMPACTION_FINISHED_KIND
     && msg.metadata?.kind !== LEGACY_CALL_STATUS_KIND
-  ).length;
+      ? count + 1 : count, archived);
 }
 
 export type PersistedConversationSummary = Omit<

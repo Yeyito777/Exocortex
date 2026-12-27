@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { checkpointTailHasher, updateCheckpointTailHash } from "./checkpoint-tail-integrity";
 import {
+  CONTEXT_COMPACTION_FINISHED_KIND,
+  LEGACY_CALL_STATUS_KIND,
+  countConversationMessages,
+  createMessageMetadata,
+  createModelVisibleSystemNotice,
   createStoredUserContextCheckpoint,
   currentReplayHistoryPrefix,
   historyPrefixHash,
@@ -44,6 +49,25 @@ function conversation(messages: StoredMessage[]): Conversation {
     toolPolicy: null,
   };
 }
+
+test("counting visible messages does not make a second array of them", () => {
+  let copies = 0;
+  class Transcript extends Array<StoredMessage> {
+    static get [Symbol.species]() { copies++; return Array; }
+  }
+  const metadata = createMessageMetadata(1, "gpt-6.1-sol");
+  const messages = new Transcript(
+    { role: "system_instructions", content: "hidden", metadata: null },
+    { role: "system", content: "visible", metadata: null },
+    createModelVisibleSystemNotice("notice", "gpt-6.1-sol", "notice"),
+    { role: "user", content: "question", metadata },
+    { role: "system", content: "checkpoint", metadata: { ...metadata, kind: CONTEXT_COMPACTION_FINISHED_KIND } },
+    { role: "assistant", content: "status", metadata: { ...metadata, kind: LEGACY_CALL_STATUS_KIND } },
+    { role: "assistant", content: "answer", metadata },
+  );
+  expect(countConversationMessages(messages)).toBe(3);
+  expect(copies).toBe(0);
+});
 
 test("preserves persisted replay bytes across checkpoint and unwind boundaries", () => {
   const messages: StoredMessage[] = [
