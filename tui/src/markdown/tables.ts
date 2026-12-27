@@ -202,6 +202,21 @@ function wrapCellContent(text: string, width: number, naturalColumnWidth: number
   return result.length > 0 ? { lines: result, join: joins } : { lines: [""], join: [""] };
 }
 
+interface TableRow {
+  source: string;
+  cells: string[];
+  widths: number[];
+}
+
+/** The last table in a streaming block, at the same width and theme. */
+export interface StreamingTable {
+  rows: Array<TableRow | null>;
+  columns: number[];
+  starts: number[];
+  lines: string[];
+  links: LinkSpan[][];
+}
+
 /**
  * Render a block of consecutive table lines using box-drawing characters.
  * When a table is too wide, columns are proportionally shrunk and cell
@@ -220,39 +235,31 @@ export function renderTableBlock(
   maxWidth: number,
   bgRestore?: string,
   links: LinkSpan[][] = [],
+  previous?: StreamingTable,
+  onStreamingTable?: (table: StreamingTable) => void,
 ): string[] | null {
   const hasSeparator = tableLines.some(l => isTableSeparator(l));
   if (!hasSeparator || tableLines.length < 2) return null;
 
-  const dataRows: string[][] = [];
-  const isSep: boolean[] = [];
-
+  const dataRows: Array<TableRow | null> = [];
+  const naturalWidths: number[] = [];
   for (const line of tableLines) {
     if (isTableSeparator(line)) {
-      isSep.push(true);
-      dataRows.push([]); // placeholder
-    } else {
-      isSep.push(false);
-      dataRows.push(parseTableCells(line, bgRestore != null));
+      dataRows.push(null);
+      continue;
+    }
+    let row = previous?.rows[dataRows.length];
+    if (row?.source !== line) {
+      const cells = parseTableCells(line, bgRestore != null);
+      row = { source: line, cells, widths: cells.map(cell => termWidth(stripMarkdown(cell))) };
+    }
+    dataRows.push(row);
+    for (let c = 0; c < row.widths.length; c++) {
+      naturalWidths[c] = Math.max(naturalWidths[c] ?? 1, row.widths[c]);
     }
   }
-
-  // Only count rows that actually have cell data (skip separator placeholders)
-  const contentRows = dataRows.filter(r => r.length > 0);
-  if (contentRows.length === 0) return null;
-
-  const numCols = Math.max(...contentRows.map(r => r.length));
-
-  // Calculate natural column widths from *visible* content (markdown stripped).
-  const naturalWidths: number[] = new Array(numCols).fill(0);
-  for (const row of contentRows) {
-    for (let c = 0; c < Math.min(row.length, numCols); c++) {
-      naturalWidths[c] = Math.max(naturalWidths[c], termWidth(stripMarkdown(row[c])));
-    }
-  }
-  for (let c = 0; c < numCols; c++) {
-    naturalWidths[c] = Math.max(naturalWidths[c], 1);
-  }
+  const numCols = naturalWidths.length;
+  if (!numCols) return null;
 
   // Overhead: │ on left + ( space + content + space + │ ) per column
   const overhead = 1 + numCols * 3;
@@ -272,13 +279,24 @@ export function renderTableBlock(
   // Top border: ┌───┬───┐
   result.push("┌" + colWidths.map(w => "─".repeat(w + 2)).join("┬") + "┐");
 
+  // A wider cell can reflow every earlier row. Only keep the rendered
+  // lines and their link offsets when the final column widths agree.
+  const keep = previous && previous.columns.length === numCols && colWidths.every((w, c) => w === previous.columns[c]);
+  const starts: number[] = [];
   for (let i = 0; i < dataRows.length; i++) {
-    if (isSep[i]) {
+    if (onStreamingTable) starts.push(result.length);
+    const row = dataRows[i];
+    if (!row) {
       // Separator: ├───┼───┤
       result.push("├" + colWidths.map(w => "─".repeat(w + 2)).join("┼") + "┤");
+    } else if (keep && row === previous.rows[i]) {
+      for (let j = previous.starts[i]; j < previous.starts[i + 1]; j++) {
+        links[result.length] = previous.links[j];
+        result.push(previous.lines[j]);
+      }
     } else {
       // Data row — wrap each cell, then render line-by-line
-      const cells = dataRows[i];
+      const cells = row.cells;
       const linked = colWidths.map((w, c) => bgRestore && /\]\(|https?:\/\//i.test(cells[c] || "")
         ? wrapLinkedParagraphs([cells[c]], w, bgRestore) : null);
       const wrapped = colWidths.map((w, c) => linked[c] ?? wrapCellContent(cells[c] || "", w, naturalWidths[c]));
@@ -310,7 +328,9 @@ export function renderTableBlock(
   }
 
   // Bottom border: └───┴───┘
+  if (onStreamingTable) starts.push(result.length);
   result.push("└" + colWidths.map(w => "─".repeat(w + 2)).join("┴") + "┘");
+  onStreamingTable?.({ rows: dataRows, columns: colWidths, starts, lines: result, links });
 
   return result;
 }

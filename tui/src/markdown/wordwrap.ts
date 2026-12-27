@@ -2,7 +2,7 @@ import type { ChatTitles } from "../chatrefs";
 import { theme } from "../theme";
 import { formatMarkdownChunks, stripMarkdown, termWidth, sliceByWidth, isHorizontalRule } from "./formatting";
 import { FENCE_OPEN_RE, isFenceClose, renderCodeBlockWrapped, stripFenceIndent, type StreamingFence } from "./codeblocks";
-import { isTableLine, renderTableBlock } from "./tables";
+import { isTableLine, renderTableBlock, type StreamingTable } from "./tables";
 import { DISPLAY_PLACEHOLDER, extractDisplayMath, mathFenceTex, renderDisplayMath, renderInlineMathLines, type ExtractedDisplayMath } from "./math";
 import type { WrapCopyLine, WrapImage, WrapImageRow } from "../textwrap";
 import type { LinkSpan } from "../links";
@@ -27,6 +27,8 @@ export interface MarkdownWrapOptions {
   onStablePrefix?: (offset: number, rows: number) => void;
   previousFence?: StreamingFence;
   onStreamingFence?: (fence: StreamingFence) => void;
+  previousTable?: StreamingTable;
+  onStreamingTable?: (table: StreamingTable) => void;
   /**
    * Renders a display block (`tex` without delimiters, `source` the original
    * delimited fragment) as image rows, or returns null to keep the Unicode text.
@@ -194,7 +196,7 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
       }
       const tableLines = inputLines.slice(start, i);
       const tableLinks: LinkSpan[][] = [];
-      const rendered = renderTableBlock(tableLines, width, bgRestore, tableLinks);
+      const rendered = renderTableBlock(tableLines, width, bgRestore, tableLinks, options.previousTable, options.onStreamingTable);
       if (!rendered) {
         wrapParagraphBlock(tableLines, width, result, cont, join, copy, bgRestore, links, options.titles);
         continue;

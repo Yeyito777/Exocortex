@@ -1,6 +1,7 @@
 import { heapStats } from "bun:jsc";
 import { describe, expect, spyOn, test } from "bun:test";
 import * as highlighting from "./markdown/highlight";
+import * as formatting from "./markdown/formatting";
 import {
   renderAdaptiveUserMessageRows,
   renderBlockCached,
@@ -117,6 +118,32 @@ describe("rehydrated block render caching", () => {
     update(lead.replace("ts", "py") + "  # Changed language");
     update(block.text.replace("value9", "different"), 14);
     update(block.text + " and width", 14);
+  });
+
+  test("a streaming table measures only new rows and rewraps when columns change", () => {
+    const block: Block = { type: "text", text: "\n" };
+    paint(block, 60);
+    const header = "| Name | Documentation |\n|---|---|\n";
+    const row = (i: number) => `| **item ${i}** | [file ${i}](https://example.org/${i}) |\n`;
+    const update = (text: string, width = 60) => {
+      block.text = text;
+      const expected = renderBlockCached({ ...block }, width, [], [], false);
+      const measure = spyOn(formatting, "stripMarkdown");
+      try {
+        expect(paint(block, width)).toEqual(expected);
+        return measure.mock.calls.length;
+      } finally {
+        measure.mockRestore();
+      }
+    };
+    update(header + Array.from({ length: 80 }, (_, i) => row(i)).join(""));
+    expect(update(block.text + row(80))).toBe(2);
+    update(block.text + "| growing |");
+    update(block.text + " and changing");
+    update(block.text + " | third column |\n");
+    update(block.text.replace("item 14", "a longer name [replacement](file.md)"));
+    update(block.text, 24);
+    update(header + row(1) + "\n" + header + row(1) + row(2));
   });
 
   test("reuses presentation after JSON reload without reusing mutable blocks", () => {

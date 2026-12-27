@@ -23,6 +23,7 @@ import { resolveToolDisplay } from "./toolstyles";
 import { chronoCallLine, formatChronoProgress, type ChronoCallProgress } from "@exocortex/shared/chrono";
 import { CODE_GUTTER, type StreamingFence } from "./markdown/codeblocks";
 import { formatMarkdownChunks } from "./markdown/formatting";
+import type { StreamingTable } from "./markdown/tables";
 import { mayContainDisplayMath } from "./markdown/math";
 import { highlightLine } from "./markdown/highlight";
 import { RehydratedRenderCache } from "./rehydrated-render-cache";
@@ -36,12 +37,14 @@ interface MarkdownStream {
   previous?: BlockCacheEntry;
   prefix?: MarkdownPrefix;
   fence?: StreamingFence;
+  table?: StreamingTable;
 }
 
 interface BlockCacheEntry {
   titles?: ChatTitles;
   prefix?: MarkdownPrefix;
   fence?: StreamingFence;
+  table?: StreamingTable;
   /** Exact mutable source content at render time (detects rewrites, not just growth). */
   contentKey: string;
   /** The block fields `contentKey` was derived from, compared by identity first. */
@@ -517,6 +520,7 @@ export function renderBlockCached(
   const entry: BlockCacheEntry = {
     prefix: stream?.prefix,
     fence: stream?.fence,
+    table: stream?.table,
     titles,
     contentKey,
     sourceRefs,
@@ -617,6 +621,8 @@ function renderBlock(
           titles,
           previousFence: stream?.previous?.fence,
           onStreamingFence: stream ? fence => { stream.fence = fence; } : undefined,
+          previousTable: stream?.previous?.table,
+          onStreamingTable: stream ? table => { stream.table = table; } : undefined,
           onStablePrefix: incremental ? (end, rows) => {
             incremental.prefix = { text: text.slice(0, offset + end), rows: lines.length + rows };
           } : undefined,
