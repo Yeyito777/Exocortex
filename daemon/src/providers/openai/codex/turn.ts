@@ -606,7 +606,13 @@ async function runTurn(
     if (turnId) interrupt(turnId);
     // As Exocortex's own tools do, an interrupted turn stops what it started (Codex leaves yielded commands running).
     void server.request("thread/backgroundTerminals/clean", { threadId }).catch(() => {});
-    cancelTimer ??= setTimeout(() => settle({ status: "interrupted", error: null }), watch.cancelGraceMs);
+    cancelTimer ??= setTimeout(() => {
+      // A queue save can hold completed tool results past the grace period.
+      // End at the same wire boundary as a real interruption, behind those
+      // frames. Before turn/start replies there is no transcript to drain.
+      if (turnId) onNotification("turn/completed", { turn: { id: turnId, status: "interrupted" } });
+      else settle({ status: "interrupted", error: null });
+    }, watch.cancelGraceMs);
     cancelTimer.unref?.();
   };
   signal?.addEventListener("abort", onAbort, { once: true });

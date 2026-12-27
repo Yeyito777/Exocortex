@@ -1720,6 +1720,41 @@ describe("Codex turns on the app-server", () => {
     }
   });
 
+  test("Stop during a queue save preserves tool results received before the cancellation deadline", async () => {
+    const controller = new AbortController();
+    const saving = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const rounds: ProviderRound[] = [];
+    const command = { type: "commandExecution", id: "cmd", command: "build" };
+    useScriptedServer([
+      ["turn/started", { turn: { id: "turn-1" } }],
+      ["item/started", { item: { type: "userMessage", clientId: "q" } }],
+      ["item/started", { item: command }],
+      ["item/completed", { item: { ...command, exitCode: 0, aggregatedOutput: "built" } }],
+    ]);
+    setCodexTurnWatchForTest({ cancelGraceMs: 100 });
+    jest.useFakeTimers({ now: Date.now() });
+    try {
+      const turn = runCodexTurn("conv-stop-save", [{ role: "user", content: "go" }], "gpt-6.3-astra", turnCallbacks(rounds, {
+        onQueuedInput: async () => { saving.resolve(); await release.promise; return []; },
+      }), {
+        signal: controller.signal, tools: toolDefs, workingDirectory: cwd,
+        queuedInput: { pending: () => [{ id: "q", timing: "steer", text: "continue" }], subscribe: () => () => {} },
+      }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+      await saving.promise;
+      controller.abort();
+      jest.advanceTimersByTime(100);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      release.resolve();
+      await expect(turn).rejects.toMatchObject({ name: "AbortError" });
+      expect(rounds).toHaveLength(1);
+      expect(rounds[0].messages[1].content).toMatchObject([{ tool_use_id: "cmd", content: "built", is_error: false }]);
+    } finally {
+      release.resolve();
+      jest.useRealTimers();
+    }
+  });
+
   test("offline cancellation releases a blocked turn/start and interrupts the late reply by id", async () => {
     useFakeServer("blocked-start");
     setCodexTurnWatchForTest({ isOnline: () => false, tickMs: 5, silentMs: 0, cancelGraceMs: 20 });
