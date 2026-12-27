@@ -4800,7 +4800,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         const copySeq = watch ? nextCopySeq++ : undefined;
         // A copy the daemon keeps a record of needs no description of it.
         const record = typeof cmd.baseCopy === "number" ? copyRecords.get(client)?.get(cmd.convId) : undefined;
-        const fromCopy = record?.seq === cmd.baseCopy ? record
+        // A push can advance the record between the first answer and its
+        // backfill. Keep both deltas relative to the copy in this request.
+        const fromCopy = record && record.seq === cmd.baseCopy ? copyBase(record)
           : record?.previous?.seq === cmd.baseCopy ? record?.previous : undefined;
         const liveBase = fromCopy ? fromCopy.live ?? undefined
           : client.capabilities?.has("history-push") && isLiveBlocksBase(cmd.liveBase) ? cmd.liveBase : undefined;
@@ -4886,6 +4888,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             });
           }
         }
+        // Live text blocks grow in place while the worker reads the older
+        // page. Remember the text the client received before yielding.
+        const live = loaded.full.pendingAI ?? null;
+        const described = copySeq !== undefined && live ? describeLiveBlocks(live.blocks) : null;
         // Last, so nothing the first paint needs waits behind it on the wire.
         // Of the same snapshot as the loaded page, so it ends where that begins.
         let backfillPage: ConversationHistoryLoadedEvent | null = null;
@@ -4912,11 +4918,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         }
         // The connection may have closed while we awaited either page.
         if (copySeq !== undefined && !client.socket?.destroyed) {
-          const live = loaded.full.pendingAI ?? null;
-          const described = live ? describeLiveBlocks(live.blocks) : null;
           watchCopy(client, loadedConvId, {
             seq: copySeq,
-            ...(fromCopy ? { previous: copyBase(fromCopy) } : {}),
+            ...(fromCopy ? { previous: fromCopy } : {}),
             request: { turns: cmd.turns, viewport: cmd.viewport, ...(backfill ? { backfillTurns: backfill.turns } : {}) },
             rev: loaded.full.historyRev ?? convStore.getHistoryRev(loadedConvId),
             page: nextPage ?? pageBase(loaded.full.entries),

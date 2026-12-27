@@ -215,6 +215,26 @@ describe("watched copies (history_push)", () => {
     expect(catchup).not.toHaveProperty("blocks");
   });
 
+  test("a live chunk arriving during backfill extends the copy actually sent", async () => {
+    const id = conversation(60);
+    const { run, open, server, sent } = harness();
+    startTurn(id, "before");
+    server.sendTo.mockImplementation((_client, event) => {
+      sent.push(structuredClone(event));
+      // The worker can yield while getting this page. Advance the live
+      // block by the same point even when the test store reads it inline.
+      if ((event as { type: string }).type === "conversation_history_loaded") {
+        appendToStreamingBlock(id, "thinking", " during");
+      }
+    });
+    const [first] = await run(open(id, { peek: true }));
+    expect(first.initialBackfillReqId).toBeDefined();
+    expect(first.pendingAI.blocks).toEqual([{ type: "thinking", text: "before" }]);
+    appendToStreamingBlock(id, "thinking", " after");
+    const [second] = await run(open(id, { baseCopy: first.copySeq }));
+    expect(second.pendingAI).toMatchObject({ blocksBase: { keep: 0, extend: " during after" }, blocks: [] });
+  });
+
   test("a quick return can still use the copy from before the unsubscribe push", async () => {
     const id = conversation(60);
     const { run, open } = harness();

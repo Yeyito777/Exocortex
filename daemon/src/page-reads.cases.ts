@@ -340,6 +340,35 @@ test("a push has the pages an open would send, wherever they are read", async ()
     expect(events[0]).toMatchObject({ type: "conversation_loaded", baseCopy: push!.copySeq, entries: [], historyRev: push!.rev! });
     expect(readHere.mock.calls.length > 0).toBe(read.length === 0);
   }
+
+  // A push can cross the backfill of a peek. Both answers to the peek
+  // must still be encoded against the one copy named in its request.
+  const { send, events, pushes, copySeq } = await watching({ peek: true });
+  const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  let held = false;
+  using _slow = readWith({
+    read: async request => {
+      const pages = await reader.read(request);
+      if (!pages || held) return pages;
+      held = true;
+      const delayed = release.promise.then(() => pages.older);
+      return { ...pages, get older() { started.resolve(); return delayed; } };
+    },
+  });
+  const peek = send(open({ peek: true, watch: true, baseCopy: copySeq }));
+  try {
+    await Promise.race([started.promise, peek]);
+    expect(events[0]).toMatchObject({ type: "conversation_loaded", baseCopy: copySeq });
+    say("during the backfill");
+    const [push] = await pushes();
+    expect(push).toMatchObject({ base: copySeq });
+    expect(push!.copySeq).not.toBe(copySeq);
+  } finally {
+    release.resolve();
+    await peek;
+  }
+  const older = events.find(event => event.type === "conversation_history_loaded");
+  expect(older?.baseCopy).toBe(copySeq);
 });
 
 test("leaving a chat is answered at once and its copy follows, unless it was opened again meanwhile", async () => {
