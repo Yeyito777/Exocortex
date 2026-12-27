@@ -24,6 +24,7 @@ import { ConversationWorkspaceRestoreError, assertConversationWorkspaceRestorabl
 import * as streaming from "./streaming";
 import { getDaemonShutdownMode } from "./daemon-lifecycle";
 import * as messageQueue from "./message-queue";
+import { acknowledgeSubagentNotification, isEditedQueuedNotice } from "./subagent-notifications";
 import { log } from "./log";
 import { job } from "./freeze-monitor";
 import { notifyConversationRemoved, notifyConversationRemoving } from "./conversation-lifecycle";
@@ -76,7 +77,8 @@ export {
   persistQueuedMessagesSnapshot,
   suspendQueuedMessageDelivery, resumeQueuedMessageDelivery, isQueuedMessageDeliverySuspended,
   loadQueuedMessagesFromDisk, setQueuedMessagesChangedListener, observeQueuedMessages, setMessageQueuePersistenceFailureForTest,
-  isQueuedMessageChanging, hasQueuedDraftConversation, consumeQueuedCommand, watchRejectedNotice, holdRejectedNotice, isRejectedNotice,
+  isQueuedMessageChanging, hasQueuedDraftConversation, consumeQueuedCommand, watchRejectedNotice, holdRejectedNotice, noticeCannotWake,
+  noticeInTrash, restoreNoticeFromTrash, trashedNoticeIds,
 } from "./message-queue";
 
 // ── State ───────────────────────────────────────────────────────────
@@ -1238,7 +1240,7 @@ export function incrementGoalTurns(id: string): ConversationGoal | null {
   return conv.goal;
 }
 
-function removeConversationState(id: string): boolean {
+function removeConversationState(id: string, trash = false): boolean {
   const existed = summaries.has(id) || conversations.has(id);
   if (!existed) return false;
   // Foreground tools are not yet in the detached-task registry. Abort the turn
@@ -1258,7 +1260,14 @@ function removeConversationState(id: string): boolean {
   streaming.clearStreamHandoff(id);
   streaming.resetChunkCounter(id);
   try {
-    messageQueue.clearQueuedMessages(id);
+    messageQueue.clearQueuedMessages(id, entry => {
+      if (!isEditedQueuedNotice(entry)) return;
+      if (trash) return "park";
+      // Permanent removal has no undo. Its other copy must never be sent
+      // to a new app that happens to reuse the same conversation ID.
+      acknowledgeSubagentNotification(entry.subagentNotificationId!);
+      return "purge";
+    });
     if (persistence.hasConversationUnwindReceipt(id)) {
       // Deletion can follow a recovered unwind whose prior queue write failed. Make
       // the current snapshot durable before removing its last tombstone receipt.
@@ -1345,7 +1354,7 @@ export function removeMany(ids: string[], recordUndo = true): string[] {
   let unreadChanged = false;
   for (const id of moved) {
     displayPageStore.removeDisplayProjection(id);
-    unreadChanged = removeConversationState(id) || unreadChanged;
+    unreadChanged = removeConversationState(id, true) || unreadChanged;
   }
   if (unreadChanged) saveUnreadState();
   saveSummaryIndex();
@@ -1367,7 +1376,7 @@ function deleteConversationWithoutUndo(id: string): boolean {
   stopConversationWorkspaceUsers(id);
   trashFiles();
   displayPageStore.removeDisplayProjection(id);
-  const unreadChanged = removeConversationState(id);
+  const unreadChanged = removeConversationState(id, true);
   if (unreadChanged) saveUnreadState();
   saveSummaryIndex();
   return true;
@@ -2637,7 +2646,7 @@ export function reloadStoreChanges(changedIds: string[], removedIds: string[]): 
   for (const id of removedIds) {
     if (stored.has(id) || !summaries.has(id)) continue;
     if (!canEvictCachedConversation(id)) { result.skipped.push(id); continue; }
-    removeConversationState(id);
+    removeConversationState(id, persistence.hasDeletedConversation(id));
     result.removed.push(id);
   }
   for (const id of changedIds) {
@@ -3527,7 +3536,7 @@ export function deleteFolder(folderId: string, mode: "recursive" | "unwrap" = "r
 
   let unreadChanged = false;
   for (const convId of conversationIds) {
-    unreadChanged = removeConversationState(convId) || unreadChanged;
+    unreadChanged = removeConversationState(convId, true) || unreadChanged;
   }
   for (const id of folderIds) folders.delete(id);
   saveFolderState();

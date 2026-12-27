@@ -1612,6 +1612,134 @@ describe("quiet subagent notices", () => {
     });
   }
 
+  test.each(["single", "batch", "folder", "held", "received", "redo", "queue only", "read refused", "edit accepted", "edit refused", "write refused", "purge"])(
+    "a parent in trash preserves only the edited child notice (%s)", async mode => {
+      setQueuePumpDelayForTest(2);
+      using reset = { [Symbol.dispose]() { setQueuePumpDelayForTest(null); } };
+      const { top, child, grandchild, runtime, handle } = family();
+      const store = await import("./conversations");
+      const queue = await import("./message-queue");
+      const folder = mode === "folder" ? createFolder("Edited reports") : null;
+      if (folder) moveConversationToFolder(top, folder.id);
+      setActiveJob(top, new AbortController(), Date.now());
+      runtime.complete(child, text("Private work log."));
+      await queuedChangesStored();
+      await pendingSubagentNotificationsStored();
+      const [entry] = getQueuedMessages(top);
+      const images = [{ mediaType: "image/png" as const, base64: "iVBORw0KGgo=", sizeBytes: 8 }];
+      const send = (type: "undo_delete" | "redo_delete") => handle({} as never, { type });
+      const calls = () => (orchestrateSendMessage.mock.calls as unknown[][]).filter(call => call[3] === top);
+      const gate = Promise.withResolvers<void>();
+      const save = persistence.saveQueuedMessages;
+      const write = spyOn(persistence, "saveQueuedMessages");
+      const read = spyOn(store, "askOffThread");
+      try {
+        const delayed = mode === "edit accepted" || mode === "edit refused";
+        if (delayed) write.mockImplementationOnce(async entries => {
+          await gate.promise;
+          if (mode === "edit refused") throw new Error("edit refused");
+          await save(entries);
+        });
+        const edit = handle({} as never, { type: "update_queued_message", queueId: entry.id, text: "Owner edit.", timing: "next-turn", images });
+        if (delayed) await until(() => !!queuedMessageEdit(entry.id));
+        else await edit;
+        if (mode === "held") await queue.holdRejectedNotice(entry.id);
+        if (mode === "received") {
+          appendMessages(top, [createStoredUserMessage("Owner edit.", "gpt-5.4", Date.now(), images, {
+            queueEntryId: entry.id, subagentNotificationId: entry.subagentNotificationId,
+          })]);
+        }
+        if (mode === "queue only") {
+          acknowledgeSubagentNotification(entry.subagentNotificationId!);
+          await pendingSubagentNotificationsStored();
+        }
+        if (mode === "write refused") {
+          await pushQueuedMessage(top, "Ordinary input.", "next-turn");
+          write.mockImplementationOnce(async () => { throw new Error("queue save refused"); });
+        }
+        if (mode === "purge") {
+          queue.setMessageQueuePersistenceFailureForTest(new Error("queue cleanup refused"));
+          try { expect(store.purge(top)).toBe(true); }
+          finally { queue.setMessageQueuePersistenceFailureForTest(null); }
+          expect(getQueuedMessages(top)).toEqual([]);
+        } else if (folder) await handle({} as never, { type: "delete_folder", folderId: folder.id });
+        else if (mode === "batch") await handle({} as never, { type: "delete_conversations", convIds: [top, child] });
+        else await handle({} as never, { type: "delete_conversation", convId: top });
+        gate.resolve();
+        if (mode === "edit refused") await expect(edit).rejects.toThrow("edit refused");
+        else await edit;
+        expect(getSummary(top)).toBeNull();
+        if (mode === "write refused") await queuedChangesStored()?.catch(() => {});
+        await queuedChangesStored();
+        await pendingSubagentNotificationsStored();
+        await persistence.allStored();
+        reloadPendingSubagentNotifications();
+        loadQueuedMessagesFromDisk();
+        await store.dropDeliveredQueueEntries();
+        await readSubagentProgress();
+        runtime.deliverReady();
+        expect(calls()).toEqual([]);
+        expect(getQueuedMessages(top)).toEqual([]);
+        expect(store.countQueuedMessages(top)).toBe(0);
+        expect(queue.listInternalQueuedMessages().some(row => row.id === entry.id)).toBe(false);
+        expect(queue.listQueuedMessages().some(row => row.id === entry.id)).toBe(false);
+        if (mode === "purge") {
+          expect(listPendingSubagentNotifications({ childConvId: child })).toEqual([]);
+          expect(persistence.loadQueuedMessages().some(row => row.id === entry.id)).toBe(false);
+          return;
+        }
+        if (mode === "single") {
+          await expect(handle({} as never, { type: "unqueue_message", queueId: entry.id })).rejects.toThrow("trash");
+          runtime.begin({ convId: top }, grandchild, "another", 2, 1, true);
+          runtime.complete(grandchild, text("Second report."));
+          expect(calls()).toEqual([]);
+        }
+        if (mode === "read refused") read.mockImplementationOnce(async () => { throw new Error("receipt refused"); });
+        await send("undo_delete");
+        if (mode === "read refused") {
+          expect(getQueuedMessages(top)).toEqual([]);
+          expect(calls()).toEqual([]);
+          await resolveUncertainNotifications();
+        }
+        if (mode === "received") {
+          expect(calls()).toEqual([]);
+          expect(getQueuedMessages(top)).toEqual([]);
+          expect(listPendingSubagentNotifications({ childConvId: child })).toEqual([]);
+          return;
+        }
+        if (mode === "redo") {
+          await send("redo_delete");
+          expect(getQueuedMessages(top)).toEqual([]);
+          await send("undo_delete");
+        }
+        if (mode === "held") {
+          expect(getQueuedMessages(top)).toMatchObject([{ id: entry.id, text: "Owner edit.", images }]);
+          expect(getQueuedMessages(top, { forDelivery: true })).toEqual([]);
+          expect(calls()).toEqual([]);
+          await handle({} as never, { type: "unqueue_message", queueId: entry.id, requirePresent: true });
+        } else {
+          await until(() => calls().length >= (mode === "single" ? 2 : 1));
+          if (mode === "edit refused") expect(calls()[0][4]).toBe(entry.text);
+          else {
+            expect(calls()[0][4]).toBe("Owner edit.");
+            expect(calls()[0][7]).toEqual(images);
+          }
+          if (mode === "single") expect(calls()[1][4]).toContain("Second report.");
+        }
+        runtime.deliverReady();
+        expect(calls()).toHaveLength(mode === "held" ? 0 : mode === "single" ? 2 : 1);
+        expect(getQueuedMessages(top)).toEqual([]);
+        expect(listPendingSubagentNotifications({ childConvId: child })).toEqual([]);
+      } finally {
+        gate.resolve();
+        read.mockRestore();
+        write.mockRestore();
+        await handle.stop();
+        if (folder) deleteFolder(folder.id, "unwrap", false);
+      }
+    },
+  );
+
   for (const mode of ["single", "batch", "folder"]) {
     test(`overlapping redo and undo of ${mode} deletion restores a queued notice`, async () => {
       const { top, child, grandchild, runtime, handle } = family();

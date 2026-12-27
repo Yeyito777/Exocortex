@@ -96,6 +96,7 @@ import {
   onHeldSubagentReceipt,
   resolveUncertainNotifications,
   listPendingSubagentNotifications,
+  isEditedQueuedNotice,
   markSubagentNotificationsAsked,
   registerSubagentNotificationRuntime,
   releaseHeldSubagentNotifications,
@@ -1075,7 +1076,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   }
 
   const isParentNotificationQueued = (record: PendingSubagentNotification): boolean => (
-    queuedEntriesFor(record.parentConvId).some((message) => message.subagentNotificationId === record.id)
+    !!convStore.noticeInTrash(record.id) || queuedEntriesFor(record.parentConvId).some((message) => message.subagentNotificationId === record.id)
   );
 
   const queueReadyParentNotification = (record: PendingSubagentNotification): void => {
@@ -1175,7 +1176,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       }
       // Its parent's queue delivers it, also once that parent is idle.
       if (isParentNotificationQueued(record)) continue;
-      if (convStore.isStreaming(record.parentConvId)) {
+      // Undo restores the queued report before reporting results that
+      // arrived during deletion. Keep those later results behind the edit.
+      if (convStore.isStreaming(record.parentConvId) || (parents && convStore.getQueuedMessages(record.parentConvId, { forDispatch: true })
+          .some(entry => entry.subagentNotificationId && isEditedQueuedNotice(entry)))) {
         queueReadyParentNotification(record);
         continue;
       }
@@ -1269,7 +1273,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
    * background task's).
    */
   const childAwaitsWake = (convId: string): boolean => subagentAwaitsWake(convId)
-    || listPendingSubagentNotifications({ state: "ready" }).some(record => record.parentConvId === convId && !convStore.isRejectedNotice(record.id))
+    || listPendingSubagentNotifications({ state: "ready" }).some(record => record.parentConvId === convId && !convStore.noticeCannotWake(record.id))
     || [...pendingBackgroundNotifications.values()].some((pending) => pending.convId === convId);
 
   /**
@@ -1924,13 +1928,18 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       const restored = new Set(restoredIds);
       // Queue admission may have saved the prompt before deletion stopped
       // the turn short of acknowledgement. Use the same check as on restart.
-      const ids = listPendingSubagentNotifications({ state: "ready" })
+      const ids = new Set(listPendingSubagentNotifications({ state: "ready" })
         .filter(record => restored.has(record.parentConvId) && !deliveringNotificationIds.has(record.id))
-        .map(record => record.id);
-      if (!ids.length) return;
+        .map(record => record.id));
+      // The edited queue row can outlive its original retry record.
+      for (const id of convStore.trashedNoticeIds(restored)) ids.add(id);
+      if (!ids.size) return;
       for (const id of ids) notificationDeliveryFailed(id);
       try { await resolveUncertainNotifications(ids); }
-      catch (error) { log("error", `handler: could not check restored parent notices: ${error}`); }
+      catch (error) {
+        log("error", `handler: could not check restored parent notices: ${error}`);
+        scheduleNotificationRetry();
+      }
       deliverReadyParentNotifications(undefined, restored);
     };
     if (result?.type === "conversation") {
@@ -2141,10 +2150,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   ]);
 
   const holdEditedNotice = (entry: DurableQueueEntry, error: string): boolean => {
-    const id = entry.subagentNotificationId;
-    if (!id) return false;
-    const original = listPendingSubagentNotifications({ state: "ready" }).find(record => record.id === id);
-    if (original && !original.textFromQueue && entry.text === original.text && !entry.images?.length && entry.timing === "next-turn") return false;
+    if (!isEditedQueuedNotice(entry)) return false;
     // Dropping the owner's edit would leave the original work log ready
     // for redelivery. Keep this row visible but out of automatic delivery.
     const notice = (message: string) => server.broadcast({
@@ -4498,6 +4504,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         const id = cmd.queueId || (cmd.convId && cmd.text ? queuedEntriesFor(cmd.convId).find(message => message.text === cmd.text)?.id : undefined);
         await queueEntryTaken(id);
         let entry = id ? convStore.getQueuedMessageById(id) : undefined;
+        if (id && !entry && convStore.getQueuedMessageById(id, { includeTrash: true })) {
+          throw new Error("This queued report is in the trash. Restore its conversation first.");
+        }
         if (entry) {
           const receipt = queuedWakeBeforeWithdrawal(entry);
           if (receipt) {

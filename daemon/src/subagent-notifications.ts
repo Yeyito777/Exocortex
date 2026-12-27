@@ -285,6 +285,15 @@ export function pendingSubagentNotificationsStored(): Promise<void> {
   return diskSettled(pendingSubagentNotificationsPath(), save);
 }
 
+/** Unknown originals (including a queue that survived its sidecar) must
+ * never overwrite the owner's version with a reconstructed work log. */
+export function isEditedQueuedNotice(entry: QueuedMessage): boolean {
+  if (!entry.subagentNotificationId) return false;
+  ensureLoaded();
+  const record = notifications.get(entry.subagentNotificationId);
+  return !record || !!record.textFromQueue || entry.text !== record.text || entry.timing !== "next-turn" || !!entry.images?.length;
+}
+
 export function listPendingSubagentNotifications(
   options: { childConvId?: string; state?: PendingSubagentNotification["state"] } = {},
 ): PendingSubagentNotification[] {
@@ -509,7 +518,7 @@ function settleContract2(record: PendingSubagentNotification, outcome: SubagentN
 export function parentsAwaitingSubagentReports(completed: ReadonlyMap<string, SubagentNotificationOutcome>): Set<string> {
   const awaiting = new Set<string>();
   for (const record of listPendingSubagentNotifications()) {
-    if (record.state === "ready" && convStore.isRejectedNotice(record.id)) continue;
+    if (record.state === "ready" && convStore.noticeCannotWake(record.id)) continue;
     if (record.state === "running") {
       const outcome = completed.get(record.childConvId);
       if (!outcome && !record.trackAsSubagent) continue;
@@ -908,7 +917,7 @@ export function withdrawQueuedSubagentNotification(queueId: string, entry?: Queu
       for (const record of markReported(targets, queueId)) if (record.state === "held") heldReceiptListener?.(record);
     }
   }
-  if (notificationId && convStore.getQueuedMessageById(queueId)?.subagentNotificationId === notificationId) {
+  if (notificationId && convStore.getQueuedMessageById(queueId, { includeTrash: true })?.subagentNotificationId === notificationId) {
     ensureLoaded();
     if (notifications.has(notificationId)) return pullBackNotice(notificationId);
   }
@@ -984,7 +993,7 @@ function restoreNoticeRecipients(): void {
   if (!uncertain.size) return;
   let changed = false;
   const queued = new Set<string>();
-  for (const entry of convStore.listInternalQueuedMessages()) {
+  for (const entry of convStore.listInternalQueuedMessages({ includeTrash: true })) {
     const id = entry.subagentNotificationId;
     if (!id || !uncertain.has(id)) continue;
     queued.add(id);
@@ -1120,7 +1129,7 @@ export function mayHaveBeenDelivered(notificationId: string): boolean {
 }
 
 export function notificationDeliveryFailed(notificationId: string): void {
-  if (notifications.has(notificationId)) uncertain.set(notificationId, Symbol());
+  if (notifications.has(notificationId) || convStore.noticeInTrash(notificationId)) uncertain.set(notificationId, Symbol());
 }
 
 async function explicitReportAccepted(record: PendingSubagentNotification, reports: PendingReport[]): Promise<boolean> {
@@ -1143,7 +1152,16 @@ export async function resolveUncertainNotifications(ids: Iterable<string> = unce
   const results = await Promise.allSettled([...ids].map(async id => {
     const attempt = uncertain.get(id);
     const record = notifications.get(id);
-    if (!record) { uncertain.delete(id); return; }
+    if (!record) {
+      const queued = convStore.noticeInTrash(id);
+      if (queued && convStore.hasConversation(queued.convId)) {
+        const delivered = await convStore.queueEntryDelivered(queued.convId, queued.id, queued.createdAt);
+        if (uncertain.get(id) !== attempt) return;
+        if (convStore.hasConversation(queued.convId)) convStore.restoreNoticeFromTrash(queued.convId, id, delivered);
+      }
+      uncertain.delete(id);
+      return;
+    }
     const reports = record.pendingReports?.filter(report => restoredReports.has(report));
     const received = (parent: string) => convStore.askOffThread("hasMessageMetadata", parent, { subagentNotificationId: id }, { since: record.childStartedAt });
     // A reparent and the new parent's receipt may both precede the file.
@@ -1157,7 +1175,11 @@ export async function resolveUncertainNotifications(ids: Iterable<string> = unce
     if (uncertain.get(id) !== attempt) return;
     const current = notifications.get(id);
     const checking = reports && current?.pendingReports?.some(report => reports.includes(report));
-    if (delivered || (checking && answered && current?.state !== "running")) {
+    const retired = delivered || !!(checking && answered && current?.state !== "running");
+    if (current?.state === "ready" && (retired || convStore.hasConversation(current.parentConvId))) {
+      convStore.restoreNoticeFromTrash(current.parentConvId, id, retired);
+    }
+    if (retired) {
       if (acknowledgeSubagentNotification(id) && current?.state === "held") heldReceiptListener?.(current);
     } else if (current) {
       let changed = false;

@@ -49,6 +49,10 @@ let changedListener: QueueChangedListener | null = null;
 const observers = new Set<() => void>();
 /** Ephemeral delivery gates used by destructive operations such as unwind. */
 const deliverySuspended = new Set<string>();
+// An edited child report is still owed on undo. Keep the actual row in the
+// durable queue, but out of every visible or dispatchable view while deleted.
+// Its recipient's trash record reconstructs this gate after a restart.
+const inTrash = new WeakSet<QueuedMessage>();
 /** Entries added whose save is under way. A turn may take one already: what it does is stored behind them. */
 const arriving = new Map<string, Promise<void>>();
 /** Keep edits out of delivery until their replacement is actually stored. */
@@ -239,9 +243,9 @@ export function hasEditedSubagentNotice(convId: string, notificationId: string, 
   });
 }
 
-/** A notice awaiting owner correction cannot wake an idle recipient. */
-export function isRejectedNotice(notificationId: string): boolean {
-  return messages.some(entry => entry.rejectedNotice && entry.subagentNotificationId === notificationId);
+/** A notice awaiting correction or undo cannot wake the recipient. */
+export function noticeCannotWake(notificationId: string): boolean {
+  return messages.some(entry => entry.subagentNotificationId === notificationId && (entry.rejectedNotice || inTrash.has(entry)));
 }
 
 /** A correction can finish after the failure but before the pump handles it. */
@@ -255,7 +259,7 @@ export function watchRejectedNotice(id: string): () => boolean {
 export async function holdRejectedNotice(id: string): Promise<void> {
   const index = messages.findIndex(entry => entry.id === id);
   const entry = messages[index];
-  if (!entry?.subagentNotificationId || editing.has(id) || entry.rejectedNotice) return;
+  if (!entry?.subagentNotificationId || inTrash.has(entry) || editing.has(id) || entry.rejectedNotice) return;
   messages[index] = { ...entry, rejectedNotice: true };
   let saving: Promise<void> | undefined;
   try {
@@ -311,11 +315,11 @@ export function tryChangeQueuedInput(id: string, change: () => boolean): boolean
   const prior = queuedMessageEdit(id) ?? taken.get(id);
   if (prior) return prior.catch(() => {}).then(() => tryChangeQueuedInput(id, change));
   const entry = messages.find(candidate => candidate.id === id);
-  if (!entry || unverified.has(id)) return false;
+  if (!entry || inTrash.has(entry) || unverified.has(id)) return false;
   const offers = offersByConversation.get(entry.convId);
   if (!offers?.has(id)) return change();
   return offers.withdraw?.(id, () =>
-    offersByConversation.get(entry.convId) === offers && messages.includes(entry) && !taken.has(id) && change()
+    offersByConversation.get(entry.convId) === offers && messages.includes(entry) && !inTrash.has(entry) && !taken.has(id) && change()
   ) ?? false;
 }
 
@@ -333,6 +337,7 @@ export function loadQueuedMessagesFromDisk(deliveredQueueIds: ReadonlySet<string
   const seen = new Set<string>();
   const kept = loaded.filter((entry) => {
     if (seen.has(entry.id) || deliveredQueueIds.has(entry.id) || unwindTombstones.has(entry.id)) return false;
+    if (entry.subagentNotificationId && persistence.hasDeletedConversation(entry.convId)) inTrash.add(entry);
     seen.add(entry.id);
     return true;
   });
@@ -349,12 +354,17 @@ export function loadQueuedMessagesFromDisk(deliveredQueueIds: ReadonlySet<string
 export function listQueuedMessages(streamConvId?: string): QueuedMessageInfo[] {
   if (streamConvId !== undefined && deliverySuspended.has(streamConvId)) return [];
   return messages.filter(entry => (streamConvId === undefined || (entry.convId === streamConvId && entry.source === "daemon"))
-    && !arriving.has(entry.id)).map(publicEntry);
+    && !inTrash.has(entry) && !arriving.has(entry.id)).map(publicEntry);
 }
 
 /** Internal snapshot including delegation/notification metadata. */
-export function listInternalQueuedMessages({ forDispatch = false } = {}): QueuedMessage[] {
-  return (forDispatch ? messages.filter(entry => !entry.rejectedNotice) : messages).map(cloneEntry);
+export function listInternalQueuedMessages({ forDispatch = false, includeTrash = false } = {}): QueuedMessage[] {
+  const result: QueuedMessage[] = [];
+  for (const entry of messages) {
+    if ((forDispatch && entry.rejectedNotice) || (!includeTrash && inTrash.has(entry))) continue;
+    result.push(cloneEntry(entry));
+  }
+  return result;
 }
 
 /** A rewind supersedes follow-ups, including those hidden during the interrupt.
@@ -375,7 +385,7 @@ export function canDiscardReviewedQueue(convId: string, expected: NonNullable<Un
 export function countQueuedMessages(convId: string, { forDispatch = false } = {}): number {
   let count = 0;
   for (const entry of messages) {
-    if (entry.convId === convId && entry.source === "daemon" && !(forDispatch && entry.rejectedNotice)) count++;
+    if (entry.convId === convId && entry.source === "daemon" && !inTrash.has(entry) && !(forDispatch && entry.rejectedNotice)) count++;
   }
   return count;
 }
@@ -389,7 +399,7 @@ export function getQueuedMessages(convId: string, { forDelivery = false, forDisp
   const result: QueuedMessage[] = [];
   let moving = false;
   for (const entry of messages) {
-    if (entry.convId !== convId || entry.source !== "daemon") continue;
+    if (entry.convId !== convId || entry.source !== "daemon" || inTrash.has(entry)) continue;
     if (forDelivery) {
       const edit = editing.get(entry.id);
       if (edit?.swap) moving = true;
@@ -433,9 +443,9 @@ export function isQueuedMessageDeliverySuspended(convId: string): boolean {
   return deliverySuspended.has(convId);
 }
 
-export function getQueuedMessageById(id: string): QueuedMessage | undefined {
+export function getQueuedMessageById(id: string, { includeTrash = false } = {}): QueuedMessage | undefined {
   const entry = messages.find(candidate => candidate.id === id);
-  return entry ? cloneEntry(entry) : undefined;
+  return entry && (includeTrash || !inTrash.has(entry)) ? cloneEntry(entry) : undefined;
 }
 
 /**
@@ -514,7 +524,7 @@ export function removeQueuedMessageById(id: string): boolean {
   return true;
 }
 
-function removeEntries(ids: Iterable<string>, reason: "withdrawal" | "delivery" | "unwind" | "abort"): number {
+function removeEntries(ids: Iterable<string>, reason: "withdrawal" | "delivery" | "unwind" | "abort" | "purge"): number {
   const remove = new Set(ids);
   if (remove.size === 0 && reason !== "unwind") return 0;
   const remaining = messages.filter(entry => !remove.has(entry.id));
@@ -530,7 +540,7 @@ function removeEntries(ids: Iterable<string>, reason: "withdrawal" | "delivery" 
     catch (error) {
       pendingSnapshot = null;
       if (reason === "unwind") throw error; // Keep the cut's recovery tombstones.
-      const what = reason === "abort" ? "aborted input" : "delivered prompt";
+      const what = reason === "abort" ? "aborted input" : reason === "purge" ? "purged notice" : "delivered prompt";
       log("warn", `message queue: ${what} cleanup will retry: ${error instanceof Error ? error.message : error}`);
     } finally {
       if (removed) changed();
@@ -770,7 +780,7 @@ export async function consumeQueuedCommand(id: string, stopped: () => boolean, s
 /** A failed pullback gives the client no draft. Keep the original queued for retry. */
 export function pullBackQueuedMessage(id: string, withdrawNotice: () => Promise<void> | undefined): Promise<void> | false {
   const before = messages.find(entry => entry.id === id);
-  if (!before || editing.has(id)) return false;
+  if (!before || inTrash.has(before) || editing.has(id)) return false;
   return Promise.resolve(stageEdit({ before, after: null }, () => {
     if (!messages.includes(before)) throw new Error("This message is no longer queued.");
     return withdrawNotice();
@@ -785,7 +795,7 @@ export function updateQueuedMessage(
   images?: ImageAttachment[],
 ): boolean {
   const before = messages.find(candidate => candidate.id === id);
-  if (!before || editing.has(id)) return false;
+  if (!before || inTrash.has(before) || editing.has(id)) return false;
   const after: QueuedMessage = { ...before, text, timing: before.source === "global-idle" ? "message-end" : timing };
   delete after.rejectedNotice;
   if (images?.length) after.images = images;
@@ -803,10 +813,10 @@ export function moveQueuedMessage(
   id: string, direction: "up" | "down", expectedPair?: [ReviewedQueueEntry, ReviewedQueueEntry],
 ): boolean | Promise<boolean> {
   const entry = messages.find(candidate => candidate.id === id);
-  if (!entry) return false;
-  const candidates = messages.filter(candidate => entry.source === "global-idle"
+  if (!entry || inTrash.has(entry)) return false;
+  const candidates = messages.filter(candidate => !inTrash.has(candidate) && (entry.source === "global-idle"
     ? candidate.source === "global-idle"
-    : candidate.source === "daemon" && candidate.convId === entry.convId);
+    : candidate.source === "daemon" && candidate.convId === entry.convId));
   const other = candidates[candidates.indexOf(entry) + (direction === "up" ? -1 : 1)];
   // A prior edit or move can change either entry or which neighbour it has.
   const pending = queuedMessageSettled(id) ?? (other && queuedMessageSettled(other.id));
@@ -824,7 +834,7 @@ export function moveQueuedMessage(
 
 /** Drain ordinary stream-relative entries, optionally by timing. */
 export function drainQueuedMessages(convId: string, timing?: QueueTiming): QueuedMessage[] {
-  const drained = messages.filter(entry => entry.source === "daemon" && !entry.rejectedNotice && !editing.has(entry.id)
+  const drained = messages.filter(entry => entry.source === "daemon" && !entry.rejectedNotice && !inTrash.has(entry) && !editing.has(entry.id)
     && entry.convId === convId
     && (timing === undefined || entry.timing === timing));
   if (drained.length === 0) return [];
@@ -833,11 +843,58 @@ export function drainQueuedMessages(convId: string, timing?: QueueTiming): Queue
   return drained.map(cloneEntry);
 }
 
-/** Clear every queued entry targeting a conversation (including `/queue`). */
-export function clearQueuedMessages(convId: string): void {
+/** A trashed recipient cannot accept an original notice over an edited copy. */
+export function noticeInTrash(notificationId: string): Pick<QueuedMessage, "convId" | "id" | "createdAt"> | undefined {
+  const entry = messages.find(entry => entry.subagentNotificationId === notificationId && inTrash.has(entry));
+  if (entry) return { convId: entry.convId, id: entry.id, createdAt: entry.createdAt };
+}
+
+export function trashedNoticeIds(parents: ReadonlySet<string>): string[] {
+  return messages.flatMap(entry => entry.subagentNotificationId && inTrash.has(entry) && parents.has(entry.convId)
+    ? [entry.subagentNotificationId] : []);
+}
+
+/** The receipt check on undo decides whether this row is still needed. */
+export function restoreNoticeFromTrash(convId: string, notificationId: string, delivered: boolean): void {
+  const entry = messages.find(entry => entry.convId === convId && entry.subagentNotificationId === notificationId && inTrash.has(entry));
+  if (!entry) return;
+  if (delivered) {
+    removeDeliveredMessages([entry.id]);
+    return;
+  }
+  inTrash.delete(entry);
+  const edit = editing.get(entry.id);
+  if (edit?.after && !edit.swap) inTrash.delete(edit.after);
+  changed();
+}
+
+/** Clear queued entries, except the edited versions of reports owed on undo. */
+export function clearQueuedMessages(convId: string, review?: (entry: QueuedMessage) => "park" | "purge" | undefined): void {
   deliverySuspended.delete(convId);
-  const remaining = messages.filter(entry => entry.convId !== convId);
-  if (remaining.length === messages.length) return;
+  let parked = false, purged = false;
+  const remaining = messages.filter(entry => {
+    if (entry.convId !== convId) return true;
+    if (!review || !entry.subagentNotificationId) return false;
+    const edit = editing.get(entry.id);
+    const after = edit && !edit.swap && edit.after;
+    const action = review(entry) ?? (after && review(after));
+    if (!action) return false;
+    if (action === "purge") { purged = true; return false; }
+    inTrash.add(entry);
+    if (after) inTrash.add(after);
+    parked = true;
+    return true;
+  });
+  if (purged) {
+    // A refused snapshot cannot strand an edited report for a future
+    // conversation using the purged app's old ID.
+    removeEntries(messages.filter(entry => entry.convId === convId).map(entry => entry.id), "purge");
+    return;
+  }
+  if (remaining.length === messages.length) {
+    if (parked) changed();
+    return;
+  }
   mutateAndCommit(() => { messages = remaining; }, isEphemeralConversation(convId));
 }
 
