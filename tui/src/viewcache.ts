@@ -556,6 +556,8 @@ export class ViewCache {
   }
 
   private prefetch(): void {
+    // Another request may have finished while the pointer is still moving.
+    if (this.prefetchTimer) return;
     const convId = this.prefetchWanted;
     const send = this.send;
     const context = this.context?.();
@@ -718,7 +720,8 @@ export class ViewCache {
         && event.reqId && this.cancelled.delete(event.reqId)) return true;
     switch (event.type) {
       case "history_revisions": {
-        if (event.reqId && event.reqId === this.revisionsReqId) {
+        const initial = event.reqId && event.reqId === this.revisionsReqId;
+        if (initial) {
           this.revisionsReqId = null;
           // The answer leaves out conversations deleted while this TUI was away;
           // a copy kept since it was asked (the open the TUI started with) was not asked about.
@@ -727,6 +730,9 @@ export class ViewCache {
         }
         this.supported = true;
         for (const [convId, rev] of Object.entries(event.revs)) this.latest.set(convId, rev);
+        // The selection can settle before the SSH handshake, or survive
+        // reconnect after its peek was dropped. No selection change follows.
+        if (initial) this.prefetch();
         this.schedule();
         return true;
       }

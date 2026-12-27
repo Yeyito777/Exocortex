@@ -88,9 +88,9 @@ describe("on-disk view store", () => {
   });
 });
 
-function session(options: { summaries?: Record<string, { streaming: boolean }>; openConvId?: string | null } = {}) {
+function session(options: { summaries?: Record<string, { streaming: boolean }>; openConvId?: string | null; prefetchDwellMs?: number } = {}) {
   const store = new ViewCacheStore(tempDir());
-  const cache = new ViewCache(store, 1);
+  const cache = new ViewCache(store, 1, options.prefetchDwellMs);
   const sent: Command[] = [];
   const context: ViewCacheContext = {
     openConvId: options.openConvId ?? null,
@@ -174,6 +174,41 @@ describe("view cache session", () => {
     expect(cache.view("a", true)!.loaded.entries).toEqual([entry("fresh")]);
     expect(cache.isCurrent(cache.view("a", true)!)).toBe(true);
     expect(store.ids()).toEqual(before);
+  });
+
+  test("reconnect resumes a settled sidebar selection whose prefetch was interrupted", async () => {
+    const { cache, sent, send } = session({ prefetchDwellMs: 1 });
+    const connect = () => {
+      cache.connected(send);
+      const revisions = sent.at(-1)! as Extract<Command, { type: "get_history_revisions" }>;
+      cache.receive({ type: "history_revisions", reqId: revisions.reqId, revs: {} });
+    };
+    const loads = () => sent.filter(command => command.type === "load_conversation");
+    connect();
+    cache.selected("target");
+    await until(() => loads().length === 1);
+    cache.disconnected();
+    connect();
+    cache.selected("target");
+    expect(loads()).toHaveLength(2);
+    expect(loads()[1]).toMatchObject({ peek: true, convId: "target" });
+    expect(loads()[1]!.reqId).not.toBe(loads()[0]!.reqId);
+    cache.disconnected();
+  });
+
+  test("an earlier prefetch finishing does not skip the new selection's dwell time", async () => {
+    const { cache, sent, send } = session({ prefetchDwellMs: 1 });
+    cache.connected(send);
+    cache.receive({ type: "history_revisions", revs: {} });
+    const loads = () => sent.filter(command => command.type === "load_conversation");
+    cache.selected("first");
+    await until(() => loads().length === 1);
+    cache.selected("passing");
+    cache.receive(loaded("first", loads()[0]!.reqId!, "e.1"));
+    cache.selected("target");
+    await until(() => loads().length === 2);
+    expect(loads().map(load => load.convId)).toEqual(["first", "target"]);
+    cache.disconnected();
   });
 
   test("fetches the copy of the conversation the sidebar selection rests on: once it rests, one at a time, unwatched, kept as used", async () => {
