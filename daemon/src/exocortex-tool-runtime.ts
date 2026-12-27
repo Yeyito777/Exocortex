@@ -699,7 +699,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
           }
           // The target's running subagents (and theirs) go with it, deepest
           // first, so none outlives it to report into an aborted conversation.
-          const descendants = activeSubagentDescendants(convId);
+          const descendants = activeSubagentDescendants(convId, id => convStore.getPolicyMetadata(id)?.subagentPolicy?.parentConversationId);
           for (const descendant of [...descendants].reverse()) abortConversation(descendant);
           const status = abortConversation(convId);
           const sleepStop = unsavedSleepStop;

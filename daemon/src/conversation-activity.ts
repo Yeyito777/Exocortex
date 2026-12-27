@@ -284,15 +284,34 @@ export function getSubagentConversationIds(parentConvId: string): string[] {
 }
 
 /** Running subagents under a conversation at any depth, parents before their children. */
-export function activeSubagentDescendants(convId: string): string[] {
+export function activeSubagentDescendants(convId: string, parentOf: (id: string) => string | null | undefined): string[] {
+  // A live Tasks link wins, even when a detached send has a different
+  // notification recipient. Fill gaps only for idle managers whose children
+  // are still working, without scanning every historical conversation.
+  const linked = new Set([convId]);
+  for (const tasks of subagentsByParent.values()) for (const id of tasks.keys()) linked.add(id);
+  const idle = new Map<string, string[]>();
+  for (let id of subagentsByParent.keys()) {
+    while (!linked.has(id)) {
+      linked.add(id);
+      const parent = parentOf(id);
+      if (!parent) break;
+      const children = idle.get(parent) ?? [];
+      children.push(id);
+      idle.set(parent, children);
+      id = parent;
+    }
+  }
+
   const found: string[] = [];
   const seen = new Set([convId]);
-  for (let i = -1; i < found.length; i++) {
-    for (const childId of subagentsByParent.get(i < 0 ? convId : found[i])?.keys() ?? []) {
-      if (seen.has(childId)) continue;
-      seen.add(childId);
-      found.push(childId);
+  for (const parent of seen) {
+    for (const child of subagentsByParent.get(parent)?.keys() ?? []) {
+      if (seen.has(child)) continue;
+      seen.add(child);
+      found.push(child);
     }
+    for (const manager of idle.get(parent) ?? []) seen.add(manager);
   }
   return found;
 }

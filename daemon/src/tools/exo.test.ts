@@ -456,6 +456,47 @@ describe("minimal native exo", () => {
       expect(controllers.get(grandchild.id)!.signal.aborted).toBe(true);
     });
 
+    test.each(["missing", "different"])("abort follows active Tasks when the policy parent is %s", async mode => {
+      const caller = parent(), owner = parent(), policyParent = parent();
+      const h = harness({ runTurn: () => new Promise(() => {}) });
+      const manager = await spawn(h.runtime, policyParent.id);
+      const worker = await spawn(h.runtime, manager.id);
+      const controller = new AbortController();
+      conversations.setActiveJob(worker.id, controller, Date.now());
+      // Recovery tracks a detached task under its notice recipient, even
+      // for legacy records without the corresponding policy.
+      setSubagentActive(policyParent.id, manager.id, false);
+      setSubagentActive(owner.id, manager.id, true);
+      if (mode === "missing") delete manager.subagentPolicy;
+      await h.runtime.execute({ abort: policyParent.id }, caller.id);
+      expect(controller.signal.aborted).toBe(false);
+      const reply = await h.runtime.execute({ abort: owner.id }, caller.id);
+      expect(JSON.parse(reply.output).aborted_subagents).toEqual([manager.id, worker.id]);
+      expect(controller.signal.aborted).toBe(true);
+    });
+
+    test.each(["live", "restored"])("abort finds a running grandchild through a moved idle parent (%s)", async mode => {
+      const caller = parent(), old = parent(), next = parent();
+      const h = harness({ runTurn: () => new Promise(() => {}) });
+      const manager = await spawn(h.runtime, old.id);
+      const worker = await spawn(h.runtime, manager.id);
+      const controller = new AbortController();
+      conversations.setActiveJob(worker.id, controller, Date.now());
+      setSubagentActive(old.id, manager.id, false);
+      const move = await h.runtime.execute({ reparent: { conversations: [manager.id], parent: next.id } }, old.id);
+      expect(move.isError).toBe(false);
+      if (mode === "restored") {
+        // Startup rebuilds Tasks only for running work.
+        resetConversationActivityForTest();
+        setSubagentActive(manager.id, worker.id, true);
+      }
+      await h.runtime.execute({ abort: old.id }, caller.id);
+      expect(controller.signal.aborted).toBe(false);
+      const response = JSON.parse((await h.runtime.execute({ abort: next.id }, caller.id)).output);
+      expect(response.aborted_subagents).toEqual([worker.id]);
+      expect(controller.signal.aborted).toBe(true);
+    });
+
     test("a parent's own abort sends it no \"stopped\" notice for the child or its subagents", async () => {
       const { beginPendingSubagentNotification, listPendingSubagentNotifications, removePendingSubagentNotificationsForConversation } = await import("../subagent-notifications");
       const h = harness({ runTurn: () => new Promise(() => {}) });
