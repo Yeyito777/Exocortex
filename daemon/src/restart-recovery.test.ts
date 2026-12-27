@@ -631,6 +631,35 @@ describe("restart recovery file", () => {
     expect(complete).toHaveBeenCalledWith(childConvId, expect.objectContaining({ ok: true }));
   });
 
+  test.each(["tool round", "restart marker", "explicit stop"])("recovery of legacy child history after %s", async reason => {
+    const parent = makeConversation("legacy-parent");
+    const child = makeConversation("legacy-child");
+    const startedAt = 123456;
+    beginPendingSubagentNotification({ convId: parent }, child, "unfinished", startedAt, 1);
+    const metadata = { startedAt, endedAt: startedAt + 1, model: "gpt-5.5" as const, tokens: 1 };
+    const history = get(child)!.messages;
+    history.push({ role: "user", content: "unfinished", metadata });
+    if (reason === "tool round") {
+      history.push(
+        { role: "assistant", content: [{ type: "text", text: "working" }, { type: "tool_use", id: "a", name: "read", input: {} }], metadata },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "a", content: "ok" }], metadata: null },
+      );
+    } else {
+      history.push({ role: "assistant", content: "partial reply", metadata });
+      if (reason === "restart marker") history.push({ role: "system", content: "✗ Daemon restarted", metadata: null });
+    }
+    const stopped = reason === "explicit stop";
+    if (stopped) writeInterruptedTurns(new Map([[child, { stopped: true, turnId: "stopped" }]]));
+    else writeInterruptedStreamIds([child]);
+    expect(recoverInterruptedStreams(makeServer())).toEqual(stopped ? [] : [child]);
+    await Promise.resolve();
+    expect(orchestrateSendMessage).not.toHaveBeenCalled();
+    expect(orchestrateReplayConversation).toHaveBeenCalledTimes(stopped ? 0 : 1);
+    if (stopped) expect(reloadPendingSubagentNotifications()).toEqual([
+      expect.objectContaining({ state: "ready", text: expect.stringContaining("stopped") }),
+    ]);
+  });
+
   test("does not replay a child whose completed answer beat the sidecar settlement during a crash", () => {
     const parentConvId = makeConversation("settlement-race-parent");
     const childConvId = makeConversation("settlement-race-child");

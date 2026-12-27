@@ -65,7 +65,7 @@ import { chronoCallPresentation } from "./tools/chrono";
 import { announceTurnNotices, loadClientOriginAncestors, pendingTurnNotices, turnNoticeMessages } from "./turn-notices";
 import { setBackgroundTaskActive as setConversationBackgroundTaskActive, setChronoTaskActive as setConversationChronoTaskActive } from "./conversation-activity";
 import { isScopedSubagent, remainingSubagentDepth } from "./subagent-policy";
-import { acknowledgeSubagentNotification, getSubagentNotificationRuntime, settlePendingSubagentNotifications } from "./subagent-notifications";
+import { acknowledgeSubagentNotification, getSubagentNotificationRuntime, runningSubagentNotificationId, settlePendingSubagentNotifications } from "./subagent-notifications";
 import { noteRequestedRestartTurnEnded } from "./requested-restart";
 import { getDaemonShutdownMode } from "./daemon-lifecycle";
 import { notifyAssistantTurnEnded, notifyLiveTurnRebased } from "./conversation-lifecycle";
@@ -1791,16 +1791,23 @@ async function orchestrateAdmittedAssistantTurn(
     const appended = completed.slice(persistedTurnMessageCount);
     if (appended.length === 0) return;
     const updatedAt = Date.now();
+    const notificationId = runningSubagentNotificationId(convId);
+    const answer = notificationId && final && !outcome?.suspended
+      ? appended.findLast(message => message.role === "assistant") : undefined;
     // Completed rounds must retain the clock too: compaction, suspension or a
     // restart can leave this prefix as the only durable assistant progress.
     for (const message of appended) {
-      if (message.role === "assistant" && !message.metadata) {
+      if (message.role !== "assistant") continue;
+      if (!message.metadata) {
         message.metadata = {
           startedAt, endedAt: updatedAt, workTimerStartedAt,
           generationThroughput,
           ...(billing ? { billing } : {}),
           model: liveConv.model, tokens: agentState.tokens,
         };
+      }
+      if (notificationId) {
+        message.metadata = { ...message.metadata, subagentTaskResult: message === answer ? notificationId : false };
       }
     }
     if (!convStore.appendMessages(convId, appended, { updatedAt, preservePendingAssistant: !final })) {
@@ -2593,6 +2600,7 @@ async function orchestrateAdmittedAssistantTurn(
       const canonicalAssistant = lastCanonicalTurnAssistant as StoredMessage | null;
       if (hasCompletedAssistant && canonicalAssistant?.role === "assistant") {
         canonicalAssistant.metadata = {
+          ...(canonicalAssistant.metadata?.subagentTaskResult === false ? { subagentTaskResult: false } : {}),
           startedAt,
           workTimerStartedAt,
           endedAt,

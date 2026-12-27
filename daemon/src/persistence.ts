@@ -6,7 +6,7 @@
  * like-for-like performance baselines.
  */
 
-import { messageHasMetadata, summarizeConversation, type Conversation, type ConversationSummary, type MetadataSearch, type PersistedConversationSummary, type PersistedFolderSummary, type StoredMessage } from "./messages";
+import { isTaskReplyCandidate, messageHasMetadata, taskReplyText, summarizeConversation, type Conversation, type ConversationSummary, type MetadataSearch, type PersistedConversationSummary, type PersistedFolderSummary, type StoredMessage } from "./messages";
 import type { LeftLoadStart } from "./load-start";
 import { log } from "./log";
 import type { ToolOutputInfo } from "./protocol";
@@ -194,16 +194,13 @@ export function hasUserTask(id: string, startedAt: number, task: string): boolea
       : message.content.some(block => block.type === "text" && block.text === task))) ?? false;
 }
 
-export function completedTaskText(id: string, startedAt: number): string[] | null {
-  if (backend === "sqlite") return store().completedTaskText(id, startedAt);
+export function completedTaskText(id: string, startedAt: number, notificationId?: string): string[] | null {
+  if (backend === "sqlite") return store().completedTaskText(id, startedAt, notificationId);
   const messages = jsonPersistence.load(id)?.messages;
-  const index = messages?.findLastIndex(message => message.role === "assistant"
-    && message.metadata?.startedAt === startedAt && message.metadata.endedAt != null) ?? -1;
+  const index = messages?.findLastIndex(message => isTaskReplyCandidate(message, startedAt, notificationId)) ?? -1;
   if (!messages || index < 0 || messages.slice(index + 1).some(message => message.role === "system"
     && typeof message.content === "string" && message.content.startsWith("✗"))) return null;
-  const content = messages[index].content;
-  return typeof content === "string" ? (content ? [content] : [])
-    : content.filter(block => block.type === "text").map(block => (block as { text: string }).text);
+  return taskReplyText(messages[index].content, messages[index].metadata, notificationId);
 }
 
 /** Whether an ID is still reserved by a recoverable soft-deleted conversation. */

@@ -41,6 +41,7 @@ import {
   rememberValidatedActiveContext,
   summarizeConversation,
   summaryPolicyFields,
+  taskReplyText,
   validatedActiveContextCompactionHistoryCount,
 } from "./messages";
 import type { ToolOutputInfo } from "./protocol";
@@ -2427,22 +2428,21 @@ export class SqliteConversationStore implements ConversationRepository {
       ))`, [startedAt, task, task], startedAt) !== null;
   }
 
-  completedTaskText(id: string, startedAt: number): string[] | null {
+  completedTaskText(id: string, startedAt: number, notificationId?: string): string[] | null {
     // A task's replies follow the prompt that started it.
     const prompt = this.findPrompt(id, "json_extract(metadata_json, '$.startedAt')=?", [startedAt], startedAt);
     if (prompt === null) return null;
-    const row = this.db.query<{ sequence: number; content_json: string }, [string, number, number]>(`
-      SELECT sequence, content_json FROM messages WHERE conversation_id=? AND sequence>? AND role='assistant'
-      AND json_extract(metadata_json, '$.startedAt')=? AND json_extract(metadata_json, '$.endedAt') IS NOT NULL
+    const row = this.db.query<{ sequence: number; content_json: string; metadata_json: string }, [string, number, number, string | null]>(`
+      SELECT sequence, content_json, metadata_json FROM messages WHERE conversation_id=? AND sequence>? AND role='assistant'
+      AND (json_extract(metadata_json, '$.startedAt')=? OR json_extract(metadata_json, '$.subagentTaskResult')=?)
+      AND json_extract(metadata_json, '$.endedAt') IS NOT NULL
       ORDER BY sequence DESC LIMIT 1
-    `).get(id, prompt, startedAt);
+    `).get(id, prompt, startedAt, notificationId ?? null);
     if (!row || this.db.query(`
       SELECT 1 FROM messages WHERE conversation_id=? AND sequence>? AND role='system'
       AND json_type(content_json)='text' AND substr(json_extract(content_json, '$'), 1, 1)='✗' LIMIT 1
     `).get(id, row.sequence)) return null;
-    const content = JSON.parse(row.content_json);
-    return typeof content === "string" ? (content ? [content] : [])
-      : content.filter((block: { type: string }) => block.type === "text").map((block: { text: string }) => block.text);
+    return taskReplyText(JSON.parse(row.content_json), JSON.parse(row.metadata_json), notificationId);
   }
 
   /** The prompt or sent message with this chat id among all stored: two kinds of rows that are few (findChatTarget). */

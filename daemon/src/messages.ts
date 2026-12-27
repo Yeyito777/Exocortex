@@ -79,7 +79,11 @@ export interface StoredMessage {
   // `metadata` and `contextTokens` are replaced, never edited: a save finds what changed by reference (chat-writes.ts).
   role: "user" | "assistant" | "system" | "system_instructions";
   content: string | ApiContentBlock[];
-  metadata: Readonly<MessageMetadata> | null;
+  metadata: Readonly<MessageMetadata & {
+    /** A child turn's final answer carries its notification ID. Intermediate rounds carry false.
+     * Legacy rows have neither. A replay can finish with a different startedAt than the task. */
+    subagentTaskResult?: string | false;
+  }> | null;
   providerData?: AssistantProviderData;
   contextTokens?: Readonly<MessageContextTokenAttribution> | null;
   /** Context/replay state immediately before this real user message was added. */
@@ -961,6 +965,22 @@ export function rewindValidatedActiveContextToHistoryCount(
 /** True for user-authored prompts, excluding tool_result containers and model-visible system notices. */
 export function isRealUserMessage(msg: StoredMessage): boolean {
   return msg.role === "user" && !isToolResultMessage(msg) && !isModelVisibleSystemNotice(msg);
+}
+
+export function isTaskReplyCandidate(message: StoredMessage, startedAt: number, notificationId?: string): boolean {
+  const metadata = message.metadata;
+  return message.role === "assistant" && metadata?.endedAt != null
+    && (metadata.startedAt === startedAt || (notificationId !== undefined && metadata.subagentTaskResult === notificationId));
+}
+
+export function taskReplyText(content: StoredMessage["content"], metadata: StoredMessage["metadata"], notificationId?: string): string[] | null {
+  // Old daemons stamped endedAt even on a tool call awaiting its next round.
+  const result = metadata?.subagentTaskResult;
+  if (result === undefined) {
+    if (Array.isArray(content) && content.some(block => block.type === "tool_use")) return null;
+  } else if (result === false || (notificationId !== undefined && result !== notificationId)) return null;
+  return typeof content === "string" ? (content ? [content] : [])
+    : content.flatMap(block => block.type === "text" ? [block.text] : []);
 }
 
 export interface MetadataSearch {

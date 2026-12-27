@@ -2,6 +2,7 @@ import { expect, mock, spyOn, test } from "bun:test";
 import { createHandler } from "./handler";
 import { getConversationActivityCounts, setSubagentActive } from "./conversation-activity";
 import * as convStore from "./conversations";
+import * as persistence from "./persistence";
 import { beginDaemonShutdown, resetDaemonShutdownModeForTest } from "./daemon-lifecycle";
 import * as orchestrator from "./orchestrator";
 import * as claude from "./providers/anthropic/session";
@@ -12,7 +13,7 @@ import {
   clearInterruptedStreamIds, journalLiveTurns, prepareCatchableShutdownForReplay, readInterruptedStreamIds, recoverInterruptedStreams,
 } from "./restart-recovery";
 import {
-  beginPendingSubagentNotification, registerSubagentNotificationRuntime, reloadPendingSubagentNotifications,
+  beginPendingSubagentNotification, completedSubagentOutcomeFromHistory, readSubagentProgress, registerSubagentNotificationRuntime, reloadPendingSubagentNotifications,
   resetPendingSubagentNotificationsForTest, settlePendingSubagentNotifications,
 } from "./subagent-notifications";
 
@@ -418,3 +419,72 @@ test("a terminal replay preflight error clears a tracked child even without a pe
     for (const id of [child, parent]) convStore.remove(id);
   }
 });
+
+for (const interrupted of [false, true]) {
+  test(`recovery distinguishes an unfinished provider round from a final child answer (replayed: ${interrupted})`, async () => {
+    const child = crypto.randomUUID(), parent = crypto.randomUUID();
+    const server = {
+      sendTo() {}, broadcast() {}, sendToSubscribers() {}, sendToSubscribersExcept() {},
+      hasSubscribers: () => false, hasLegacyHistorySubscribers: () => false, sendHistoryUpdatedToSubscribers() {},
+    } as never;
+    for (const id of [child, parent]) convStore.create(id, "openai", "gpt-5.5", "fixture");
+    const record = beginPendingSubagentNotification({ convId: parent }, child, "run task", 1000, 0);
+    // Model a process that never settled its sidecar after the final save.
+    registerSubagentNotificationRuntime(server, { begin: beginPendingSubagentNotification, complete() {}, deliverReady() {} });
+    const statuses: unknown[] = [];
+    const callbacks: orchestrator.OrchestrationCallbacks = {
+      onHeaders() {}, onComplete() {},
+      streamMessageFn: async (_provider, _messages, _model, stream) => {
+        stream.onProviderRound!({
+          messages: [
+            { role: "assistant", content: [{ type: "text", text: "still working" }, { type: "tool_use", name: "read", id: "a", input: {} }] },
+            { role: "user", content: [{ type: "tool_result", tool_use_id: "a", content: "ok" }] },
+          ],
+          blocks: [], outputTokens: 1,
+        });
+        await convStore.saved(child);
+        // An unclean exit at this point leaves this exact transcript on disk.
+        statuses.push(persistence.completedTaskText(child, record.childStartedAt, record.id));
+        statuses.push((await readSubagentProgress()).get(record.id)?.outcome);
+        // A preempted, text-only round has no tool_use to distinguish it from a final answer.
+        stream.onProviderRound!({
+          messages: [{ role: "assistant", content: "not done yet" }],
+          blocks: [], outputTokens: 1,
+        });
+        await convStore.saved(child);
+        statuses.push(persistence.completedTaskText(child, record.childStartedAt, record.id));
+        return { text: "done", thinking: "", stopReason: "stop", blocks: [{ type: "text", text: "done" }], toolCalls: [] };
+      },
+    };
+    try {
+      if (interrupted) convStore.appendMessages(child, [
+        { role: "user", content: record.task, metadata: { startedAt: 1000, endedAt: 1000, model: "gpt-5.5", tokens: 0 } },
+        { role: "system", content: "✗ Daemon restarted", metadata: null },
+      ]);
+      const outcome = interrupted
+        ? await orchestrator.orchestrateReplayConversation(server, null, undefined, child, 2000, callbacks, { resumesInterruptedRun: true })
+        : await orchestrator.orchestrateSendMessage(server, null, undefined, child, record.task, 1000, callbacks, undefined,
+          { automation: { kind: "exo_send", sourceId: parent } });
+      expect(outcome.ok).toBe(true);
+      expect(statuses).toEqual([null, null, null]);
+      expect(completedSubagentOutcomeFromHistory(record)?.blocks).toEqual([{ type: "text", text: "done" }]);
+      // A new child turn that happened to start in the same millisecond cannot inherit this answer.
+      expect(completedSubagentOutcomeFromHistory({ ...record, id: "other" })).toBeNull();
+      await convStore.saved(child);
+      convStore.conversationCacheInternalsForTest.evictClean();
+      expect(convStore.conversationCacheInternalsForTest.snapshot().ids).not.toContain(child);
+      expect(persistence.completedTaskText(child, record.childStartedAt, "other")).toBeNull();
+      const progress = await readSubagentProgress();
+      expect(progress.get(record.id)?.outcome?.blocks).toEqual([{ type: "text", text: "done" }]);
+      writeInterruptedTurns(new Map([[child, { turnId: "already-finished" }]]));
+      expect(recoverInterruptedStreams(server, [], progress)).toEqual([]);
+      expect(reloadPendingSubagentNotifications()).toEqual([
+        expect.objectContaining({ state: "ready", text: expect.stringContaining("done") }),
+      ]);
+    } finally {
+      clearInterruptedStreamIds();
+      resetPendingSubagentNotificationsForTest();
+      for (const id of [child, parent]) convStore.remove(id);
+    }
+  });
+}

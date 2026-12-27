@@ -64,6 +64,23 @@ test("every delivery is found by its id, however old, with the time it is known 
   expect(store.hasToolBlock("chat", "tool_use", "call-60")).toBe(false);
 });
 
+test("legacy task progress, a later interruption and a replayed answer stay distinct on disk", () => {
+  const { store, conv } = chat(1);
+  const final = conv.messages.pop()!;
+  store.save(conv);
+  expect(store.completedTaskText("chat", START, "task")).toBeNull();
+  conv.messages.push(final);
+  store.save(conv);
+  expect(store.completedTaskText("chat", START, "task")).toEqual(["answer 0"]);
+  conv.messages.push({ role: "system", content: "✗ Daemon restarted", metadata: null });
+  store.save(conv);
+  expect(store.completedTaskText("chat", START, "task")).toBeNull();
+  conv.messages.push({ ...final, metadata: { ...final.metadata!, startedAt: START + 500, subagentTaskResult: "task" } });
+  store.save(conv);
+  expect(store.completedTaskText("chat", START, "task")).toEqual(["answer 0"]);
+  expect(store.completedTaskText("chat", START, "other")).toBeNull();
+});
+
 test("a prompt is found behind ones stored with an earlier time: a clock set back, or messages sent late", () => {
   // The clock goes back nine minutes after prompt 20, for good.
   const back = chat(60, n => START + n * 1000 - (n > 20 ? 9 * 60_000 : 0)).store;

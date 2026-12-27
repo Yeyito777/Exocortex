@@ -514,6 +514,13 @@ export function markSubagentNotificationsReported(childConvId: string, parentCon
   return dropped;
 }
 
+export function runningSubagentNotificationId(childConvId: string): string | undefined {
+  ensureLoaded();
+  for (const record of notifications.values()) {
+    if (record.childConvId === childConvId && record.state === "running") return record.id;
+  }
+}
+
 /** The running record reporting `childConvId`'s turn to `parentConvId`, if any. */
 export function runningSubagentNotification(childConvId: string, parentConvId: string): PendingSubagentNotification | null {
   ensureLoaded();
@@ -647,7 +654,7 @@ export function hasSubagentTaskStarted(record: PendingSubagentNotification): boo
 export function completedSubagentOutcomeFromHistory(
   record: PendingSubagentNotification,
 ): SubagentNotificationOutcome | null {
-  return hasSubagentTaskStarted(record) ? outcomeOf(convStore.completedTaskText(record.childConvId, record.childStartedAt)) : null;
+  return hasSubagentTaskStarted(record) ? outcomeOf(convStore.completedTaskText(record.childConvId, record.childStartedAt, record.id)) : null;
 }
 
 function outcomeOf(text: string[] | null): SubagentNotificationOutcome | null {
@@ -669,7 +676,7 @@ export async function readSubagentProgress(): Promise<SubagentProgress> {
   await Promise.all(Array.from({ length: 4 }, async () => {
     for (const { id, childConvId, childStartedAt, task } of records) {
       const started = await convStore.askOffThread("hasUserTask", childConvId, childStartedAt, task);
-      progress.set(id, { started, outcome: started ? outcomeOf(await convStore.askOffThread("completedTaskText", childConvId, childStartedAt)) : null });
+      progress.set(id, { started, outcome: started ? outcomeOf(await convStore.askOffThread("completedTaskText", childConvId, childStartedAt, id)) : null });
     }
   }));
   await ready;
