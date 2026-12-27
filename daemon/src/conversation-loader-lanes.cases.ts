@@ -8,7 +8,7 @@ import { cleanupLoaderFixtures, fixture, load, rejects, checkpointPrefix } from 
 
 afterEach(cleanupLoaderFixtures);
 
-test("urgent native tail hashing is serviced during a cooperative archive scan", async () => {
+test("urgent native tail hashing is serviced during a cooperative archive scan, and the archive can be prefetched", async () => {
   const { store, conv } = fixture(2048, 4000);
   const small = createConversation("hash-owner", "openai", "gpt-6.1-sol", 1);
   small.messages.push({ role: "user", content: "small", metadata: null });
@@ -24,10 +24,18 @@ test("urgent native tail hashing is serviced during a cooperative archive scan",
   expect(completed).toBe(false);
   expect(currentReplayHistoryPrefix(owner.messages)).toEqual(currentReplayHistoryPrefix([...small.messages, owner.messages.at(-1)!]));
   expect(await slow).not.toBeNull();
+
+  // Keep the large-archive prefetch and the load after it finishes on
+  // this same 4,000-round fixture. The next test covers a join in flight.
+  expect(await prefetchConversation(conv.id, store.path)).toBe(true);
+  const cached = await loadConversationOffThread(conv.id, false, store.path);
+  expect(cached!.loadDiagnostics).toMatchObject({ cacheHit: true, archiveRowsRead: 0, archivedBodiesRead: 0, archivedHeadersRead: 0 });
+  expect(store.adoptLoadedConversation(cached!)).toBe(true);
+  expect(currentReplayHistoryPrefix(cached!.conversation.messages)).toEqual(checkpointPrefix(conv));
 }, 20_000);
 
 test("foreground loads use a free lane, while same-chat admission joins a prefetch instead of rescanning", async () => {
-  const { store, conv } = fixture(2048, 4000);
+  const { store, conv } = fixture(2048, 40);
   const small = createConversation("other-lane", "openai", "gpt-6.1-sol", 1);
   small.messages.push({ role: "user", content: "small", metadata: null });
   store.save(small);
@@ -47,9 +55,13 @@ test("foreground loads use a free lane, while same-chat admission joins a prefet
   };
   try {
     const warming = prefetchConversation(conv.id, store.path);
-    const independent = await loadConversationOffThread(small.id, false, store.path);
+    // Submit both before the worker can answer. Awaiting the small chat
+    // first could let an already-warm cache hide a broken in-flight join.
+    const [independent, joined] = await Promise.all([
+      loadConversationOffThread(small.id, false, store.path),
+      loadConversationOffThread(conv.id, false, store.path),
+    ]);
     expect(independent).not.toBeNull();
-    const joined = await loadConversationOffThread(conv.id, false, store.path);
     expect(await warming).toBe(true);
     const prefetch = requests.find(item => item.request.type === "prefetch" && item.request.id === conv.id)!;
     const foreground = requests.find(item => item.request.type === "load" && item.request.id === small.id)!;
