@@ -59,13 +59,18 @@ export function chatMessageQuote(state: Pick<RenderState, "unconfirmedSends" | "
 
 /** The quote of the chat message with id `id`, waiting in the queue or in the loaded history (a queued reply's), newest first. */
 export function quoteForChatId(state: Pick<RenderState, "unconfirmedSends" | "queuedMessages" | "messages" | "convId">, id: string): MessageQuote | null {
+  // Even the opening suffix can quote a much older message. Check its
+  // id before collapsing the whitespace of an entire pasted message.
   for (const entry of state.queuedMessages) {
-    if (entry.convId !== state.convId) continue;
+    if (entry.convId !== state.convId || !entry.id || chatMessageId(entry.id) !== id) continue;
     const quote = chatMessageQuote(state, entry);
     if (quote && quote !== "pending" && quote.id === id) return quote;
   }
   for (let index = state.messages.length - 1; index >= 0; index--) {
-    const quote = chatMessageQuote(state, state.messages[index]);
+    const msg = state.messages[index]!;
+    const candidate = msg.role === "user" ? msg.metadata?.messageId : msg.metadata?.sent?.id;
+    if (candidate !== id) continue;
+    const quote = chatMessageQuote(state, msg);
     if (quote && quote !== "pending" && quote.id === id) return quote;
   }
   return null;

@@ -1695,6 +1695,27 @@ function reaction(emoji: string, target: { id: string; excerpt: string }, starte
 }
 
 describe("replies and reactions", () => {
+  test("an opening suffix quotes a waiting reply without reading unrelated history bodies", () => {
+    const state = chatState();
+    const other = replyingSent("Later", { id: "ask", author: "owner", excerpt: "Question" });
+    let reads = 0;
+    Object.defineProperty(other, "text", { get: () => { reads++; return "Later"; } });
+    state.messages = [typed("Earlier question", "first"), other, typed("Now", "now")];
+    const waiting = {
+      id: "waiting", convId: state.convId!, text: "Follow up", timing: "next-turn" as const,
+      source: "daemon" as const, createdAt: 2_000, replyTo: "first",
+    };
+    state.queuedMessages.push(waiting);
+    const suffix = () => buildMessageLines(state, 100, { partial: true, startMessageIndex: 2 }).lines.map(stripAnsi);
+    expect(suffix().some(row => row.includes("▎ Earlier question"))).toBe(true);
+    waiting.replyTo = "not-loaded";
+    expect(suffix().some(row => row.includes("▎ (earlier message)"))).toBe(true);
+    expect(reads).toBe(0);
+    waiting.replyTo = "s7k2q";
+    expect(suffix().some(row => row.includes("▎ Later"))).toBe(true);
+    expect(reads).toBe(1);
+  });
+
   test("a long quoted paste and a reaction align with bounded stack use", () => {
     const state = chatState();
     state.chatBubbles = "right";
