@@ -45,6 +45,11 @@ export function readConfig(): ExocortexConfig {
   return config;
 }
 
+/** Whether a background write or its temporary-file cleanup is still in flight. */
+export function isWritingConfig(): boolean {
+  return writing;
+}
+
 export function updateConfigInBackground(change: Change): void {
   if (!exitHooked) process.on("exit", flushConfig);
   exitHooked = true;
