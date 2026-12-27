@@ -191,7 +191,9 @@ export class ViewCacheStore {
       return held;
     }
     try {
-      return this.parse(convId, entry, readFileSync(this.path(entry.file), "utf8"));
+      const view = this.parse(convId, entry, readFileSync(this.path(entry.file), "utf8"));
+      this.hold(view);
+      return view;
     } catch {
       this.remove(convId);
       return null;
@@ -203,10 +205,17 @@ export class ViewCacheStore {
     for (const convId of this.ids().slice(0, count)) {
       const entry = this.scan().get(convId);
       if (!entry || this.views.has(convId)) continue;
-      if (this.viewBytes + entry.bytes > this.memoryBytes) return;
+      if (this.viewBytes + entry.bytes > this.memoryBytes) continue;
       try {
         const text = await readFile(this.path(entry.file), "utf8");
-        if (this.entries!.get(convId) === entry && !this.views.has(convId)) this.parse(convId, entry, text);
+        if (this.entries!.get(convId) !== entry || this.views.has(convId)) continue;
+        const view = this.parse(convId, entry, text);
+        const bytes = viewSize(view);
+        // An actual open could have used the space during the read. Warm
+        // newest first, adding each older copy at the eviction end.
+        if (this.viewBytes + bytes > this.memoryBytes) continue;
+        this.views = new Map([[convId, view], ...this.views]);
+        this.viewBytes += bytes;
       } catch { /* gone or damaged: its open finds out */ }
     }
   }
@@ -220,9 +229,7 @@ export class ViewCacheStore {
       throw new Error("invalid");
     }
     if (this.written.get(convId) !== Bun.hash(text)) this.written.delete(convId);
-    const view: CachedView = { convId, rev: entry.rev, folded: entry.folded, loaded: data.loaded, backfill: data.backfill ?? null, live: data.live ?? null };
-    this.hold(view);
-    return view;
+    return { convId, rev: entry.rev, folded: entry.folded, loaded: data.loaded, backfill: data.backfill ?? null, live: data.live ?? null };
   }
 
   /** Whether the copy of `convId` held is the one this store last put, not another TUI's that replaced it. */

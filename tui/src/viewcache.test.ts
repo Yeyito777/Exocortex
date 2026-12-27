@@ -839,6 +839,38 @@ describe("copies kept current by pushes", () => {
     expect(cache.view("older", true)).toBeNull();
   });
 
+  test("read ahead skips a copy that does not fit and keeps the smaller one after it", async () => {
+    const dir = tempDir();
+    const first = new ViewCacheStore(dir);
+    first.put(view("a"), 1_000);
+    first.put(view("b", "e.1", [entry("b", 4_000)]), 2_000);
+    first.put(view("c"), 3_000);
+    await first.flush();
+    const size = statSync(join(dir, "c@e.1@f.json")).size;
+    const store = new ViewCacheStore(dir, undefined, undefined, 2.5 * size);
+    await store.warm(3);
+    rmSync(dir, { recursive: true });
+    expect(store.get("c")?.convId).toBe("c");
+    expect(store.get("a")?.convId).toBe("a");
+    expect(store.get("b")).toBeNull();
+  });
+
+  test("warming older copies never makes them more recent than the last conversation opened", async () => {
+    const dir = tempDir();
+    const first = new ViewCacheStore(dir);
+    first.put(view("a"), 1_000);
+    first.put(view("b"), 2_000);
+    await first.flush();
+    const size = statSync(join(dir, "b@e.1@f.json")).size;
+    const store = new ViewCacheStore(dir, undefined, undefined, 2.5 * size);
+    await store.warm(2);
+    store.put(view("c"), 3_000);
+    await store.flush();
+    rmSync(dir, { recursive: true });
+    expect(store.get("b")?.convId).toBe("b");
+    expect(store.get("a")).toBeNull();
+  });
+
   test("the most recent copies are read ahead without blocking, within the memory budget", async () => {
     const dir = tempDir();
     const first = new ViewCacheStore(dir);
