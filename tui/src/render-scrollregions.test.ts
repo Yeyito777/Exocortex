@@ -103,6 +103,24 @@ describe("message-area region scrolls", () => {
     });
   }
 
+  test("switching between a chat and its clone never scrolls one into the other", () => {
+    const state = historyState({ sidebar: true });
+    state.scrollOffset = 8;
+    const screen = new TerminalScreen(state.rows, state.cols);
+    screen.feed(capture(state));
+    state.convId = "c1";
+    state.messages = state.messages.slice();
+    state.scrollOffset = 3;
+    const switched = capture(state);
+    expect(switched).not.toMatch(/\x1b\[\d+;\d+r/);
+    screen.feed(switched);
+    state.scrollOffset++;
+    const scrolled = capture(state);
+    expect(scrolled).toMatch(/\x1b\[\d+;\d+r/);
+    screen.feed(scrolled);
+    expect(screen.plainRows()).toEqual(fullRepaint(state).plainRows());
+  });
+
   test("the sidebar is repainted beside the scrolled rows, and nothing else in them", () => {
     const state = historyState({ sidebar: true });
     capture(state);

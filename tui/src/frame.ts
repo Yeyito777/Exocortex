@@ -27,6 +27,8 @@ export interface ScrollRegion {
 }
 
 export interface RenderFrame {
+  /** A new conversation replaces the old viewport, even when their rows overlap. */
+  convId?: string | null;
   /** Full-row redraw payloads, indexed by zero-based screen row. */
   rows: string[];
   /**
@@ -368,7 +370,10 @@ export function flushFrame(owner: object, nextFrame: RenderFrame): void {
   };
   const reflows = (prevIndex: number, nextIndex: number) =>
     inReflow(prevFrame, prevIndex) || inReflow(next, prevIndex) || inReflow(prevFrame, nextIndex) || inReflow(next, nextIndex);
-  const scrollShift = !prevFrame ? 0 : regions
+  // Only search for a scroll within one conversation. Looking for matching
+  // rows across chats costs a full region comparison on most switches and
+  // can animate a clone as if the user had scrolled.
+  const scrollShift = !prevFrame || prevFrame.convId !== next.convId ? 0 : regions
     ? detectRegionScroll(prevFrame, next, sameContent, reflows) || detectContentScroll(prevFrame, next, sameContent, reflows)
     : detectRegionScroll(prevFrame, next, (prevIndex, nextIndex) => sameRowContent(prevFrame.rows[prevIndex], next.rows[nextIndex]));
   const scrollRegion = scrollShift !== 0 ? nextFrame.scrollRegion : null;

@@ -2058,6 +2058,7 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
     ? smoothScrollRects(movingBand, chatCol, chatW, column ? chatCol + chatW - column.width : null, messageAreaStart + panelFlowHeight)
     : [];
   flushFrame(frameOwner, {
+    convId: state.convId,
     beforeScroll: smooth ? () => smooth.declare(smoothRects, imageClips) : undefined,
     afterScroll: smooth ? (regionShift, intact) => smooth.afterFlush(regionShift, smoothRects, intact, imageClips) : undefined,
     rows: ctx.frameRows,
