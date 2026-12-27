@@ -770,12 +770,15 @@ async function orchestrateAdmittedAssistantTurn(
     return buildErrorOutcome(message);
   }
 
-  const shutdownModeAtStart = getDaemonShutdownMode();
-  if (shutdownModeAtStart) {
-    const message = `Daemon is shutting down (${shutdownModeAtStart}); refusing to start another turn.`;
+  const shutdownRefusal = (): AssistantTurnOutcome | null => {
+    const mode = getDaemonShutdownMode();
+    if (!mode) return null;
+    const message = `Daemon is shutting down (${mode}); refusing to start another turn.`;
     if (client) server.sendTo(client, { type: "error", reqId, convId, message, reason: "daemon_shutting_down" });
     return { ...buildErrorOutcome(message), shutdownRefused: true };
-  }
+  };
+  const shuttingDown = shutdownRefusal();
+  if (shuttingDown) return shuttingDown;
 
   if (!ext.streamMessageFn && !hasConfiguredCredentials(conv.provider)) {
     const message = `Not authenticated for provider ${conv.provider}. Run: bun run src/main.ts login ${conv.provider}`;
@@ -826,6 +829,8 @@ async function orchestrateAdmittedAssistantTurn(
   if (replaying && options.queueEntryId && !convStore.getQueuedMessageById(options.queueEntryId)) {
     return { ...buildErrorOutcome("Queued command was withdrawn before its turn started."), queueWithdrawn: true };
   }
+  const shutdownAfterPreflight = replaying && shutdownRefusal();
+  if (shutdownAfterPreflight) return shutdownAfterPreflight;
   if (replaying && !goalContinuation && !hasReplayableHistory(conv.messages)) {
     return reportSendError("No conversation history to replay.");
   }
@@ -901,6 +906,8 @@ async function orchestrateAdmittedAssistantTurn(
       const error = rejectUnsupportedImages(current.images);
       if (error) return error;
     }
+    const shutdownBeforeWake = shutdownRefusal();
+    if (shutdownBeforeWake) return shutdownBeforeWake;
     using wake = wakeId ? convStore.holdQueuedInputs([{ id: wakeId }]) : null;
     try {
       interruptedSleep = interruptDeferredChronoSleep(convId, startedAt);
@@ -909,7 +916,9 @@ async function orchestrateAdmittedAssistantTurn(
     }
     try {
       const handoffCancelled = () => {
-        if (!handoffLost()) return null;
+        // Preparation and queue edits can outlast the shutdown snapshot.
+        // Leave an interrupted sleep's durable resume record for its retry.
+        if (!handoffLost()) return shutdownRefusal();
         // Stop won after this turn ended a sleep: close the sleep the way Stop
         // does, rather than leaving chrono to replay it 30 s later.
         if (interruptedSleep) completeDeferredChronoSleepResume(interruptedSleep);

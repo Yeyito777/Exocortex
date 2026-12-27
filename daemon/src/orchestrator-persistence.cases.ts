@@ -3235,6 +3235,34 @@ describe("a queue write failure never leaves the conversation streaming", () => 
 describe("queued turn admission reads the queue entry as it is at commit time", () => {
   const reply = { text: "ok", thinking: "", stopReason: "stop" as const, blocks: [{ type: "text" as const, text: "ok" }], toolCalls: [], inputTokens: 1, outputTokens: 1 };
 
+  test.each(["stop", "restart"] as const)("a queued prompt still preparing at shutdown waits for the next daemon (%s)", async mode => {
+    const convId = id("shutdown-admission");
+    create(convId, "openai", "gpt-5.6-sol");
+    const { id: queueEntryId } = await pushQueuedMessage(convId, "waiting", "next-turn");
+    const prepare = loader.prepareArchiveHashes;
+    let calls = 0;
+    const hashing = spyOn(loader, "prepareArchiveHashes").mockImplementation(async (...args) => {
+      await prepare(...args);
+      if (++calls === 2) beginDaemonShutdown(mode);
+    });
+    const stream = mock(async () => reply);
+    const send = () => orchestrateSendMessage(server() as never, null, undefined, convId, "waiting", Date.now(),
+      callbacks(stream as typeof streamMessage), undefined, { queueEntryId });
+    try {
+      expect((await send()).shutdownRefused).toBe(true);
+      expect(stream).not.toHaveBeenCalled();
+      expect(getQueuedMessages(convId).map(entry => entry.id)).toEqual([queueEntryId]);
+      expect(get(convId)!.messages.some(message => message.role === "user")).toBe(false);
+      resetDaemonShutdownModeForTest();
+      expect((await send()).ok).toBe(true);
+      expect(stream).toHaveBeenCalledTimes(1);
+      expect(getQueuedMessages(convId)).toEqual([]);
+    } finally {
+      hashing.mockRestore();
+      resetDaemonShutdownModeForTest();
+    }
+  });
+
   test("an edit made during admission is the message that is sent", async () => {
     const convId = id("admission-edit");
     create(convId, "openai", "gpt-5.6-sol");
