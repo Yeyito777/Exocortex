@@ -151,6 +151,26 @@ describe("sidebar conversation search", () => {
     expect(handleFocusedKey({ type: "char", char: "d" }, state)).toEqual({ type: "handled" });
   });
 
+  test.each(["F", "f"])("moving search results with %s keeps selected children inside their folder", action => {
+    const state = setupSidebarState();
+    state.sidebar.folderView = "navigate";
+    state.sidebar.conversations[1] = conversation("conv-2", "Beta release", 2, "nested");
+    state.sidebar.folders = [
+      folder("project", "Beta project", 5),
+      folder("nested", "Beta nested", 6, "project"),
+      folder("work", "Work", 7),
+    ];
+    searchSidebar(state, "beta");
+    for (const char of ["v", "j", "j", "j", action]) handleFocusedKey({ type: "char", char }, state);
+    handleFocusedKey({ type: "paste", text: action === "F" ? "Work" : "New folder" }, state);
+    expect(handleFocusedKey({ type: "enter" }, state)).toMatchObject({
+      type: action === "F" ? "move_sidebar_items" : "create_folder",
+      items: [{ type: "conversation", id: "conv-4" }, { type: "folder", id: "project" }],
+    });
+    expect(state.sidebar.conversations.find(c => c.id === "conv-2")?.folderId).toBe("nested");
+    expect(state.sidebar.folders.find(f => f.id === "nested")?.parentId).toBe("project");
+  });
+
   test.each([true, false])("move from a search result into a named folder when the source remains visible = %s", visible => {
     const state = setupSidebarState();
     state.sidebar.listLoaded = true;

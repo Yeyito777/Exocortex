@@ -1,6 +1,6 @@
 import type { SidebarItemRef } from "../messages";
 import { getActiveSidebarSearchQuery } from "../sidebarsearch";
-import { currentFolder, descendantFolderIds, parentOfCurrentFolder } from "./folders";
+import { currentFolder, parentOfCurrentFolder } from "./folders";
 import { isMovableSidebarItem, sidebarItemKey as itemKey, type SidebarSelectableItem } from "./items";
 import { compareSidebarOrder } from "./order";
 import { updateMovePromptAutocomplete } from "./moveautocomplete";
@@ -13,7 +13,7 @@ import {
   getSelectedSidebarItem,
   selectedVisualItems,
 } from "./selection";
-import type { SidebarState } from "./state";
+import { conversationById, folderById, type SidebarState } from "./state";
 import { isFolderOpenInTree, isTreeFolderView, revealFolderInTree, sidebarItemContainer } from "./tree";
 import type { SidebarKeyResult } from "./types";
 import { syncSelectedIndex } from "./updates";
@@ -156,23 +156,22 @@ export function toggleVisualSelection(sidebar: SidebarState): void {
 }
 
 /**
- * A tree-view visual block can span a folder and rows inside it. Those rows
- * move with their folder, so only act on the outermost selected items.
+ * Both tree rows and flat search results can select a folder together with
+ * rows inside it. Move those rows with the folder, preserving their nesting.
  */
 function outermostSelectedItems(sidebar: SidebarState, items: SidebarItemRef[]): SidebarItemRef[] {
-  if (!isTreeFolderView(sidebar)) return items;
-  const nestedFolderIds = new Set<string>();
-  for (const item of items) {
-    if (item.type !== "folder") continue;
-    for (const id of descendantFolderIds(sidebar, item.id)) {
-      if (id !== item.id) nestedFolderIds.add(id);
-    }
-  }
-  const selectedFolderIds = new Set(items.filter(item => item.type === "folder").map(item => item.id));
+  if (items.length < 2 || (!isTreeFolderView(sidebar) && !getActiveSidebarSearchQuery(sidebar))) return items;
+  const selectedFolders = new Set(items.filter(item => item.type === "folder").map(item => item.id));
+  if (!selectedFolders.size) return items;
   return items.filter(item => {
-    if (item.type === "folder") return !nestedFolderIds.has(item.id);
-    const folderId = sidebar.conversations.find(conv => conv.id === item.id)?.folderId ?? null;
-    return !folderId || (!selectedFolderIds.has(folderId) && !nestedFolderIds.has(folderId));
+    let parent = item.type === "folder" ? folderById(sidebar, item.id)?.parentId : conversationById(sidebar, item.id)?.folderId;
+    const seen = new Set<string>();
+    while (parent && !seen.has(parent)) {
+      if (selectedFolders.has(parent)) return false;
+      seen.add(parent);
+      parent = folderById(sidebar, parent)?.parentId;
+    }
+    return true;
   });
 }
 
