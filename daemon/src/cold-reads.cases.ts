@@ -590,6 +590,64 @@ test.each(["strict", "refused", "edit", "stored", "image", "timing", "unchanged"
   },
 );
 
+test.each(["stored", "refused", "stopped", "stopped refusal"])(
+  "a late pullback or reconnect cannot repeat a queued replay (%s)", async mode => {
+    const id = cold(prompt("original", LONG_AGO)), key = crypto.randomUUID();
+    const command = {
+      type: "queue_message", queueId: key, convId: id, text: "/replay", timing: "message-end",
+      source: "global-idle", command: { name: "/replay" }, waitTarget: { type: "conversation", convId: id, label: "here" },
+    } as const;
+    const writing = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const save = persistence.saveQueuedMessages;
+    const writer = spyOn(persistence, "saveQueuedMessages");
+    const original = orchestrator.orchestrateReplayConversation;
+    let provider = 0, attempts = 0, finished = false;
+    const replay = spyOn(orchestrator, "orchestrateReplayConversation").mockImplementation(async (...args) => {
+      attempts++;
+      args[5] = { ...args[5], streamMessageFn: async () => {
+        provider++;
+        return { text: "ok", thinking: "", stopReason: "stop", blocks: [{ type: "text", text: "ok" }],
+          toolCalls: [], inputTokens: 1, outputTokens: 1 };
+      } };
+      try { return await original(...args); }
+      finally { finished = true; }
+    });
+    convStore.suspendQueuedMessageDelivery(id);
+    setQueuePumpDelayForTest(1);
+    try {
+      await handle(client, { ...command, reqId: "enqueue" });
+      writer.mockImplementationOnce(async entries => {
+        writing.resolve();
+        await release.promise;
+        if (mode === "refused" || mode === "stopped refusal") throw new Error("command removal refused");
+        await save(entries);
+      });
+      convStore.resumeQueuedMessageDelivery(id);
+      await writing.promise;
+      const pull = handle(client, { type: "unqueue_message", queueId: key, requirePresent: true, reqId: "pull" });
+      if (mode.startsWith("stopped")) await handle(client, { type: "abort", convId: id, reason: "user", reqId: "stop" });
+      expect(events.some(event => event.reqId === "pull")).toBe(false);
+      release.resolve();
+      await pull;
+      expect(events.find(event => event.reqId === "pull")?.type).toBe(mode === "refused" ? "ack" : "error");
+      await until(() => finished && !convStore.isStreaming(id));
+      await handle(client, { ...command, reqId: "retry" });
+      expect(events.find(event => event.reqId === "retry")?.type).toBe("ack");
+      await convStore.queuedChangesStored();
+      expect(convStore.getQueuedMessageById(key)).toBeUndefined();
+      expect(persistence.loadQueuedMessages().some(entry => entry.id === key)).toBe(false);
+      expect(attempts).toBe(1);
+      expect(provider).toBe(mode === "stored" ? 1 : 0);
+    } finally {
+      release.resolve();
+      replay.mockRestore();
+      writer.mockRestore();
+      convStore.resumeQueuedMessageDelivery(id);
+      setQueuePumpDelayForTest(null);
+    }
+  },
+);
+
 test.each(["transient", "verification", "unstarted", "legacy", "saving", "refused", "still present"])(
   "queued replay settles the child after an early load failure only if the command still stands (%s)", async mode => {
     const task = "original";

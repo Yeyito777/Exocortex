@@ -76,7 +76,7 @@ export {
   persistQueuedMessagesSnapshot,
   suspendQueuedMessageDelivery, resumeQueuedMessageDelivery, isQueuedMessageDeliverySuspended,
   loadQueuedMessagesFromDisk, setQueuedMessagesChangedListener, observeQueuedMessages, setMessageQueuePersistenceFailureForTest,
-  isQueuedMessageChanging, hasQueuedDraftConversation,
+  isQueuedMessageChanging, hasQueuedDraftConversation, consumeQueuedCommand,
 } from "./message-queue";
 
 // ── State ───────────────────────────────────────────────────────────

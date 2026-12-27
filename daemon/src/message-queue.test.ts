@@ -8,6 +8,7 @@ const legacyFileTest = isSqliteConversationStore() ? test.skip : test;
 
 import {
   clearAllQueuedMessages,
+  consumeQueuedCommand,
   drainQueuedMessages,
   getQueuedMessageById,
   getQueuedMessages,
@@ -92,7 +93,7 @@ describe("durable daemon message queue", () => {
     const { id, createdAt } = await pushGlobalIdleQueuedMessage("conv-a", "/replay", undefined, { command: { name: "/replay" } });
     setMessageQueuePersistenceFailureForTest(new Error("disk full"));
     try {
-      expect(() => removeDeliveredMessages([id], false)).toThrow("disk full");
+      await expect(consumeQueuedCommand(id, () => false, () => false)).rejects.toThrow("disk full");
       expect(getQueuedMessageById(id)?.command?.name).toBe("/replay");
       expect(queuedMessageDelivered(id, createdAt)).not.toBe(true);
     } finally { setMessageQueuePersistenceFailureForTest(null); }

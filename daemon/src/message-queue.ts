@@ -546,9 +546,9 @@ export function noteQueueDelivery(id: string): void {
   settledIds.add(id);
 }
 
-/** Only commands such as /compact can be consumed without storing a prompt. */
-export function removeDeliveredMessages(ids: readonly string[], promptStored = true): number {
-  const removed = removeEntries(ids, promptStored ? "delivery" : "withdrawal");
+/** A stored prompt is the receipt even if cleaning up the queue fails. */
+export function removeDeliveredMessages(ids: readonly string[]): number {
+  const removed = removeEntries(ids, "delivery");
   for (const id of ids) noteQueueDelivery(id);
   return removed;
 }
@@ -702,6 +702,31 @@ export async function transferQueuedNotices<T>(
   release();
   try { return commit(); }
   finally { changed(); }
+}
+
+/** A queued slash command has no new prompt to prove it ran. Take its row
+ * durably before any provider work. A shutdown defers the command unless
+ * Stop already cancelled this admission. */
+export async function consumeQueuedCommand(id: string, stopped: () => boolean, shuttingDown: () => boolean): Promise<boolean> {
+  const before = messages.find(entry => entry.id === id);
+  if (!before?.command) return false;
+  if (editing.has(id)) throw new Error("The queued command is changing");
+  try {
+    await stageEdit({ before, after: null }, () => {
+      if (!messages.includes(before)) throw new Error("The command is no longer queued");
+      if (shuttingDown() && !stopped()) throw new Error("Daemon is shutting down");
+      return undefined;
+    });
+  } catch (error) {
+    if (!messages.includes(before)) return false;
+    if (!stopped()) throw error;
+    // The failed save restored the command, but Stop is final. Retry the
+    // removal without putting that command back in circulation on failure.
+    settledIds.add(id);
+    removeEntries([id], "abort");
+    await queuedChangesStored();
+  }
+  return true;
 }
 
 /** A failed pullback gives the client no draft. Keep the original queued for retry. */

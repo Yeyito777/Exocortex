@@ -1012,6 +1012,23 @@ async function orchestrateAdmittedAssistantTurn(
     // mutation still needs an explicit commit before provider work starts.
     convStore.markDirty(convId);
     convStore.flush(convId);
+    if (options.queueEntryId) {
+      const queueId = options.queueEntryId;
+      try {
+        if (!await convStore.consumeQueuedCommand(queueId, handoffLost, () => !!getDaemonShutdownMode())) {
+          return { ...buildErrorOutcome("Queued command was withdrawn before its turn started."), queueWithdrawn: true };
+        }
+      } catch (error) {
+        if (!handoffLost()) {
+          const detail = error instanceof Error ? error.message : String(error);
+          return { ...buildErrorOutcome(`Could not store queued command removal: ${detail}`), retryableAdmission: true };
+        }
+        server.broadcast({ type: "queue_notice", queueId, convId, level: "error",
+          message: "Stopped this command, but could not save its removal. It may run again after a restart." });
+      }
+      queuePreflight = undefined;
+      if (handoffLost()) return { ...buildErrorOutcome("Turn handoff cancelled."), aborted: true };
+    }
     // A replay (after a restart, a Chrono sleep, or /replay) continues the turn
     // its latest prompt started: the owner waits on it if they wrote that prompt.
     const resumedPrompt = manualCompaction ? undefined : conv.messages.findLast(isRealUserMessage);
@@ -1060,8 +1077,8 @@ async function orchestrateAdmittedAssistantTurn(
   // compaction. A daemon crash before the first streamed block cannot lose it.
   // The transcript now durably records this queue identity. Removing the queue
   // only after that flush closes the message-loss window on daemon crashes.
-  if (options.queueEntryId) {
-    convStore.removeDeliveredMessages([options.queueEntryId], acceptedUserMessage !== null);
+  if (options.queueEntryId && acceptedUserMessage) {
+    convStore.removeDeliveredMessages([options.queueEntryId]);
     queuePreflight = undefined;
   }
   if (options.subagentNotificationId) acknowledgeSubagentNotification(options.subagentNotificationId);

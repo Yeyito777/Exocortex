@@ -2154,7 +2154,7 @@ describe("DB-first orchestrator persistence", () => {
     expect(reloaded.messages).toHaveLength(before + 1);
   });
 
-  test.each(["manual sleep", "queued sleep", "manual wait", "queued wait", "withdrawn", "refused cleanup", "cancelled", "compact", "automatic", "stale review"])(
+  test.each(["manual sleep", "queued sleep", "manual wait", "queued wait", "withdrawn", "refused cleanup", "async refusal", "cancelled", "compact", "automatic", "stale review"])(
     "an explicit replay owns its suspended Chrono wake only after admission (%s)", async mode => {
       const convId = id("replayed-sleep");
       create(convId, "openai", "gpt-5.6-sol");
@@ -2177,18 +2177,23 @@ describe("DB-first orchestrator persistence", () => {
           .toMatchObject({ suspended: true });
         const before = listDeferredChronoSleeps(convId);
         expect(before).toHaveLength(1);
-        const queued = mode.startsWith("queued") || mode === "withdrawn" || mode === "refused cleanup";
+        const cleanupRefused = mode === "refused cleanup" || mode === "async refusal";
+        const queued = mode.startsWith("queued") || mode === "withdrawn" || cleanupRefused;
         const entry = queued ? await pushGlobalIdleQueuedMessage(convId, "/replay", undefined, { command: { name: "/replay" } }) : null;
         const client = queued || mode === "automatic" ? null : {} as never;
+        const refusal = mode === "async refusal" ? spyOn(await import("./persistence"), "saveQueuedMessages")
+          .mockImplementationOnce(async () => { throw new Error("queue save refused"); }) : undefined;
         const started = mode === "compact" ? orchestrateCompactConversation(s, client, undefined, convId, Date.now(), replay)
           : orchestrateReplayConversation(s, client, undefined, convId, Date.now(), replay,
             entry ? { queueEntryId: entry.id } : mode === "automatic" ? { resumesInterruptedRun: true }
               : mode === "stale review" ? { expectedLastUser: { index: 99 } } : {});
         if (mode === "withdrawn") removeQueuedMessageById(entry!.id);
         if (mode === "cancelled") clearStreamHandoff(convId);
-        if (mode === "refused cleanup") {
-          setMessageQueuePersistenceFailureForTest(new Error("queue save refused"));
-          await expect(started).rejects.toThrow("queue save refused");
+        if (cleanupRefused) {
+          if (!refusal) setMessageQueuePersistenceFailureForTest(new Error("queue save refused"));
+          try {
+            expect(await started).toMatchObject({ ok: false, retryableAdmission: true, error: expect.stringContaining("queue save refused") });
+          } finally { refusal?.mockRestore(); }
         } else {
           const outcome = await started;
           if (mode === "stale review") expect(outcome).toMatchObject({ ok: false, error: expect.stringContaining("conversation changed") });
@@ -3084,6 +3089,77 @@ describe("queued turn admission reads the queue entry as it is at commit time", 
     ["/compact", orchestrateCompactConversation],
     ["/replay", orchestrateReplayConversation],
   ] as const) {
+    test.each(["stored", "refused", "stopped", "stopped refusal", "stopped disk", "replacement", "restart"])(
+      `a queued ${name} must store its removal before provider work (%s)`, async mode => {
+        const queue = await import("./message-queue");
+        const persistence = await import("./persistence");
+        const store = await import("./conversations");
+        const convId = id("command-receipt"), peer = id("command-peer");
+        for (const chat of [convId, peer]) create(chat, "openai", "gpt-5.6-sol");
+        appendMessages(convId, [createStoredUserMessage("earlier", "gpt-5.6-sol", 1_000)]);
+        await saved(convId);
+        const { id: queueEntryId } = await pushGlobalIdleQueuedMessage(convId, name, undefined, { command: { name } });
+        const events: Array<Record<string, unknown>> = [];
+        const writing = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+        const refused = mode === "refused" || mode === "stopped refusal" || mode === "stopped disk";
+        const stopped = mode.startsWith("stopped") || mode === "replacement";
+        const retry = mode === "refused" || mode === "restart";
+        let calls = 0;
+        const send = () => start(server(events) as never, null, undefined, convId, Date.now(),
+          callbacks((async () => { calls++; return reply; }) as typeof streamMessage), { queueEntryId });
+        const save = persistence.saveQueuedMessages;
+        const writer = spyOn(persistence, "saveQueuedMessages").mockImplementationOnce(async entries => {
+          if (!refused) await save(entries);
+          writing.resolve();
+          await release.promise;
+          if (refused) throw new Error("command removal refused");
+        });
+        try {
+          const turn = send();
+          expect(await Promise.race([writing.promise.then(() => true), turn.then(() => false)])).toBe(true);
+          // A later snapshot commits as usual while the command's receipt is pending.
+          const other = await pushQueuedMessage(peer, "independent", "message-end");
+          expect(calls).toBe(0);
+          expect(getActiveJob(convId)).toBeUndefined();
+          expect(queue.queuedMessageEdit(queueEntryId)).toBeDefined();
+          if (stopped) clearStreamHandoff(convId);
+          if (mode === "replacement") store.tryBeginStreamHandoff(convId, Date.now(), "newer");
+          if (mode === "restart") beginDaemonShutdown("restart");
+          if (mode === "stopped disk") setMessageQueuePersistenceFailureForTest(new Error("disk still unavailable"));
+          release.resolve();
+          const outcome = await turn;
+          expect(outcome.ok).toBe(mode === "stored");
+          expect(!!outcome.aborted).toBe(stopped);
+          expect(!!outcome.retryableAdmission).toBe(retry);
+          expect(calls > 0).toBe(mode === "stored");
+          expect(isStreaming(convId)).toBe(mode === "replacement");
+          if (mode === "replacement") expect(store.getStreamTurnId(convId)).toBe("newer");
+          expect(queue.queuedMessageDelivered(queueEntryId, undefined) === true).toBe(!retry);
+          expect(!!queue.getQueuedMessageById(queueEntryId)).toBe(retry);
+          expect(events.some(event => event.type === "queue_notice" && String(event.message).includes("restart")))
+            .toBe(mode === "stopped disk");
+          setMessageQueuePersistenceFailureForTest(null);
+          resetDaemonShutdownModeForTest();
+          await queue.queuedChangesStored();
+          queue.loadQueuedMessagesFromDisk();
+          expect(!!queue.getQueuedMessageById(queueEntryId)).toBe(retry);
+          expect(queue.getQueuedMessageById(other.id)?.text).toBe("independent");
+          if (retry) {
+            expect((await send()).ok).toBe(true);
+            expect(calls).toBeGreaterThan(0);
+            expect(queue.getQueuedMessageById(queueEntryId)).toBeUndefined();
+          }
+        } finally {
+          release.resolve();
+          writer.mockRestore();
+          setMessageQueuePersistenceFailureForTest(null);
+          resetDaemonShutdownModeForTest();
+          clearStreamHandoff(convId);
+          queue.clearAllQueuedMessages();
+        }
+      },
+    );
+
     test(`a queued ${name} withdrawn during admission does not run`, async () => {
       const convId = id("withdraw-command");
       create(convId, "openai", "gpt-5.6-sol");
