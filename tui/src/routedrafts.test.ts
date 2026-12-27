@@ -155,7 +155,7 @@ test("an untouched recalled photo and reply stay in their chat when the prompt c
   expect(next.forRoute("local").size).toBe(0);
 });
 
-test.each(["photo", "reply", "photo and reply", "remove photo", "remove reply", "clear"])("editing a recovered caption in its chat survives exit (%s)", kind => {
+test.each(["photo", "reply", "photo and reply", "remove photo", "remove reply", "loading photo", "clear"])("editing a recovered caption in its chat survives exit (%s)", kind => {
   dir = mkdtempSync(join(tmpdir(), "route-drafts-"));
   const root = join(dir, "unconfirmed");
   const options = { pid: 123, isAlive: dead, writeDelayMs: 60_000 };
@@ -183,6 +183,7 @@ test.each(["photo", "reply", "photo and reply", "remove photo", "remove reply", 
   if (kind === "remove photo" || kind === "clear") state.pendingImages = [];
   if (kind === "remove reply" || kind === "clear") state.replyTarget = null;
   if (kind === "clear") state.inputBuffer = "";
+  if (kind === "loading photo") state.pendingImages.push({ done: Promise.resolve(null) });
   store.observePrompt(prompt, state);
   prompt.flushSync();
   store.flushSync();
@@ -196,6 +197,6 @@ test.each(["photo", "reply", "photo and reply", "remove photo", "remove reply", 
   expect(recovered).toHaveLength(1);
   expect(recovered[0][1]).toBe("here");
   expect(recovered[0][0].text).toBe("new caption");
-  expect(recovered[0][0].images ?? []).toEqual(state.pendingImages);
+  expect(recovered[0][0].images ?? []).toEqual(kind === "remove photo" ? [] : images ?? []);
   expect(recovered[0][0].metadata?.replyTo).toEqual(state.replyTarget?.quote);
 });

@@ -93,15 +93,16 @@ export class RouteDraftStore {
    * Clearing it or replacing the entire prompt ends the recall. */
   private keepWithChat(saved: SavedDraft, state: Prompt): boolean {
     const { text, images, replyTo } = saved;
-    const sameImages = state.pendingImages.length === (images?.length ?? 0)
-      && state.pendingImages.every((image, i) => image === images?.[i]);
+    // A paste can still be in progress. Its temporary slot isn't a file.
+    const ready = state.pendingImages.filter(image => "base64" in image);
+    const sameImages = ready.length === (images?.length ?? 0) && ready.every((image, i) => image === images?.[i]);
     const quote = saved.convId ? state.replyTarget?.quote : undefined;
     if (state.inputBuffer === text && sameImages && (!saved.convId || quote === replyTo)) return true;
-    const keptPhoto = images?.some(image => state.pendingImages.includes(image));
+    const keptPhoto = images?.some(image => ready.includes(image));
     const keptReply = replyTo && quote === replyTo;
     if (!keptPhoto && !keptReply && Buffer.byteLength(state.inputBuffer) <= MAX_DRAFT_BYTES) return false;
     saved.text = state.inputBuffer;
-    saved.images = state.pendingImages.length ? [...state.pendingImages] : undefined;
+    saved.images = ready.length ? ready : undefined;
     saved.replyTo = quote;
     this.pendingSave ??= setTimeout(() => this.save(), this.writeDelayMs);
     return true;
