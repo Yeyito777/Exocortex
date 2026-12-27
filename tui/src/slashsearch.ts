@@ -242,14 +242,21 @@ function pathCompletion(
   belowExact = false,
 ): SlashCompletion {
   const last = path[path.length - 1];
-  const name = path.length === 1 ? last.name : path.map(item => item.name).join(" ");
+  // Most paths insert exactly the name. Build it once, without a
+  // temporary array for each root and argument pair.
+  let name = path[0].name;
+  let custom = path[0].insertText !== undefined;
+  for (let i = 1; i < path.length; i++) {
+    name += " " + path[i].name;
+    custom ||= path[i].insertText !== undefined;
+  }
   const completion: SlashCompletion = path.length === 1 && !typedPrefix
     ? { ...last }
     : {
       name,
       desc: last.desc,
       ...(last.colorSwatches ? { colorSwatches: last.colorSwatches } : {}),
-      insertText: typedPrefix + (path.length === 1 ? completionInsertText(last) : path.map(completionInsertText).join(" ")),
+      insertText: typedPrefix + (custom ? path.map(completionInsertText).join(" ") : name),
     };
   // Only root segments need the ranges shifted past their slash.
   if (textRanges.length > 0 && name.toLowerCase().length === name.length) {
@@ -273,21 +280,41 @@ function typedOut(completion: SlashCompletion, typed: string): boolean {
 }
 
 /** Shallow paths first, then stronger matches; ties keep registry order. */
-function rankPaths(
-  paths: Iterable<readonly CompletionItem[]>,
-  query: SlashQuery,
-  includesRoot: boolean,
+function compareRank(a: RankedCompletion, b: RankedCompletion): number {
+  return a.depth - b.depth || a.score - b.score;
+}
+
+function addMatch(
+  ranked: RankedCompletion[],
+  path: readonly CompletionItem[],
+  match: PathMatch | null,
   typedPrefix?: string,
   belowExact = false,
-): RankedCompletion[] {
-  const ranked: RankedCompletion[] = [];
-  for (const path of paths) {
-    const match = matchPath(path, query, includesRoot);
-    if (match) {
-      ranked.push({ completion: pathCompletion(path, typedPrefix, match.ranges, belowExact), depth: path.length, score: match.score });
+): void {
+  if (match) ranked.push({ completion: pathCompletion(path, typedPrefix, match.ranges, belowExact), depth: path.length, score: match.score });
+}
+
+/** One word matched the root. All remaining words must match the
+ * argument as one phrase, even for thousands of /queue targets. */
+function addFlatArgs(ranked: RankedCompletion[], root: CompletionItem, form: string, items: CompletionItem[], query: SlashQuery): void {
+  const tail = { words: query.words.slice(1), trailingSpace: query.trailingSpace };
+  const start = form.indexOf(query.words[0]);
+  const end = start + query.words[0].length;
+  const score = wordMatchQuality(form, start, end, 0, form.length);
+  for (const item of items) {
+    const match = matchPath([item], tail, false);
+    if (!match) continue;
+    // An alias-only match has no ranges on the displayed path.
+    if (match.ranges.length) {
+      for (const range of match.ranges) {
+        range.start += form.length + 1;
+        range.end += form.length + 1;
+      }
+      match.ranges.unshift({ start, end });
     }
+    match.score += score;
+    addMatch(ranked, [root, item], match);
   }
-  return ranked.sort((a, b) => a.depth - b.depth || a.score - b.score);
 }
 
 /** Whether a spelled-out key such as "/chrono cancel" passes through a destructive argument. */
@@ -317,7 +344,9 @@ function searchAnchoredArgs(raw: string, registry: ArgRegistry): RankedCompletio
     }
     // Flat registries such as /queue can have thousands of leaf names.
     const paths = keys.length === 1 ? registry[key].map(item => [item]) : completionPaths(registry, key, []);
-    return rankPaths(paths, query, false, typedPrefix, belowExact);
+    const ranked: RankedCompletion[] = [];
+    for (const path of paths) addMatch(ranked, path, matchPath(path, query, false), typedPrefix, belowExact);
+    return ranked.sort(compareRank);
   }
   return null;
 }
@@ -339,20 +368,26 @@ function searchSlashCompletions(raw: string, roots: readonly CompletionItem[], a
   // split it into query words once its first word can actually match a root.
   const rootWord = base.slice(1).toLowerCase();
   const hasArgWord = /\S/.test(typedArgs);
-  const paths: CompletionItem[][] = [];
+  const ranked: RankedCompletion[] = [];
+  let query: SlashQuery | undefined;
   for (const root of roots) {
     const form = segmentForms(root, true)[0];
     if (!form.includes(rootWord)) continue;
-    paths.push([root]);
+    query ??= space < 0 ? { words: [rootWord], trailingSpace: false } : parseSlashQuery(raw.slice(1));
+    const path = [root];
+    addMatch(ranked, path, matchPath(path, query, true));
     // A lone trailing space can reach the next segment only at the
     // root's end. Otherwise filter /queue targets by the same typed
     // phrase as an exact root, even for a shorthand such as /que.
     if (!typedArgs || (!hasArgWord && !form.endsWith(rootWord))) continue;
-    for (const path of completionPaths(argsFor(root.name, typedArgs), root.name, [root])) paths.push(path);
+    const registry = argsFor(root.name, typedArgs);
+    if (hasArgWord && !form.includes(" ") && Object.keys(registry).length === 1) {
+      addFlatArgs(ranked, root, form, registry[root.name] ?? [], query);
+    } else {
+      for (const nested of completionPaths(registry, root.name, path)) addMatch(ranked, nested, matchPath(nested, query, true));
+    }
   }
-  if (!paths.length) return [];
-  const query = space < 0 ? { words: [rootWord], trailingSpace: false } : parseSlashQuery(raw.slice(1));
-  return rankPaths(paths, query, true).map(ranked => ranked.completion);
+  return ranked.sort(compareRank).map(ranked => ranked.completion);
 }
 
 /** Merge macro arguments with one command registry; macros are discovered at most once per search. */

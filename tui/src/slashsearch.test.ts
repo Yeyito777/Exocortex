@@ -139,8 +139,13 @@ describe("slash shorthand resolution", () => {
     for (const completions of [commandCompletions, inlineSlashCompletions]) {
       expect(completions(state, "/queue sk   81").map(item => item.name)).toEqual(["Build task 81"]);
       expect(completions(state, "/queue JOB-24").map(item => item.name)).toEqual(["Build task 24"]);
-      expect(completions(state, "/que sk   81").map(item => item.name)).toEqual(["/queue Build task 81"]);
-      expect(completions(state, "/q JOB-24").map(item => item.name)).toEqual(["/queue Build task 24"]);
+      expect(completions(state, "/que sk   81")).toEqual([expect.objectContaining({
+        name: "/queue Build task 81", insertText: "/queue Build task 81",
+        matchRanges: [{ start: 1, end: 4 }, { start: 15, end: 17 }, { start: 18, end: 20 }],
+      })]);
+      const byId = completions(state, "/q JOB-24");
+      expect(byId.map(item => item.name)).toEqual(["/queue Build task 24"]);
+      expect(byId[0]?.matchRanges).toBeUndefined();
       expect(completions(state, "/q ").some(item => item.name.startsWith("/queue "))).toBe(false);
     }
     expect(reads).toBe(0);
