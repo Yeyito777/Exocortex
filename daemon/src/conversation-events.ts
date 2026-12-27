@@ -133,7 +133,7 @@ export function broadcastFolderUpserts(server: DaemonServer, folderIds?: Readonl
     server.broadcast(legacy());
     return;
   }
-  const folders = convStore.listFolders().filter(folder => !folderIds || folderIds.has(folder.id));
+  const folders = convStore.listFolders(folderIds);
   server.broadcastSidebarStatePatched({ type: "sidebar_state_patched", folders }, legacy);
 }
 

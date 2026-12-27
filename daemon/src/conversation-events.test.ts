@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { broadcastConversationUpdated, sendNewestHistory } from "./conversation-events";
+import { broadcastConversationUpdated, broadcastFolderUpserts, sendNewestHistory } from "./conversation-events";
 import * as convStore from "./conversations";
 import type { DaemonServer } from "./server";
 
@@ -54,6 +54,28 @@ describe("broadcastConversationUpdated", () => {
 
     expect(events).toMatchObject([{ type: "conversation_updated", summary: { id }, streamStopReason: "daemon-restart" }]);
   });
+});
+
+test("folder upserts expand instructions for only the requested path and keep a full legacy list", () => {
+  const root = convStore.createFolder("parent", null, [], false)!;
+  const child = convStore.createFolder("child", root.id, [], false)!;
+  convStore.createFolder("unrelated", root.id, [], false);
+  convStore.setFolderInstructions(root.id, "inherited");
+  const selected = new Set([child.id, "missing", root.id]);
+  const all = convStore.listSidebarState();
+  const publish = mock((_event: unknown, _legacy: () => unknown) => {});
+  const list = spyOn(convStore, "listFolders");
+  try {
+    broadcastFolderUpserts({ broadcastSidebarStatePatched: publish } as unknown as DaemonServer, selected);
+    expect(list).toHaveBeenCalledWith(selected);
+    expect(publish.mock.calls[0]![0]).toEqual({
+      type: "sidebar_state_patched", folders: all.folders.filter(folder => selected.has(folder.id)),
+    });
+    expect(publish.mock.calls[0]![1]()).toEqual({ type: "conversation_moved", ...all });
+  } finally {
+    list.mockRestore();
+    convStore.deleteFolder(root.id, "recursive", false);
+  }
 });
 
 describe("sendNewestHistory", () => {
