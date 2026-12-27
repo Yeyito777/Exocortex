@@ -176,6 +176,7 @@ type DeferredSleepReady = (sleep: DeferredChronoSleep) => Promise<void> | void;
 const schedules = new Map<string, ChronoSchedule>();
 const pending = new Map<string, PendingOccurrence>();
 const deferredSleeps = new Map<string, DeferredChronoSleep>();
+const restoredSleepHandoffs = new Set<string>();
 const processing = new Set<string>();
 /** Start time of each command occurrence currently executing, by occurrence id. */
 const runningCommands = new Map<string, number>();
@@ -296,6 +297,7 @@ function load(): void {
   schedules.clear();
   pending.clear();
   deferredSleeps.clear();
+  restoredSleepHandoffs.clear();
   if (!existsSync(path)) return;
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<ChronoStateFile>;
@@ -310,8 +312,12 @@ function load(): void {
     for (const occurrence of parsed.pending ?? []) {
       if (validPending(occurrence)) pending.set(occurrence.id, occurrence);
     }
+    const owners = new Set<string>();
     for (const sleep of parsed.sleeps ?? []) {
-      if (validDeferredSleep(sleep)) deferredSleeps.set(sleep.id, sleep);
+      if (!validDeferredSleep(sleep)) continue;
+      if (owners.has(sleep.conversationId)) restoredSleepHandoffs.add(sleep.conversationId);
+      owners.add(sleep.conversationId);
+      deferredSleeps.set(sleep.id, sleep);
     }
   } catch (err) {
     log("error", `chrono: failed to load state: ${err instanceof Error ? err.message : String(err)}`);
@@ -692,8 +698,11 @@ export function defaultChronoTitle(input: Pick<CreateScheduleInput, "message" | 
 
 /** A provider may reuse a call id in the next round. An older result cannot close a newer call. */
 function latestChronoBlock(sleep: DeferredChronoSleep): "tool_use" | "tool_result" | undefined {
-  const messages = convStore.getCached(sleep.conversationId)?.messages;
-  if (!messages) return;
+  const messages = (convStore.getCached(sleep.conversationId) ?? convStore.get(sleep.conversationId))?.messages;
+  if (!messages) {
+    if (convStore.hasConversation(sleep.conversationId)) throw new Error("Deferred Chrono transcript is unavailable.");
+    return;
+  }
   for (let i = messages.length - 1; i >= 0; i--) {
     if (isArchivedMessage(messages[i])) break;
     const blocks = messages[i].content;
@@ -762,6 +771,26 @@ function removeDeferredSleep(sleep: DeferredChronoSleep): void {
   publishDeferredSleep(sleep, false);
   persist();
   armTimer();
+}
+
+/**
+ * The replay that accepted an earlier wake can suspend again. A crash may
+ * leave both records in insertion order, even if the second call was never
+ * committed. Decide against the loaded transcript before either wake runs.
+ */
+function reconcileRestoredSleeps(conversationId: string): void {
+  if (!restoredSleepHandoffs.has(conversationId)) return;
+  const chain = [...deferredSleeps.values()].filter(sleep => sleep.conversationId === conversationId);
+  while (chain.length > 1) {
+    const next = chain.pop()!;
+    const latest = latestChronoBlock(next);
+    if (latest === "tool_use" || (next.state === "resuming" && latest === "tool_result")) {
+      for (const prior of chain) removeDeferredSleep(prior);
+      break;
+    }
+    removeDeferredSleep(next);
+  }
+  restoredSleepHandoffs.delete(conversationId);
 }
 
 function stopDeferredWait(id: string): void {
@@ -921,6 +950,7 @@ export function interruptDeferredChronoSleep(
   resumedAt = Date.now(),
   by: "message" | "replay" = "message",
 ): DeferredChronoSleep | null {
+  reconcileRestoredSleeps(conversationId);
   // A cancel recorded while the conversation was cold, its result still unattached.
   for (const stopped of listDeferredChronoSleeps(conversationId)) {
     if (stopped.state !== "resuming" || stopped.resumeReason !== "user_stop") continue;
@@ -960,6 +990,7 @@ export function completeDeferredChronoSleepResume(sleepId: string): void {
 
 /** User Stop closes the pending tool call without scheduling another model turn. */
 export function cancelDeferredChronoSleep(conversationId: string): boolean {
+  if (!convStore.needsAsyncLoad(conversationId)) reconcileRestoredSleeps(conversationId);
   const sleeps = listDeferredChronoSleeps(conversationId);
   for (const sleep of sleeps) {
     // Stop never waits for a load: a cold conversation's result is attached by
@@ -1212,6 +1243,7 @@ export function cancelChronoSchedulesForConversation(conversationId: string): nu
       || (occurrence.target.kind === "conversation" && occurrence.target.conversationId === conversationId)) ids.add(occurrence.scheduleId);
   }
   for (const id of ids) cancelChronoSchedule(id);
+  restoredSleepHandoffs.delete(conversationId);
   let deferredCount = 0;
   for (const sleep of [...deferredSleeps.values()]) {
     if (sleep.conversationId !== conversationId) continue;
@@ -1371,6 +1403,7 @@ async function executeDeferredSleep(sleep: DeferredChronoSleep): Promise<void> {
   try {
     // Attaching the result needs the conversation loaded: after a restart it is cold.
     if (convStore.needsAsyncLoad(sleep.conversationId)) await convStore.getAsync(sleep.conversationId);
+    reconcileRestoredSleeps(sleep.conversationId);
     // A wait's target may have finished in time without its subscription seeing
     // it: a deadline that passed while the daemon was down comes due at boot first.
     const unresolved = (item: DeferredChronoSleep | undefined) => item?.state === "sleeping" && item.wait?.output === undefined ? item.wait : undefined;
@@ -1427,7 +1460,8 @@ async function executeDeferredSleep(sleep: DeferredChronoSleep): Promise<void> {
     log("error", `chrono: deferred sleep ${sleep.id} failed to resume: ${err instanceof Error ? err.message : String(err)}`);
     const latest = deferredSleeps.get(sleep.id);
     if (latest) {
-      latest.state = "resuming";
+      // A failed transcript read before preparation still needs its original
+      // wait target and task. Only preparation marks a wake as resuming.
       latest.retryAt = Date.now() + 5_000;
       deferredSleeps.set(latest.id, latest);
       persist();
@@ -1534,6 +1568,7 @@ export async function startChronoService(options: { deferWaitSubscriptions?: boo
   for (const sleep of [...deferredSleeps.values()]) {
     if (!convStore.hasConversation(sleep.conversationId)) {
       deferredSleeps.delete(sleep.id);
+      restoredSleepHandoffs.delete(sleep.conversationId);
       pruned = true;
     }
   }
@@ -1591,6 +1626,7 @@ export const chronoInternalsForTest = {
     schedules.clear();
     pending.clear();
     deferredSleeps.clear();
+    restoredSleepHandoffs.clear();
     processing.clear();
     runningCommands.clear();
     processingSleeps.clear();

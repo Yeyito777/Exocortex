@@ -731,6 +731,100 @@ describe("Chrono scheduler", () => {
     completeDeferredChronoSleepResume(second.id);
   });
 
+  for (const repeatedId of [false, true]) {
+    test.each(["old due", "new due", "early", "stop", "orphan"] as const)(
+      `a replay that suspends again (repeated id: ${repeatedId}) keeps only the committed wake on restart: %s`,
+      async action => {
+        const conversationId = makeConversation("suspend-again");
+        const replays: string[] = [];
+        configureChronoService(null, sleep => { replays.push(sleep.id); });
+        await startChronoService({ deferWaitSubscriptions: true });
+        const now = Date.now();
+        const first = deferChronoSleep({ conversationId, toolCallId: "call_0", startedAt: now, durationMs: 900_000 }).sleep!;
+        sleepCall(conversationId, first.toolCallId);
+        expect(interruptDeferredChronoSleep(conversationId, now)?.id).toBe(first.id);
+        // A replay writes the next suspension before saving its tool_use and retiring the prior replay.
+        const next = deferChronoSleep({
+          conversationId, toolCallId: repeatedId ? first.toolCallId : "call_1", startedAt: now, durationMs: 600_000,
+          wait: { taskId: "bash:build", maxWait: "10m" },
+        }).sleep!;
+        if (action !== "orphan") waitCall(conversationId, next.toolCallId);
+        await chronoSaved();
+        stopChronoService();
+        resetConversationActivityForTest();
+        await startChronoService({ deferWaitSubscriptions: true });
+        if (action === "early") {
+          expect(interruptDeferredChronoSleep(conversationId)?.id).toBe(next.id);
+          completeDeferredChronoSleepResume(next.id);
+        } else if (action === "stop") {
+          expect(cancelDeferredChronoSleep(conversationId)).toBe(true);
+        } else {
+          await chronoInternalsForTest.processPendingAndDue(action === "new due" ? next.dueAt : now + 60_000);
+          if (action === "new due") await waitUntil(() => replays.includes(next.id));
+        }
+        if (action === "old due") {
+          expect(replays).toEqual([]);
+          expect(listDeferredChronoSleeps(conversationId)).toEqual([next]);
+          expect(get(conversationId)!.messages).toHaveLength(3);
+          expect(getConversationTasks(conversationId).map(item => item.id)).toEqual([next.id]);
+          return;
+        }
+        if (action === "orphan") {
+          expect(replays).toEqual([first.id]);
+          expect(get(conversationId)!.messages).toHaveLength(2);
+        } else {
+          expect(replays).toEqual(action === "new due" ? [next.id] : []);
+          expect(get(conversationId)!.messages).toHaveLength(4);
+          expect(waitResult(conversationId)).toMatchObject({ tool_use_id: next.toolCallId });
+          if (action === "stop") expect(waitResult(conversationId).content).toContain("wait_cancelled");
+        }
+        expect(listDeferredChronoSleeps(conversationId)).toEqual([]);
+        expect(getConversationTasks(conversationId)).toEqual([]);
+      },
+    );
+  }
+
+  test("a failed cold lookup leaves both sides retryable while another chat wakes", async () => {
+    const conversationId = makeConversation("cold-handoff");
+    const other = makeConversation("independent");
+    const replays: string[] = [];
+    configureChronoService(null, sleep => { replays.push(sleep.id); });
+    await startChronoService();
+    const startedAt = Date.now();
+    const input = { conversationId, toolCallId: "call_0", startedAt, durationMs: 600_000 };
+    sleepCall(conversationId, "call_0");
+    const prior = deferChronoSleep(input).sleep!;
+    expect(interruptDeferredChronoSleep(conversationId, startedAt)?.id).toBe(prior.id);
+    const next = deferChronoSleep(input).sleep!;
+    sleepCall(conversationId, "call_0");
+    sleepCall(other, "independent");
+    const peer = deferChronoSleep({ ...input, conversationId: other, toolCallId: "independent" }).sleep!;
+    await chronoSaved();
+    stopChronoService();
+    resetConversationActivityForTest();
+    conversations.flushAll();
+    conversations.conversationCacheInternalsForTest.evictClean();
+    await startChronoService();
+    expect(conversations.getCached(conversationId)).toBeUndefined();
+    const cold = spyOn(conversations, "needsAsyncLoad").mockImplementation(id => id === conversationId);
+    const read = spyOn(conversations, "getAsync").mockRejectedValue(new Error("offline"));
+    try {
+      await chronoInternalsForTest.processPendingAndDue(next.dueAt);
+      await waitUntil(() => read.mock.calls.length >= 2 && replays.includes(peer.id));
+      expect(listDeferredChronoSleeps(conversationId).map(item => item.id).sort()).toEqual([prior.id, next.id].sort());
+      expect(listDeferredChronoSleeps(conversationId).find(item => item.id === next.id)?.state).toBe("sleeping");
+      expect(replays).toEqual([peer.id]);
+    } finally {
+      cold.mockRestore();
+      read.mockRestore();
+    }
+    // Both retries are due together. Only the committed call owns the resume.
+    await chronoInternalsForTest.processPendingAndDue(next.dueAt + 5_000);
+    await waitUntil(() => !listDeferredChronoSleeps(conversationId).length);
+    expect(replays).toEqual([peer.id, next.id]);
+    expect(get(conversationId)!.messages.map(message => message.role)).toEqual(["assistant", "user", "assistant", "user"]);
+  });
+
   test("an older replay finalizer cannot clear a sleep reusing its provider id", async () => {
     const first = makeConversation("finishing");
     const next = makeConversation("replacement");
