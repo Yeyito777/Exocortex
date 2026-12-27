@@ -91,4 +91,37 @@ describe("voice recall real TUI flow", () => {
       type: "send_message", convId, text: "waiting for network", directSendId: expect.any(String),
     })]);
   }, 15_000);
+
+  test("a daemon switch keeps submitted dictation on its original route for manual recall", async () => {
+    if (process.platform === "win32") return;
+    const { proc, screen, holdSpace, fakeDaemon, localDaemon } = await launchVoiceTui("ssh");
+    const rows = () => screen.plainRows().join("\n");
+    const paste = (text: string) => proc.stdin.write("\x1b[200~" + text + "\x1b[201~\r");
+    proc.stdin.write("original draft");
+    await waitFor(() => rows().includes("original draft"));
+    await holdSpace();
+    proc.stdin.write("\x1b[32;1:3u");
+    const first = await waitFor(() => localDaemon.commands.find(isTranscribeAudioCommand));
+    await holdSpace();
+    proc.stdin.write("\r");
+    const upload = await waitFor(() => localDaemon.commands.filter(isTranscribeAudioCommand)[1]);
+    localDaemon.broadcast({ type: "transcription_result", reqId: first.reqId, text: "working part" });
+    await waitFor(() => rows().includes("working part") && rows().includes("Transcribing…"));
+    paste("/ssh cancel");
+    await waitFor(() => rows().includes("Connected daemon: local"));
+    localDaemon.broadcast({ type: "transcription_result", reqId: upload.reqId, text: "late request" });
+    expect(rows()).not.toContain("original draft");
+    expect(rows()).toContain("Dictation not sent");
+    paste("/ssh fixture");
+    await waitFor(() => rows().includes("Connected daemon: SSH alias fixture"));
+    proc.stdin.write("\x17\x1b[200~probe\x1b[201~");
+    await waitFor(() => rows().includes("Edit message:") || rows().includes("probe"));
+    expect(rows()).toContain("original draft working part");
+    expect(rows()).toContain("[dictation failed]");
+    proc.stdin.write("\r");
+    await waitFor(() => !rows().includes("Edit message:"));
+    expect(rows()).toContain("original draft working part [dictation failed]");
+    expect(localDaemon.commands.filter(isUserMessageDispatchCommand)).toEqual([]);
+    expect(fakeDaemon.commands.filter(isUserMessageDispatchCommand)).toEqual([]);
+  }, 20_000);
 });

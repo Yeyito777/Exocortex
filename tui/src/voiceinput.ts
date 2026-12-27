@@ -96,7 +96,7 @@ export interface VoiceInputController {
   recallSubmittedTranscription(target: UserMessage | QueuedMessage | null | undefined, fallbackText?: string): SubmittedVoiceTranscription | null;
   syncPromptEdit(previousBuffer: string): void;
   isBlockingMouse(): boolean;
-  cleanup(): void;
+  cleanup(keepSubmitted?: (submission: SubmittedVoiceTranscription, text: string) => void): void;
 }
 
 interface VoiceInputDeps {
@@ -619,7 +619,15 @@ export function createVoiceInputController(
     }
   }
 
-  function cleanup(): void {
+  function cleanup(keepSubmitted?: (submission: SubmittedVoiceTranscription, text: string) => void): void {
+    // Switching daemons cancels the old uploads, including ASR that ran
+    // locally. Keep the typed text and completed jobs in their exact slots.
+    if (keepSubmitted && session.submitted) {
+      const { submission, buffer, jobs } = session.submitted;
+      const interrupted = jobs.map(job => job.completedText !== undefined
+        ? job : { ...job, completedText: "[dictation failed]" });
+      keepSubmitted(submission, renderSubmittedVoicePrompt(buffer, interrupted, false));
+    }
     if (session.recorder) {
       session.recorder.abort();
       session.recorder = null;

@@ -739,7 +739,13 @@ function resetForDaemonRouteSwitch(newRouteKey: string): void {
   // Its scopes belonged to the old endpoint too.
   state.instructionsModal = null;
   instructionsRouteSwitched(state);
-  voiceInput?.cleanup();
+  voiceInput?.cleanup((submission, text) => { submission.message.text = text; });
+  // Also cover completed transcripts still waiting for an edit receipt.
+  // Only the old route can recall them. No command goes to the new daemon.
+  for (const submission of pendingVoiceSubmissions) {
+    removePendingVoiceEcho(submission);
+    state.keptDrafts.set(submission.message, submission.convId);
+  }
   clearStreamTick();
   resetPrewarmer();
   clearDeferredHistoryRenderTimer();
@@ -796,7 +802,9 @@ function resetForDaemonRouteSwitch(newRouteKey: string): void {
 
 function onDaemonEvent(event: Event): void {
   const eventStartedAt = PERFORMANCE_PROFILING_ENABLED ? performance.now() : 0;
+  let interruptedDictation = false;
   if (event.type === "ssh_status" && event.state === "connected" && event.switched) {
+    interruptedDictation = pendingVoiceSubmissions.size > 0;
     remoteFileLinks?.cancel();
     daemonRouteSwitchPending = true;
     resetForDaemonRouteSwitch(daemonRouteKey(event.mode === "remote" ? event.alias ?? null : null));
@@ -964,6 +972,9 @@ function onDaemonEvent(event: Event): void {
   }
   invalidateHistoryRenderCache(state, event);
   handleEvent(event, state, daemon);
+  if (interruptedDictation) {
+    pushSystemMessage(state, "✗ Dictation not sent. Draft kept in this window for the previous daemon.", theme.warning);
+  }
   if ((event.type === "machine_resources" || event.type === "tools_available") && !localBootstrapDeferred) {
     resourcesShapes.remember(activeRouteKey, state.machineResourcesShape);
   }
@@ -2060,6 +2071,7 @@ function submitPendingVoiceTranscription(
 function completePendingVoiceTranscription(submission: SubmittedVoiceTranscription, finalText: string): void {
   const receipt = voiceReceipts.get(submission);
   if (!receipt) return sendVoiceTranscript(submission, finalText);
+  submission.message.text = finalText;
   void receipt.then(failure => {
     // Ctrl-W can recall the clip and a route change can retire it.
     if (!pendingVoiceSubmissions.has(submission)) return;
