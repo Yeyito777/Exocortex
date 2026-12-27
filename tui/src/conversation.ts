@@ -163,7 +163,7 @@ import type { LinkSpan } from "./links";
 import { chatOrder, ownerSentAt, waitingEntryOf, waitingMessage } from "./chatorder";
 import { isDeliveringQueuedMessage, isNewConversationQueuedMessage, queuedMessagesInDisplayOrder, queueTimingLabel } from "./queue";
 import { FAILED_SEND_KIND, failedSendFor, isOfflineSend } from "./sendecho";
-import { quoteForChatId } from "./chatreply";
+import { waitingQuote } from "./chatreply";
 import { isPendingAuthEcho } from "./pendingauth";
 
 export { wordWrap, type WrapResult } from "./textwrap";
@@ -669,11 +669,6 @@ export function dayDivider(label: string, width: number, fullWidth = width): str
   const left = Math.min(Math.floor((fullWidth - 4 - textWidth) / 2), inner - textWidth);
   const rule = `${theme.dim}${theme.muted}`;
   return `  ${rule}${"─".repeat(left)}${theme.reset}${theme.dim}${text}${theme.reset}${rule}${"─".repeat(inner - textWidth - left)}${theme.reset}`;
-}
-
-/** What his waiting reply quotes; the message may be on a page not loaded yet. */
-function waitingQuote(state: RenderState, entry: { replyTo?: string }): MessageQuote | null {
-  return entry.replyTo ? quoteForChatId(state, entry.replyTo) ?? { id: entry.replyTo, author: "agent", excerpt: "", at: 0 } : null;
 }
 
 /** noOwnerWords over the loaded transcript, kept while it holds the same messages. */

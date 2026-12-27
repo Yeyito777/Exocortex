@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { takeReplyTarget } from "./chatreply";
 import {
   applyConversationUnwound,
   applyOptimisticEditMessageUnwind,
@@ -7,7 +8,7 @@ import {
   editMessageItemIndexAtMouse,
   openEditMessageModal,
 } from "./editmessage";
-import { createPendingAI, type ImageAttachment, type UserMessage } from "./messages";
+import { chatMessageId, createMessageMetadata, createPendingAI, type ImageAttachment, type UserMessage } from "./messages";
 import { createInitialState, noteConversationOpenRequest } from "./state";
 import { handleEvent, type DaemonActions } from "./events";
 import { handleFocusedKey } from "./focus";
@@ -15,6 +16,65 @@ import { beginConversationLoad } from "./events/conversations";
 import type { Event } from "./protocol";
 
 describe("edit message modal", () => {
+  const quote = { id: "quote", author: "agent" as const, excerpt: "Earlier question", at: 20 };
+  const unrelated = { id: "other", author: "owner" as const, excerpt: "A newer draft", at: 99 };
+
+  test("Ctrl-W restores the sent message's reply instead of sending it to the draft's target", () => {
+    const state = createInitialState();
+    state.convId = "chat";
+    state.replyTarget = { convId: "chat", quote: unrelated };
+    state.messages.push({ role: "user", text: "yes", metadata: { ...createMessageMetadata(42, state.model), replyTo: quote } });
+    openEditMessageModal(state);
+    expect(confirmEditMessage(state).action).toBe("edit_sent");
+    expect(takeReplyTarget(state)).toEqual(quote);
+  });
+
+  test("Ctrl-W clears an unrelated reply when editing a plain message", () => {
+    const state = createInitialState();
+    state.convId = "chat";
+    state.replyTarget = { convId: "chat", quote: unrelated };
+    state.messages.push({ role: "user", text: "plain", metadata: null });
+    openEditMessageModal(state);
+    confirmEditMessage(state);
+    expect(takeReplyTarget(state)).toBeUndefined();
+  });
+
+  test("Ctrl-W restores a queued reply even before the target's history page loads", () => {
+    const state = createInitialState();
+    state.convId = "chat";
+    state.queuedMessages.push({ id: "q", convId: "chat", text: "yes", timing: "steer", replyTo: quote.id });
+    openEditMessageModal(state);
+    expect(confirmEditMessage(state).action).toBe("edit_queued");
+    expect(takeReplyTarget(state)?.id).toBe(quote.id);
+  });
+
+  test("Ctrl-W resolves a queued target from this chat only", () => {
+    const state = createInitialState();
+    state.convId = "chat";
+    const id = chatMessageId("target");
+    state.messages.push({ role: "user", text: "this chat", metadata: { ...createMessageMetadata(42, state.model), messageId: id } });
+    state.queuedMessages.push(
+      { id: "target", convId: "other", text: "another chat", timing: "steer" },
+      { id: "q", convId: "chat", text: "answer", timing: "steer", replyTo: id },
+    );
+    openEditMessageModal(state);
+    confirmEditMessage(state);
+    expect(takeReplyTarget(state)).toMatchObject({ id, excerpt: "this chat" });
+  });
+
+  test("a changed queued reply target cannot replace the current draft", () => {
+    const state = createInitialState();
+    state.convId = "chat";
+    state.inputBuffer = "keep";
+    state.replyTarget = { convId: "chat", quote: unrelated };
+    const queued = { id: "q", convId: "chat", text: "yes", timing: "next-turn" as const, replyTo: quote.id };
+    state.queuedMessages.push(queued);
+    openEditMessageModal(state);
+    state.queuedMessages = [{ ...queued, replyTo: "newer" }];
+    expect(confirmEditMessage(state).action).toBe("stale_queue");
+    expect(state.inputBuffer).toBe("keep");
+    expect(takeReplyTarget(state)).toEqual(unrelated);
+  });
   test("does not offer compact history whose image payload is unavailable", () => {
     const state = createInitialState();
     state.convId = "conv-1";

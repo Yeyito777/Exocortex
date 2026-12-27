@@ -58,8 +58,9 @@ export function chatMessageQuote(state: Pick<RenderState, "unconfirmedSends" | "
 }
 
 /** The quote of the chat message with id `id`, waiting in the queue or in the loaded history (a queued reply's), newest first. */
-export function quoteForChatId(state: Pick<RenderState, "unconfirmedSends" | "queuedMessages" | "messages">, id: string): MessageQuote | null {
+export function quoteForChatId(state: Pick<RenderState, "unconfirmedSends" | "queuedMessages" | "messages" | "convId">, id: string): MessageQuote | null {
   for (const entry of state.queuedMessages) {
+    if (entry.convId !== state.convId) continue;
     const quote = chatMessageQuote(state, entry);
     if (quote && quote !== "pending" && quote.id === id) return quote;
   }
@@ -68,6 +69,11 @@ export function quoteForChatId(state: Pick<RenderState, "unconfirmedSends" | "qu
     if (quote && quote !== "pending" && quote.id === id) return quote;
   }
   return null;
+}
+
+/** What his waiting reply quotes; the message may be on a page not loaded yet. */
+export function waitingQuote(state: RenderState, entry: { replyTo?: string }): MessageQuote | null {
+  return entry.replyTo ? quoteForChatId(state, entry.replyTo) ?? { id: entry.replyTo, author: "agent", excerpt: "", at: 0 } : null;
 }
 
 /** r in the history: reply to the chat message under the cursor. Whether r was taken. */

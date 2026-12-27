@@ -9,6 +9,7 @@
  * For queued messages: simply unqueued and placed in the prompt.
  */
 
+import { waitingQuote } from "./chatreply";
 import type { KeyEvent } from "./input";
 import type { UserMessage } from "./messages";
 import type { Event } from "./protocol";
@@ -231,7 +232,8 @@ export function confirmEditMessage(state: RenderState): EditConfirmResult {
     ? state.queuedMessages.find(q => selected.id ? q.id === selected.id : q === selected)
     : undefined;
   if (item.isQueued && (!queued || queued.convId !== (state.convId ?? state.pendingQueuedDraftConvId)
-      || queued.text !== item.text || (queued.images?.length ?? 0) !== (item.images?.length ?? 0)
+      || queued.text !== item.text || queued.replyTo !== selected?.replyTo
+      || (queued.images?.length ?? 0) !== (item.images?.length ?? 0)
       || queued.images?.some((image, i) => !image.base64 || image.base64 !== item.images?.[i]?.base64
         || image.mediaType !== item.images?.[i]?.mediaType))) {
     return { action: "stale_queue" };
@@ -259,6 +261,10 @@ export function confirmEditMessage(state: RenderState): EditConfirmResult {
   state.cursorPos = text.length;
   focusPrompt(state);
   markInsertEntry(state.undo, state.inputBuffer, state.cursorPos);
+
+  // A reply belongs to the selected message, just like its attachments.
+  const quote = queued ? waitingQuote(state, queued) : target?.metadata?.replyTo;
+  state.replyTarget = quote && state.convId ? { convId: state.convId, quote } : null;
 
   // Exactly the edited message's images are re-sent; the draft's don't carry over
   state.pendingImages = [...(queued?.images ?? item.images ?? [])];
