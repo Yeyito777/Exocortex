@@ -451,6 +451,15 @@ export function layoutUntil(deadline: number, layout: () => void): boolean {
   }
 }
 
+/** Reloading a block or appending text gives its references a fresh map
+ * even when all the same conversations still have the same titles. */
+function sameChatTitles(a?: ChatTitles, b?: ChatTitles): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.size !== b.size) return false;
+  for (const [id, title] of a) if (b.get(id) !== title) return false;
+  return true;
+}
+
 export function renderBlockCached(
   block: Block,
   contentWidth: number,
@@ -488,7 +497,7 @@ export function renderBlockCached(
     && entry.mathKey === mathKey
     && entry.chronoKey === chronoKey
     && entry.foldedRow === oneRow
-    && entry.titles === titles
+    && sameChatTitles(entry.titles, titles)
     && (!entry.result.mathPending || entry.mathGeneration === mathImageGeneration());
   // Fast path: this exact block object with unchanged field references. Every
   // history frame passes here for every loaded block, so it must not
@@ -506,7 +515,7 @@ export function renderBlockCached(
   const rehydratedKey = Bun.hash(contentKey, block.type.length * 2 + Number(toolErrored));
   const cached = own ?? rehydratedBlockRenderCache.get(rehydratedKey);
   if (cached && cached.contentKey === contentKey && sameLayout(cached)) {
-    blockRenderCache.set(block, { ...cached, sourceRefs });
+    blockRenderCache.set(block, { ...cached, sourceRefs, titles });
     return layoutAhead ? NOTHING : cached.result;
   }
 

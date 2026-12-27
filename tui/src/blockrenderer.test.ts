@@ -157,6 +157,23 @@ describe("rehydrated block render caching", () => {
     expect(paint(block)).toBe(rendered);
   });
 
+  test("unchanged conversation references reuse reloaded rows and completed stream paragraphs", () => {
+    const id = "1798159615080-g8259x";
+    const block: Block = { type: "text", text: "See " + id + "\n\nNext" };
+    const draw = (source: Block, title = "First") =>
+      renderBlockCached(source, 80, registry, styles, false, false, false, {}, false, new Map([[id, title]]));
+    const first = draw(block);
+    expect(first.copy?.[0]?.refs?.[0]?.id).toBe(id);
+    expect(draw({ ...block }) === first).toBe(true);
+    block.text += " section";
+    const streaming = draw(block);
+    block.text += " continues";
+    expect(draw(block).copy?.[0] === streaming.copy?.[0]).toBe(true);
+    const changed = draw(block, "Renamed");
+    expect(stripAnsi(changed.lines[0]!)).toContain("[Renamed]");
+    expect(changed.copy?.[0]).not.toBe(streaming.copy?.[0]);
+  });
+
   test("respects width, block type, registries and tool-output visibility", () => {
     const block: Block = { type: "text", text: "Context-sensitive cached block" };
     const rendered = paint(block);
