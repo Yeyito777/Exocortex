@@ -335,19 +335,24 @@ test("a folded split reply fetches each revealed display part only once per page
   }
 });
 
-test.skipIf(process.platform !== "linux")("the folded worker hints the parts of a split turn and reads the current WAL snapshot", () => {
+test.skipIf(process.platform !== "linux")("the workers hint folded and whole turns, skip partial tails and read the current WAL snapshot", () => {
   const conv = createConversation("prefetch", "anthropic", "claude-opus-5-5");
   saveSplitReply(conv, 40, 900);
   store.db.run("PRAGMA wal_checkpoint(TRUNCATE)");
   const reader = new SqliteConversationStore({ path: store.path, readonly: true, readAhead: true });
-  const hint = spyOn(RowPages.prototype, "askFoldedParts");
+  const hint = spyOn(RowPages.prototype, "askDisplayParts");
   try {
     // The raw database file still has the shorter turn.
     saveSplitReply(conv, 64, 1800);
     const options = { byteBudget: 128 * 1024, elideFoldedWork: true, viewport: { ...viewport, folded: true } };
     const page = reader.loadDisplayPage(conv.id, 5, undefined, options)!;
     expect(page.entries).toEqual(pageDisplayHistory(expected(conv), 5, undefined, options).entries);
-    expect(hint.mock.calls.map(([, ids]) => ids.length)).toEqual([parts()]);
+    expect(hint.mock.calls.map(([, ids, folded]) => [ids.length, folded])).toEqual([[parts(), true]]);
+    hint.mockClear();
+    reader.loadDisplayPage(conv.id, 5, undefined, { byteBudget: 256, viewport: { ...viewport, folded: false } });
+    expect(hint).not.toHaveBeenCalled();
+    expect([...reader.readWholeDisplay(conv.id)].slice(1)).toEqual(expected(conv));
+    expect(hint.mock.calls.map(([, ids, folded]) => [ids.length, folded])).toEqual([[parts(), false]]);
   } finally {
     hint.mockRestore();
     reader.close();

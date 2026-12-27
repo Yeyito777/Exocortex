@@ -69,10 +69,10 @@ export class RowPages {
 
   /**
    * display_parts is a rowid table. Its index gives us the rows in a turn,
-   * but doesn't contain their folded copies. Ask for the branches leading
-   * to those rowids together, then any overflow the folded copies need.
+   * but doesn't contain their content. Ask for the branches leading
+   * to those rowids together, then the overflow the reader needs.
    */
-  askFoldedParts(root: number, ids: readonly number[]): void {
+  askDisplayParts(root: number, ids: readonly number[], folded: boolean): void {
     const { page } = this;
     let level = [{ number: root, from: 0, to: ids.length }];
     for (let depth = 0; level.length && depth < MAX_DEPTH; depth++) {
@@ -91,7 +91,7 @@ export class RowPages {
             const length = this.varint(), rowid = this.varint();
             while (start < to && ids[start]! < rowid) start++;
             if (start < to && ids[start] === rowid) {
-              this.askTableOverflow(length, true);
+              this.askTableOverflow(length, folded);
               start++;
             }
           } else if (cell + 4 <= this.size) {
@@ -246,9 +246,9 @@ let advise: ((file: number, offset: number, length: number, advice: number) => u
  */
 const files = new Map<string, number>();
 
-export function filePages(path: string, size: number): FilePages {
+export function filePages(path: string, size: number, sharedFile?: number): FilePages {
   advise ??= dlopen("libc.so.6", { posix_fadvise: { args: ["i32", "i64", "i64", "i32"], returns: "i32" } }).symbols.posix_fadvise;
-  let file = files.get(path);
+  let file = sharedFile ?? files.get(path);
   if (file === undefined) files.set(path, file = openSync(path, "r"));
   return {
     read: (page, into) => page > 0 && readSync(file, into, 0, size, (page - 1) * size) === size,
@@ -264,7 +264,7 @@ const STEP_ROWS = 512;
 /** Display entries asked for first; each step asks for twice as many as the one before. */
 const FIRST_ENTRIES = 32;
 
-/** For one connection: stays ahead of a reader that goes through a chat's messages in order, or back through its display. */
+/** Stay ahead of one connection reading messages, streaming a whole display, or paging backwards. */
 export class ChatReadAhead {
   private pages: RowPages | null = null;
   private roots: number[] = [];
@@ -277,7 +277,7 @@ export class ChatReadAhead {
   private asked = 0;
   private read = 0;
 
-  constructor(private readonly db: Database, private readonly path: string) {}
+  constructor(private readonly db: Database, private readonly path: string, private readonly sharedFile?: number) {}
 
   /** The reader is about to read these rows. */
   messages(id: string, from: number, to: number, last: number): void {
@@ -304,29 +304,39 @@ export class ChatReadAhead {
     if (index < this.entries.from + this.entries.step / 4) this.askEntries();
   }
 
-  /** The folded reader will use every part of this one assistant entry. */
-  foldedParts(id: string, pinned: number, index: number): void {
+  /** A whole display streams forward. Ask in bounded batches as it is consumed. */
+  entryForward(id: string, index: number, total: number): void {
+    if (index < total && index % STEP_ROWS === 0) this.askDisplayEntries(id, index, Math.min(index + STEP_ROWS, total));
+  }
+
+  /** The reader will use every part of this one assistant entry. */
+  displayParts(id: string, pinned: number, index: number, folded: boolean): void {
     if (process.platform !== "linux") return;
     this.open();
     if (!this.partsRoot) return;
     const ids = this.db.query<{ rowid: number }, [string, number, number]>(
       "SELECT rowid FROM display_parts WHERE conversation_id=? AND pinned=? AND entry_index=?",
     ).all(id, pinned, index);
-    if (ids.length > 1) this.pages!.askFoldedParts(this.partsRoot, ids.map(row => row.rowid).sort((a, b) => a - b));
+    if (ids.length > 1) this.pages!.askDisplayParts(this.partsRoot, ids.map(row => row.rowid).sort((a, b) => a - b), folded);
   }
 
   private askEntries(): void {
     const { id, from: before, step } = this.entries, from = Math.max(0, before - step);
-    if (process.platform !== "linux" || before === 0) return;
+    if (before === 0) return;
+    this.askDisplayEntries(id, from, before);
+    this.entries = { id, from, step: step * 2 };
+  }
+
+  private askDisplayEntries(id: string, from: number, before: number): void {
+    if (process.platform !== "linux") return;
     this.open();
     for (const root of this.displayRoots) this.pages!.ask(root, [id, 0, from], [id, 0, before - 1]);
-    this.entries = { id, from, step: step * 2 };
   }
 
   private open(): void {
     if (this.pages) return;
     const size = this.db.query<{ page_size: number }, []>("PRAGMA page_size").get()!.page_size;
-    this.pages = new RowPages(filePages(this.path, size), size);
+    this.pages = new RowPages(filePages(this.path, size, this.sharedFile), size);
     const rootsOf = (names: string[]) => names.flatMap(name =>
       this.db.query<{ rootpage: number }, [string]>("SELECT rootpage FROM sqlite_master WHERE name=?").get(name)?.rootpage ?? []);
     this.roots = rootsOf(["messages", "message_integrity", "message_blobs", "message_blob_aliases"]);

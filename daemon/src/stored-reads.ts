@@ -5,12 +5,12 @@
  * main thread only passes its bytes on, a piece at a time, each asked for when
  * the client has taken the one before (DaemonServer.sendRead).
  */
-import { existsSync } from "node:fs";
+import { existsSync, open as openFile } from "node:fs";
 import type { WholeDisplayHead } from "./sqlite-conversation-store";
 import { sqliteConversationStorePath } from "./sqlite-conversation-store";
 
 export type StoredReadRequest =
-  | { type: "open"; read: number; what: "display" | "tools"; path: string; id: string }
+  | { type: "open"; read: number; what: "display" | "tools"; path: string; id: string; file?: number }
   | { type: "next"; read: number }
   | { type: "close"; read: number };
 export type StoredReadResponse =
@@ -86,11 +86,30 @@ function ask(request: Extract<StoredReadRequest, { type: "open" | "next" }>): Pr
   });
 }
 
+// Workers share process descriptors, but each replacement loses its JS map.
+// Keep one here: closing even a read-only descriptor drops SQLite's POSIX
+// locks, and opening another on every idle restart leaks them.
+const files = new Map<string, Promise<number | undefined>>();
+function readAheadFile(path: string): Promise<number | undefined> {
+  let file = files.get(path);
+  if (!file) {
+    file = new Promise(resolve => openFile(path, "r", (error, fd) => {
+      if (error) files.delete(path);
+      resolve(error ? undefined : fd);
+    }));
+    files.set(path, file);
+  }
+  return file;
+}
+
 async function openRead<Head>(what: "display" | "tools", id: string, path: string): Promise<StoredRead<Head> | null> {
+  clearTimeout(idle);
   const read = ++nextRead;
   const state: { failure?: string } = {};
   open.set(read, state);
-  const answer = await ask({ type: "open", read, what, path, id });
+  const file = process.platform === "linux" && what === "display" ? await readAheadFile(path) : undefined;
+  if (state.failure !== undefined) throw new Error(state.failure);
+  const answer = await ask({ type: "open", read, what, path, id, file });
   if (answer.type !== "head" || answer.head === null) { ended(read); return null; }
   return {
     head: answer.head as Head,

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readlinkSync, rmSync } from "node:fs";
 import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -59,6 +59,20 @@ async function connected() {
   return { socket, client: await joined.promise, lines: () => text.split("\n").filter(Boolean) };
 }
 const until = async (done: () => boolean) => { for (let i = 0; i < 1000 && !done(); i++) await Bun.sleep(5); expect(done()).toBe(true); };
+
+test.skipIf(process.platform !== "linux")("recycling the whole-chat worker does not accumulate database descriptors", async () => {
+  const conv = chat(1);
+  const readOnce = async () => {
+    const read = (await openWholeDisplay(conv.id, path))!;
+    while (await read.next()) { /* exhaust the snapshot */ }
+    stopStoredReads();
+    return readdirSync("/proc/self/fd").filter(fd => {
+      try { return readlinkSync(`/proc/self/fd/${fd}`) === path; } catch { return false; }
+    }).length;
+  };
+  const first = await readOnce();
+  expect(await readOnce()).toBe(first);
+});
 
 test("a whole chat and its tool output read in pieces are what one read gives, as of the read's start", async () => {
   const conv = chat(200);

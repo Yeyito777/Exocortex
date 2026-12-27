@@ -90,7 +90,7 @@ test("pages that hold something else by now do no harm", () => {
     const rows = new RowPages(recorded(bytes).file, SIZE);
     rows.ask(1, ["chat", 0], ["chat", 2 ** 50]);
     for (let page = 0; page < 16; page++) bytes[page * SIZE] = random() % 2 ? 0x05 : 0x0d;
-    rows.askFoldedParts(1, [0, 1, ...WIDE]);
+    rows.askDisplayParts(1, [0, 1, ...WIDE], round % 2 === 0);
     rows.askRowidTable(1);
   }
 });
@@ -134,6 +134,8 @@ test("stays ahead of a page that goes back through the display", () => withDatab
     expect(asked.splice(0)).toEqual(["z 0 0-3"]);
     ahead.entriesBack("z", -1);
     expect(read(3, 0)).toEqual([]);
+    for (let i = 0; i <= 1_200; i++) ahead.entryForward("chat", i, 1_200);
+    expect(asked.splice(0)).toEqual(["chat 0 0-511", "chat 0 512-1023", "chat 0 1024-1199"]);
   } finally { RowPages.prototype.ask = ask; }
 }));
 
@@ -152,14 +154,14 @@ test("folded turns fetch the table pages and folded overflow, skipping unrelated
 
   const bytes = readFileSync(path);
   const { file, pages } = recorded(bytes);
-  const read = RowPages.prototype.askFoldedParts;
-  RowPages.prototype.askFoldedParts = (root, ids) => {
+  const read = RowPages.prototype.askDisplayParts;
+  RowPages.prototype.askDisplayParts = (root, ids, folded) => {
     expect(ids).toHaveLength(256);
-    read.call(new RowPages(file, SIZE), root, ids);
+    read.call(new RowPages(file, SIZE), root, ids, folded);
   };
   try {
-    new ChatReadAhead(db, path).foldedParts("chat", 0, 1);
-  } finally { RowPages.prototype.askFoldedParts = read; }
+    new ChatReadAhead(db, path).displayParts("chat", 0, 1, true);
+  } finally { RowPages.prototype.askDisplayParts = read; }
   expect(pages.size).toBeGreaterThan(128);
   expect(pages.size).toBeLessThan(256 * 4);
 
