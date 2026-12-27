@@ -93,3 +93,21 @@ test("a lost Ctrl-W receipt followed by an absent row keeps the only copy of the
   expect(sent()).toEqual([]);
   expect(prompt()).toContain(entry.text);
 }, 15_000);
+
+test.each(["ack", "error"] as const)("a refused pullback only erases text accepted by the queue (%s)", async result => {
+  if (process.platform === "win32") return;
+  const { proc, screen, fakeDaemon: { broadcast, commands } } = await launch("local");
+  const rows = () => screen.plainRows().join("\n");
+  broadcast({ type: "conversation_created", convId, provider: "openai", model: "gpt-5.5", effort: "high", fastMode: false });
+  await waitFor(() => commands.some(c => c.type === "subscribe" && c.convId === convId));
+  proc.stdin.write("private caption /queue 5m\r");
+  const queued = await waitFor(() => commands.find(c => c.type === "queue_message"));
+  proc.stdin.write("\x17\r");
+  const pulled = await waitFor(() => commands.find(c => c.type === "unqueue_message"));
+  if (result === "ack") broadcast({ type: "ack", reqId: queued.reqId, convId });
+  else broadcast({ type: "error", reqId: queued.reqId, convId, message: "queue refused" });
+  broadcast({ type: "error", reqId: pulled.reqId, message: "no longer queued" });
+  await waitFor(() => rows().includes("no longer queued"));
+  expect(screen.plainRows().slice(17).join("").includes("private caption")).toBe(result === "error");
+  expect(commands.filter(c => c.type === "queue_message")).toHaveLength(1);
+}, 15_000);

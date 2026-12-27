@@ -74,7 +74,7 @@ import { createMessageMetadata, createPendingAI, type ImageAttachment, type Mess
 import { takeReplyTarget } from "./chatreply";
 import { bindWaitingDraft, keepRefusedDraft, showLoginRequired, takePendingAuthSend, takeSignedInBackgroundDraft, waitForSignIn } from "./pendingauth";
 import { handleEvent } from "./events";
-import { queueIdFromRequestId } from "./request-ids";
+import { queueIdFromRequestId, unqueueRequestId } from "./request-ids";
 import { ignoreStoppedStream, showStoppedLocally } from "./localstop";
 import { acceptChatPreview, currentChatPreview } from "./chatpreview";
 import { beginConversationLoad, beginOptimisticConversation, discardSupersededConversationLoad } from "./events/conversations";
@@ -295,6 +295,7 @@ interface Pullback {
   recalled: PromptSnapshot;
   restoreRecall?: () => boolean;
   disconnected?: true;
+  awaitingEnqueue?: boolean;
   voice?: VoiceCorrection;
   submit?: HeldSubmit;
 }
@@ -1048,6 +1049,11 @@ function onDaemonEvent(event: Event): void {
   if (submitAfterEvent && state.convId === pending?.convId && inputGeneration === submitAfterEvent.generation
       && stillInPrompt(submitAfterEvent.prompt)) handleSubmit();
   if ((event.type === "ack" || event.type === "error") && event.reqId) {
+    // Ctrl-W can hide a new entry before the daemon accepts or refuses it.
+    // Until acceptance, the recalled prompt may be its only remaining copy.
+    const queued = event.type === "ack" && queueIdFromRequestId(event.reqId);
+    const accepted = queued && pullbacks.get(unqueueRequestId(queued));
+    if (accepted) accepted.awaitingEnqueue = false;
     const recall = pullbacks.get(event.reqId);
     if (recall) {
       pullbacks.delete(event.reqId);
@@ -1058,7 +1064,7 @@ function onDaemonEvent(event: Event): void {
         if (event.type === "error") {
           // After a lost reply the original pull may have worked. Never
           // erase that text, or a correction typed before a refusal.
-          if (!recall.disconnected && stillInPrompt(recall.recalled) && (recall.restoreRecall?.() ?? true)) {
+          if (!recall.disconnected && !recall.awaitingEnqueue && stillInPrompt(recall.recalled) && (recall.restoreRecall?.() ?? true)) {
             replacePrompt(state, recall.before.inputBuffer);
             Object.assign(state, recall.before);
           }
@@ -2419,7 +2425,8 @@ function confirmSelectedEditMessage(): void {
       state.pendingQueueRemovalIds.add(queueId);
       const reqId = daemon.unqueueMessage(queueId, queueContentHash(er.queuedMessage),
         er.queuedMessage.optimistic ? undefined : er.queuedMessage.timing);
-      pullbacks.set(reqId, { convId: state.convId, queueId, before, restoreRecall, recalled: promptSnapshot() });
+      pullbacks.set(reqId, { convId: state.convId, queueId, before, restoreRecall, recalled: promptSnapshot(),
+        awaitingEnqueue: er.queuedMessage.optimistic });
     }
   } else if (er.action === "edit_sent" && state.convId) {
     const convId = state.convId;
