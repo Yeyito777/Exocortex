@@ -164,8 +164,13 @@ test("refresh elision follows the subscription on each client, including a same-
   compact.connection.capabilities.add("history-chat-ranges");
   server.subscribe(compact.connection, "c", true, true);
   server.sendHistoryUpdatedToSubscribers("c", event, event);
+  // A result can arrive beyond a notice or page boundary. The unfinished
+  // tool retains only its identity and a reference to its hidden details.
   expect(compact.received[0]?.entries[0]).toMatchObject({
-    blocks: [{ type: "thinking", text: "", elided: { entry: 0, block: 0, end: 2, tool: true } }],
+    blocks: [
+      { type: "thinking", text: "", elided: { entry: 0, block: 0, end: 1 } },
+      { type: "tool_call", toolCallId: "t", toolName: "bash", input: {}, summary: "", elided: { entry: 0, block: 1 } },
+    ],
   });
   const first = chat.received[0]?.entries[0];
   if (first?.type !== "ai") throw new Error("missing folded turn");
@@ -178,6 +183,15 @@ test("refresh elision follows the subscription on each client, including a same-
   server.sendHistoryUpdatedToSubscribers("c", event, event);
   expect(chat.received[1]).toEqual(event);
   expect(compact.received[1]).toEqual(chat.received[0]);
+  // Once the result is in the same entry, Chat folds the entire run again.
+  server.subscribe(compact.connection, "c", true, true);
+  const turn = event.entries[0]!;
+  if (turn.type !== "ai") throw new Error("missing tool call");
+  turn.blocks.push({ type: "tool_result", toolCallId: "t", toolName: "bash", output: "", isError: false });
+  server.sendHistoryUpdatedToSubscribers("c", event, event);
+  expect(compact.received[2]?.entries[0]).toMatchObject({
+    blocks: [{ type: "thinking", text: "", elided: { entry: 0, block: 0, end: 3, tool: true } }],
+  });
   server.unsubscribe(old.connection, "c");
   expect(old.connection.foldedSubscriptions?.has("c")).toBe(false);
 });

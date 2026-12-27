@@ -661,7 +661,7 @@ describe("Chat ranges", () => {
       { type: "tool_call" as const, toolCallId: "call_0", toolName: "exo", summary: "",
         input: { message: { conversation: "parent", text: isError ? "failed" : "delivered" } } },
       { type: "tool_result" as const, toolCallId: "call_0", toolName: "exo", output: "", isError },
-    ];
+    ] as const;
     const entry: DisplayEntry = { type: "ai", metadata: null, blocks: [...round(firstFailed), ...round(!firstFailed)] };
     const shown = pageDisplayHistory([user("go"), entry], 5, undefined, options).entries[1]!;
     if (shown.type !== "ai") throw new Error("missing turn");
