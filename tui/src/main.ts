@@ -1954,8 +1954,7 @@ function sendDirectly(messageText: string, images?: ImageAttachment[], options: 
   const replyTo = options.replyTo ?? (options.echoMessage ? undefined : takeReplyTarget(state));
   noteOwnerSend(state, state.convId);
   // The link is down: the bubble shows pending, with no Working row, and goes once it is back.
-  const heldForLink = (!daemon.connected || state.daemonLinkDown) && !!state.convId && !options.echoMessage
-    && !currentEdit();
+  const heldForLink = (!daemon.connected || state.daemonLinkDown) && !!state.convId && !currentEdit();
   let echo: UserMessage;
   if (options.echoMessage) {
     echo = options.echoMessage;
@@ -2018,9 +2017,15 @@ function sendDirectly(messageText: string, images?: ImageAttachment[], options: 
 /** The edit's unwind landed: send the message typed meanwhile. */
 function flushDeferredEditResend(resend: DeferredEditResend): void {
   const { convId, message, startedAt } = resend;
+  // The canonical cut also removed what was shown past the boundary.
+  if (state.convId === convId && !state.messages.includes(message)) state.messages.push(message);
+  // Replayed rewinds go ahead of the reconnect ping. The new send
+  // needs the replacement daemon's receipt support, just like typing.
+  if (!daemon.connected || state.daemonLinkDown) {
+    holdOfflineSend(state, convId, message);
+    return;
+  }
   if (state.convId === convId) {
-    // The canonical cut also removed what was shown past the boundary.
-    if (!state.messages.includes(message)) state.messages.push(message);
     if (!state.pendingAI) state.pendingAI = createPendingAI(startedAt, message.metadata?.model ?? state.model);
     firstTextUX.start(convId, startedAt);
   }

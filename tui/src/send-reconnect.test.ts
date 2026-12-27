@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { PromptDraftStore } from "./promptdrafts";
 import { RouteDraftStore } from "./routedrafts";
-import { useVoiceTui, waitFor } from "./testhelpers/voicee2e";
+import { toolsAvailableEvent, useVoiceTui, waitFor } from "./testhelpers/voicee2e";
 
 describe("direct sends during reconnect", () => {
   const launch = useVoiceTui();
@@ -60,18 +60,28 @@ describe("direct sends during reconnect", () => {
     expect(sent()).toHaveLength(count);
   }, 15_000);
 
-  test.each([true, false])("a new send waits for the reconnect pong (direct ids %s)", async supported => {
+  test.each(["modern", "legacy", "sign-in"])("a new send waits for the reconnect pong (%s)", async kind => {
+    const supported = kind !== "legacy";
     if (process.platform === "win32") return;
     const { proc, screen, fakeDaemon } = await launch("local");
     const convId = "held-send";
     fakeDaemon.broadcast({ type: "conversation_created", convId, provider: "openai", model: "gpt-5.5", effort: "high", fastMode: false });
     await waitFor(() => fakeDaemon.commands.some(c => c.type === "subscribe" && c.convId === convId));
+    if (kind === "sign-in") {
+      const tools = toolsAvailableEvent();
+      fakeDaemon.broadcast({ ...tools, authByProvider: { ...tools.authByProvider, openai: false } });
+      fakeDaemon.broadcast({ type: "auth_status", message: "offline provider" });
+      await waitFor(() => screen.plainRows().some(row => row.includes("offline provider")));
+      proc.stdin.write("held\r");
+      await waitFor(() => screen.plainRows().some(row => row.includes("Sign in to send")));
+    }
     const pings = () => fakeDaemon.commands.filter(c => c.type === "ping").length;
     const before = pings();
     fakeDaemon.holdPong();
     fakeDaemon.dropConnections();
     await waitFor(() => pings() > before);
-    proc.stdin.write("held\rnext");
+    if (kind === "sign-in") await waitFor(() => screen.plainRows().some(row => row.includes("Reloaded voice history")));
+    proc.stdin.write(kind === "sign-in" ? "next" : "held\rnext");
     await waitFor(() => screen.plainRows().some(row => row.includes("next")));
     const sends = () => fakeDaemon.commands.filter(c => c.type === "send_message");
     expect(sends()).toHaveLength(0);

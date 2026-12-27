@@ -31,8 +31,30 @@ async function edits(leave = true) {
     type("\x10");
     await waitFor(() => commands.some(c => c.type === "unsubscribe" && c.convId === first.convId));
   }
-  return { prompt, type, edit, broadcast, commands, first, screen };
+  return { prompt, type, edit, broadcast, commands, first, screen, fakeDaemon };
 }
+
+test("a replayed rewind can confirm before the new daemon negotiates send receipts", async () => {
+  if (process.platform === "win32") return;
+  const { prompt, type, commands, first, screen, broadcast, fakeDaemon } = await edits(false);
+  type(" again\r");
+  await waitFor(() => !prompt().includes("original") && screen.plainRows().join("").includes("original again"));
+  fakeDaemon.holdPong();
+  fakeDaemon.dropConnections();
+  await waitFor(() => commands.filter(c => c.type === "unwind_conversation").length === 2);
+  const { convId, reqId, operationId } = first;
+  broadcast({ type: "conversation_unwound", convId, reqId, operationId, status: "applied",
+    userMessageIndex: 0, historyTotalEntries: 0, contextTokens: 0,
+    summary: { id: convId, title: convId, provider: "openai", model: "gpt-5.5", effort: "high", fastMode: false,
+      createdAt: 1, updatedAt: 1, marked: false, pinned: false, streaming: false, unread: false, messageCount: 0, sortOrder: 0 } });
+  broadcast({ type: "system_message", convId, text: "cut accepted" });
+  await waitFor(() => screen.plainRows().some(row => row.includes("cut accepted")));
+  const sends = () => commands.filter(c => c.type === "send_message");
+  expect(sends()).toEqual([]);
+  broadcast({ type: "pong", directSendIds: true, deliveryEpoch: "new" });
+  await waitFor(() => sends().length);
+  expect(sends()).toEqual([expect.objectContaining({ text: "original again", directSendId: expect.any(String), deliveryEpoch: "new" })]);
+}, 15_000);
 
 test("a refused rewind cannot put its withheld send into the next draft", async () => {
   if (process.platform === "win32") return;
