@@ -3,6 +3,7 @@
 ```bash
 bun run check                      # everything, including all three typechecks
 bun run check --changed            # only what this branch's changes can reach
+bun run check --local              # stay on this machine at low priority
 bun run check --ssh HOST --changed # do that work on a trusted SSH host
 bun run check daemon tui           # some steps: typecheck, shared, daemon, tui
 scripts/dev/test-select.ts --explain FILE   # which change picked FILE, and through what
@@ -22,6 +23,25 @@ While iterating, run `bun run check --changed`; before merging, run the full
 `bun run check`.
 
 ## Checking on another machine
+
+Both commands print where they run. On whale they use Kitsune automatically
+when fleet considers whale busy (at least 25% CPU pressure over ten seconds),
+the existing fleet connection and slots are free, and Kitsune has CPU and
+memory available. Use `--local` to stay here. An unavailable worker or a
+broken link falls back to a local check. A failing test on Kitsune fails the
+check. If the checkout changes while it runs, rerun against the new contents.
+
+Kitsune uses a private, offline temporary checkout in fleet.slice, two workers
+per suite and a read-only seed with test dependencies under
+`~/.cache/fleet/exocortex`. Git patches reconstruct the local comparison tree
+and then the tracked working edits. No credentials or local environment are
+forwarded. Untracked files, changes outside the supported source and test
+paths, a dependency or Bun mismatch, `--update-timings`, more than two workers
+per suite or a typechecker override keep the run local. Review and mark new
+sources with `git add -N path` to include them. Use `fleet off kitsune` to
+pause automatic use across checkouts and `fleet on kitsune` to resume.
+
+### Choosing a specific host
 
 `bun run check --ssh HOST` runs the full check there. Add `--changed`, a step
 or `--jobs N` as locally. Use a trusted Unix host with noninteractive SSH, the
@@ -56,7 +76,7 @@ a local suite.
   Bun revision and environment (except launcher identity) match before and
   after the run.
   Otherwise it selects again and runs. The coordination file under
-  `node_modules/.cache/exocortex-check/` stores only a digest. A crash
+  `node_modules/.cache/exocortex-check/` stores only a digest and where the check ran. A crash
   releases the SQLite lock. Later invocations always run afresh, as do
   explicit steps, additional options and the full pre-merge command.
 - **Suites run `bun test --parallel`.** Each test file runs in a fresh global
@@ -80,10 +100,9 @@ a local suite.
 - **One temp root per run.** The check points `TMPDIR` at `/tmp/exck-…` and
   removes it at the end, also after a failure, a timeout or Ctrl-C. Plain
   `bun test` sweeps its own leftover config dirs.
-- **A larger CPU share.** On Linux the check reruns itself in a transient
-  systemd scope with `CPUWeight=1000`, a tenth of the daemon's. Every other user unit has 100 whatever
-  its nice level, so a niced replay unit would otherwise take as much CPU as
-  the check. It only matters while the CPU is contended. Without
+- **Low local priority.** The runner requests nice 19, inherited by its
+  workers. On Linux it also uses a transient systemd scope with
+  `CPUWeight=1` and `IOWeight=1` to leave room for interactive work. Without
   `systemd-run` or a user manager the check runs in place, as with
   `EXOCORTEX_CHECK_SCOPE=off`. When the check ends, anything left in its scope
   is killed, and it stops if the process that started it dies.

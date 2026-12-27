@@ -20,8 +20,8 @@ async function leader(snapshot?: () => string) {
 test("only overlapping requests can share a success", async () => {
   const first = await leader();
   const waiting = start();
-  first.finish(true);
-  expect((await waiting)?.joined).toBe(true);
+  first.finish(true, "Kitsune");
+  expect(await waiting).toEqual({ joined: true, location: "Kitsune" });
   (await leader()).finish(true);
 });
 

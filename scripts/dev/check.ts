@@ -4,7 +4,7 @@
  * TUI test suites, all at once. The pre-merge check: `bun run check` at the repo root.
  *
  * Usage:
- *   bun run check [--ssh HOST] [--changed [--base REF]] [--jobs N (per suite; default: defaultJobs)] [--timeout SECONDS] [--update-timings] [STEP...]
+ *   bun run check [--local | --ssh HOST] [--changed [--base REF]] [--jobs N (per suite; default: defaultJobs)] [--timeout SECONDS] [--update-timings] [STEP...]
  *
  * STEP is any of: typecheck, shared, daemon, tui (default: all four).
  *
@@ -22,7 +22,7 @@
  *   failure, timeout or Ctrl-C.
  * - A step that outlives --timeout (default 90 s, more on a busy machine: PATIENCE) has its process group
  *   killed; failures list file and test name; exit status 1 on any failure.
- * - On Linux it runs in a systemd scope with a larger CPU share (runInCpuScope).
+ * - When whale is busy, use an idle Kitsune. Local checks run at low priority.
  *
  * `--update-timings` rewrites test/timings/*.json (tracked) from this run.
  */
@@ -40,7 +40,7 @@ const CACHE = join(ROOT, "node_modules/.cache/exocortex-check");
 const STEPS = ["typecheck", "shared", "daemon", "tui"] as const;
 type StepName = (typeof STEPS)[number];
 
-interface Options { ssh?: string; jobs?: number; timeoutMs: number; updateTimings: boolean; steps: StepName[]; changed: boolean; base?: string }
+interface Options { local?: boolean; ssh?: string; jobs?: number; timeoutMs: number; updateTimings: boolean; steps: StepName[]; changed: boolean; base?: string }
 
 /**
  * Workers per suite. The daemon suite holds most of the file time and its
@@ -56,7 +56,7 @@ function defaultJobs(suite: Suite): number {
 /** Processes per core that want to run, from others: past 3, more workers only cost memory (200 MB each) and make tests time out. */
 const LOAD = os.loadavg()[0]! / availableParallelism();
 /** On a busy machine everything takes longer, and so may a step or a test: up to six times. */
-const PATIENCE = Math.min(6, Math.max(1, LOAD / 2));
+const PATIENCE = Math.min(6, Math.max(process.env.EXOCORTEX_CHECK_REMOTE === "Kitsune" ? 3 : 1, LOAD / 2));
 
 function parseArgs(argv: string[]): Options {
   const options: Options = { timeoutMs: 90_000 * PATIENCE, updateTimings: false, steps: [], changed: false };
@@ -67,7 +67,8 @@ function parseArgs(argv: string[]): Options {
       if (next === undefined) usage(`${arg} needs a value`);
       return next;
     };
-    if (arg === "--ssh") options.ssh = value();
+    if (arg === "--local") options.local = true;
+    else if (arg === "--ssh") options.ssh = value();
     else if (arg === "--jobs" || arg === "-j") options.jobs = positiveInt(value(), arg);
     else if (arg === "--timeout") options.timeoutMs = positiveInt(value(), arg) * 1000;
     else if (arg === "--update-timings") options.updateTimings = true;
@@ -89,7 +90,7 @@ function positiveInt(text: string, flag: string): number {
 
 function usage(error?: string): never {
   if (error) console.error(`check: ${error}`);
-  console.error("Usage: bun run check [--ssh HOST] [--changed [--base REF]] [--jobs N] [--timeout SECONDS] [--update-timings] [typecheck] [shared] [daemon] [tui]");
+  console.error("Usage: bun run check [--local | --ssh HOST] [--changed [--base REF]] [--jobs N] [--timeout SECONDS] [--update-timings] [typecheck] [shared] [daemon] [tui]");
   process.exit(error ? 2 : 0);
 }
 
@@ -330,16 +331,9 @@ async function suite(name: Suite, options: Options, env: NodeJS.ProcessEnv, runT
 // ── CPU share ─────────────────────────────────────────────────────
 
 const IN_SCOPE = "EXOCORTEX_CHECK_SCOPE";
-const SCOPE_CPU_WEIGHT = 1000;
-
 /**
- * Under a systemd user manager every unit gets the same CPU share (cgroup v2
- * cpu.weight 100), whatever its nice level, so a busy background unit (a
- * niced replay) slows the check as much as anything else and its real-time
- * waits run out. On Linux the check reruns itself in a transient scope with
- * CPUWeight=1000. That only matters while the CPU is contended. Returns the
- * scoped run's exit status, or null to run here: not Linux, already scoped,
- * or no systemd-run or user manager.
+ * Linux schedules user units by CPU weight as well as process niceness.
+ * Keep checks behind interactive work even when the shell has its own unit.
  *
  * The scope leaves this process's cgroup (an Exocortex turn's, say), so the
  * scoped check watches this process: if it dies, even by SIGKILL, the scoped
@@ -348,7 +342,7 @@ const SCOPE_CPU_WEIGHT = 1000;
  */
 async function runInCpuScope(): Promise<number | null> {
   if (process.platform !== "linux" || process.env[IN_SCOPE]) return null;
-  const scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", `CPUWeight=${SCOPE_CPU_WEIGHT}`];
+  const scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", "CPUWeight=1", "-p", "IOWeight=1"];
   let probe: ReturnType<typeof Bun.spawnSync>;
   try {
     probe = Bun.spawnSync([...scope, "true"], { stdout: "ignore", stderr: "ignore", timeout: 5_000 });
@@ -394,15 +388,16 @@ function stopWhenLauncherGoes(stop: (why: string) => void): void {
 // ── Main ──────────────────────────────────────────────────────────
 
 const options = parseArgs(process.argv.slice(2));
+if (options.local && options.ssh !== undefined) usage("--local and --ssh cannot be combined");
+const remoteArgs = [
+  ...(options.jobs ? ["--jobs", String(options.jobs)] : []),
+  ...(process.argv.includes("--timeout") ? ["--timeout", String(options.timeoutMs / 1000)] : []),
+  ...options.steps,
+];
 if (options.ssh !== undefined) {
   if (options.updateTimings) usage("--update-timings writes local files and cannot run over SSH");
   const { checkOverSsh } = await import("./check-ssh");
-  const args = [
-    ...(options.changed ? ["--base", "HEAD"] : []),
-    ...(options.jobs ? ["--jobs", String(options.jobs)] : []),
-    ...(process.argv.includes("--timeout") ? ["--timeout", String(options.timeoutMs / 1000)] : []),
-    ...options.steps,
-  ];
+  const args = [...(options.changed ? ["--base", "HEAD"] : []), ...remoteArgs];
   try {
     process.exit(await checkOverSsh(ROOT, options.ssh, options.base, args));
   } catch (error) {
@@ -410,6 +405,7 @@ if (options.ssh !== undefined) {
     process.exit(1);
   }
 }
+try { os.setPriority(0, 19); } catch { /* no priority control on this platform */ }
 const scoped = await runInCpuScope();
 if (scoped !== null) process.exit(scoped);
 mkdirSync(CACHE, { recursive: true });
@@ -435,18 +431,33 @@ const env: NodeJS.ProcessEnv = {
 };
 delete env.EXOCORTEX_CONFIG_DIR;
 delete env[IN_SCOPE];
+delete env.EXOCORTEX_CHECK_REMOTE;
 delete env.EXOCORTEX_TEST_CONFIG_READY;
 
 // Only bare --changed invocations can share work. Explicit steps, flags and
 // the pre-merge check always run independently.
 const coordination = process.argv.length === 3 && process.argv[2] === "--changed"
-  ? await coordinateChecks(CACHE, () => checkInputs(ROOT), options.timeoutMs)
+  ? await coordinateChecks(CACHE, () => checkInputs(ROOT), Math.max(270_000, options.timeoutMs))
   : undefined;
 if (coordination?.joined) {
   cleanup();
-  console.log("✓ check passed in the concurrent run (same inputs)");
+  console.log(`check: ${coordination.location} (concurrent run passed with the same inputs)`);
   process.exit(0);
 }
+
+if (!options.local && !options.updateTimings && !process.env.EXOCORTEX_CHECK_REMOTE
+    && !process.env.EXOCORTEX_TYPECHECK && (options.jobs ?? 2) <= 2) {
+  const { tryFleetCheck } = await import("./check-fleet");
+  const status = await tryFleetCheck(ROOT, options.base, options.changed,
+    [...(options.jobs ? [] : ["--jobs", "2"]), ...remoteArgs]);
+  if (status !== null) {
+    cleanup();
+    coordination?.finish(status === 0, "Kitsune");
+    process.exit(status);
+  }
+}
+if (process.env.EXOCORTEX_CHECK_REMOTE === "Kitsune") console.log("check: Kitsune (fleet)");
+else if (!process.env.EXOCORTEX_CHECK_REMOTE) console.log("check: local (low priority)");
 
 const started = performance.now();
 const seconds = (ms: number) => `${(ms / 1000).toFixed(1)}s`;

@@ -34,7 +34,8 @@ export function checkInputs(root: string): string {
   return hash.digest("hex");
 }
 
-type Coordination = { joined: true } | { joined: false; finish: (ok: boolean) => void };
+type Location = "Kitsune" | "local";
+type Coordination = { joined: true; location: Location } | { joined: false; finish: (ok: boolean, location?: Location) => void };
 
 /**
  * The SQLite writer lock belongs to the running check. A crash releases it
@@ -52,6 +53,7 @@ export async function coordinateChecks(cache: string, snapshot: () => string, ti
     const version = db.query("PRAGMA data_version");
     const before = version.values()[0][0];
     let waited = false;
+    let interval = 5;
     for (;;) {
       try {
         db.exec("BEGIN IMMEDIATE");
@@ -60,23 +62,27 @@ export async function coordinateChecks(cache: string, snapshot: () => string, ti
         if ((error as { code?: string }).code !== "SQLITE_BUSY" || performance.now() >= deadline) throw error;
         if (!waited) console.log("check: waiting for --changed in this checkout");
         waited = true;
-        await Bun.sleep(200);
+        await Bun.sleep(interval);
+        interval = Math.min(interval * 2, 200);
       }
     }
-    db.exec("CREATE TABLE IF NOT EXISTS passed (inputs TEXT)");
+    db.exec("CREATE TABLE IF NOT EXISTS passed_v2 (inputs TEXT, location TEXT)");
     const inputs = snapshot();
-    if (waited && version.values()[0][0] !== before && db.query("SELECT 1 FROM passed WHERE inputs = ?").get(inputs)) {
-      db.close();
-      return { joined: true };
+    if (waited && version.values()[0][0] !== before) {
+      const row = db.query<{ location: Location }, [string]>("SELECT location FROM passed_v2 WHERE inputs = ?").get(inputs);
+      if (row) {
+        db.close();
+        return { joined: true, location: row.location };
+      }
     }
     const lock = db;
     return {
       joined: false,
-      finish(ok) {
+      finish(ok, location = "local") {
         try {
-          lock.exec("DELETE FROM passed");
+          lock.exec("DELETE FROM passed_v2");
           if (ok && inputs === snapshot()) {
-            lock.query("INSERT INTO passed VALUES (?)").run(inputs);
+            lock.query("INSERT INTO passed_v2 VALUES (?, ?)").run(inputs, location);
           }
           lock.exec("COMMIT");
         } catch (error) {

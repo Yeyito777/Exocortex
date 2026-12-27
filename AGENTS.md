@@ -13,5 +13,7 @@
   typechecks your changes can reach); before a merge, run `bun run check` at
   the repo root (all typechecks and test suites in parallel). When several
   agents share a checkout, coordinate one broad run after their edits.
-  Not three separate `bun test` and typecheck runs. Tests must poll, not sleep, and fail fast; they must pass in parallel
-  with every other file. See [docs/testing.md](docs/testing.md).
+  Both checks use Kitsune automatically when whale is busy and Kitsune is
+  free. They print the location and fall back locally at low priority if
+  unavailable. Use `--local` to force a local run. Tests must poll, fail
+  fast and pass alongside every other file. See [docs/testing.md](docs/testing.md).
