@@ -786,12 +786,18 @@ function outcomeOf(text: string[] | null): SubagentNotificationOutcome | null {
 }
 
 /** How far each running subagent's task had come when the daemon stopped, by notification ID. */
-interface TaskProgress {
+type TaskProgress = {
   started: boolean;
   outcome: SubagentNotificationOutcome | null;
   /** A completed answer can outlive its report record while the journal still names its turn. */
   completed?: { childConvId: string; newerPrompt: boolean; turnId?: string };
-}
+  unreadable?: never;
+} | {
+  unreadable: { childConvId: string; startedAt: number };
+  started?: never;
+  outcome?: never;
+  completed?: never;
+};
 export type SubagentProgress = ReadonlyMap<string, TaskProgress>;
 
 /** A matching queued notice proves that a formerly running or held turn
@@ -841,7 +847,28 @@ function restoreNoticeRecipients(): void {
   if (changed) save();
 }
 
-/** hasSubagentTaskStarted and completedSubagentOutcomeFromHistory of all running records, and what became of the ready ones, read in the loader's workers. */
+function taskProgress(childConvId: string, started: boolean, reply: TaskReply | null, restored: boolean): TaskProgress {
+  return {
+    started, outcome: outcomeOf(reply?.text ?? null),
+    ...(reply && restored ? { completed: { childConvId, newerPrompt: reply.newerPrompt, turnId: reply.turnId } } : {}),
+  };
+}
+
+/** Only when startup could not verify this task in its worker. */
+export function taskProgressFromHistory(
+  { childConvId, childStartedAt, task, id }: PendingSubagentNotification, started?: boolean, restored = true,
+): TaskProgress {
+  try {
+    started ??= convStore.hasUserTask(childConvId, childStartedAt, task);
+    const reply = started ? convStore.completedTaskReply(childConvId, childStartedAt, id) : null;
+    return taskProgress(childConvId, started, reply, restored);
+  } catch (error) {
+    log("error", `subagent notifications: cannot read progress for ${childConvId}: ${error}`);
+    return { unreadable: { childConvId, startedAt: childStartedAt } };
+  }
+}
+
+/** Check running tasks and delivery receipts in the loader's workers. */
 export async function readSubagentProgress(): Promise<SubagentProgress> {
   // Keep the old running records through the journal check, including any
   // whose queued or delivered reports retire them during this read.
@@ -856,29 +883,19 @@ export async function readSubagentProgress(): Promise<SubagentProgress> {
     log("error", `subagent notifications: could not check delivery: ${error instanceof Error ? error.message : error}`);
   });
   await Promise.all(Array.from({ length: 4 }, async () => {
-    for (const { id, childConvId, childStartedAt, task } of remaining) {
-      let started: boolean | undefined, reply: TaskReply | null;
+    for (const record of remaining) {
+      const { id, childConvId, childStartedAt, task } = record;
+      let started: boolean | undefined;
       try {
         started = await convStore.askOffThread("hasUserTask", childConvId, childStartedAt, task);
-        reply = started ? await convStore.askOffThread("completedTaskReply", childConvId, childStartedAt, id) : null;
+        const reply = started ? await convStore.askOffThread("completedTaskReply", childConvId, childStartedAt, id) : null;
+        progress.set(id, taskProgress(childConvId, started, reply, restored.has(id)));
       } catch (error) {
         // Retry only this task while we still know its ID. A queued or paid
         // notice may already be absent by the time the journal is consumed.
         log("warn", `subagent notifications: retrying progress read for ${childConvId}: ${error}`);
-        try {
-          started ??= convStore.hasUserTask(childConvId, childStartedAt, task);
-          reply = started ? convStore.completedTaskReply(childConvId, childStartedAt, id) : null;
-        } catch (retry) {
-          // Leave this one to ordinary recovery. Losing a sibling's verified
-          // turn ID could suppress new input or replay a finished task.
-          log("error", `subagent notifications: cannot read progress for ${childConvId}: ${retry}`);
-          continue;
-        }
+        progress.set(id, taskProgressFromHistory(record, started, restored.has(id)));
       }
-      progress.set(id, {
-        started, outcome: outcomeOf(reply?.text ?? null),
-        ...(reply && restored.has(id) ? { completed: { childConvId, newerPrompt: reply.newerPrompt, turnId: reply.turnId } } : {}),
-      });
     }
   })).finally(() => ready); // Even the synchronous fallback must see which notices were already received.
   return progress;

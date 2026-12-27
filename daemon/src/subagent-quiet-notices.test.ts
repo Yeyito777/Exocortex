@@ -633,6 +633,106 @@ describe("quiet subagent notices", () => {
     },
   );
 
+  test.each(["running", "queued", "delivered", "new input", "manual", "legacy", "stop", "new journal", "still unreadable",
+    "adopted", "unstarted", "sidecar only"])(
+    "recovery retains only the unreadable child's journal (%s)", async mode => {
+      const { top, child, grandchild, server, handle } = family();
+      const store = await import("./conversations");
+      const markers = await import("./restart-markers");
+      const { journalLiveTurns } = await import("./restart-recovery");
+      const [{ id, task, childStartedAt }] = listPendingSubagentNotifications({ childConvId: child });
+      const unstarted = mode === "unstarted" || mode === "sidecar only";
+      const paid = !unstarted && mode !== "running" && mode !== "queued";
+      const newer = mode === "new input" || mode === "manual";
+      const turnId = mode === "legacy" ? undefined : newer ? "new" : "old";
+      setActiveJob(top, new AbortController(), Date.now());
+      const read = store.askOffThread;
+      const failAt = unstarted ? "hasUserTask" : "completedTaskReply";
+      const worker = spyOn(store, "askOffThread").mockImplementation(async (question, ...args) => {
+        if (args[0] === child && question === failAt) throw new Error("worker read failed");
+        return read(question, ...args);
+      });
+      const local = spyOn(store, failAt).mockImplementation(() => { throw new Error("disk unreadable"); });
+      try {
+        if (!unstarted) appendMessages(child, [
+          createStoredUserMessage(task, "gpt-5.4", childStartedAt),
+          { role: "assistant", content: "done", metadata: {
+            startedAt: childStartedAt, endedAt: childStartedAt + 1, model: "gpt-5.4", tokens: 1,
+            subagentTaskResult: id, subagentTaskTurnId: "old",
+          } },
+        ]);
+        if (mode === "new input") appendMessages(child, [createStoredUserMessage("owner input", "gpt-5.4", 3)]);
+        if (mode === "queued") await pushQueuedMessage(top, "done", "next-turn", undefined, null, id, undefined, undefined,
+          { kind: "subagent_completion", sourceId: child });
+        if (paid) appendMessages(top, [createStoredUserMessage("done", "gpt-5.4", 3, undefined, { subagentNotificationId: id })]);
+        await diskSettled(pendingSubagentNotificationsPath());
+        reloadPendingSubagentNotifications();
+        const turns = new Map([[child, { turnId }], [grandchild, { turnId: "peer" }]]);
+        if (mode === "sidecar only") turns.delete(child);
+        writeInterruptedTurns(turns);
+        const progress = await readSubagentProgress();
+        if (mode === "adopted") {
+          expect(recoverInterruptedStreams(server as never, [child], progress)).toEqual([child, grandchild]);
+          expect(markers.readInterruptedTurns().size).toBe(0);
+          return;
+        }
+        expect(recoverInterruptedStreams(server as never, [], progress)).toEqual([grandchild]);
+        expect(markers.readInterruptedStreamIds()).toEqual(mode === "sidecar only" ? [] : [child]);
+        if (mode !== "sidecar only") expect(markers.readInterruptedTurns().get(child)?.turnId).toBe(turnId);
+        if (paid) expect(listPendingSubagentNotifications({ childConvId: child })).toEqual([]);
+        if (mode === "still unreadable") {
+          expect(recoverInterruptedStreams(server as never)).toEqual([]);
+          expect(markers.readInterruptedStreamIds()).toEqual([child]);
+        }
+        if (mode === "stop") {
+          await handle({} as never, { type: "abort", convId: child, expectedTurnId: turnId });
+          expect(markers.readInterruptedTurns().get(child)).toEqual({ turnId, stopped: true });
+        }
+        if (mode === "new journal") {
+          setActiveJob(child, new AbortController(), 10);
+          const next = store.getStreamTurnId(child);
+          appendMessages(child, [createStoredUserMessage("successor", "gpt-5.4", 10)]);
+          journalLiveTurns([child]);
+          clearActiveJob(child);
+          expect(markers.takeLiveTurnsLeftByUncleanExit()).toEqual([child]);
+          expect(markers.readInterruptedTurns().get(child)).toEqual({ turnId: next });
+        }
+        local.mockRestore();
+        worker.mockRestore();
+        await diskSettled(pendingSubagentNotificationsPath());
+        reloadPendingSubagentNotifications();
+        const replay = newer || mode === "new journal" || unstarted;
+        expect(recoverInterruptedStreams(server as never, [], await readSubagentProgress())).toEqual(replay ? [child] : []);
+        if (unstarted) {
+          const sends = (orchestrateSendMessage.mock.calls as unknown[][]).filter(call => call[3] === child);
+          expect(sends.map(call => call[4])).toEqual([task]);
+        }
+        expect(markers.readInterruptedTurns().size).toBe(0);
+      } finally {
+        local.mockRestore();
+        worker.mockRestore();
+        clearInterruptedStreamIds();
+        await handle.stop();
+      }
+    },
+  );
+
+  test("a verified absent prompt is not read again after consuming restart markers", async () => {
+    const { child, grandchild, server, handle } = family();
+    const store = await import("./conversations");
+    const progress = await readSubagentProgress();
+    const read = spyOn(store, "hasUserTask").mockImplementation(() => { throw new Error("unexpected late read"); });
+    try {
+      writeInterruptedTurns(new Map([[child, { turnId: "task" }], [grandchild, { turnId: "peer" }]]));
+      expect(recoverInterruptedStreams(server as never, [], progress)).toEqual([child, grandchild]);
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+      clearInterruptedStreamIds();
+      await handle.stop();
+    }
+  });
+
   test.each(["queued", "delivered", "held queued", "held delivered", "moved queued", "moved delivered"])(
     "startup honors a report written ahead of its notice file (%s)", async mode => {
       const { top, child, grandchild, runtime, server, handle } = family();

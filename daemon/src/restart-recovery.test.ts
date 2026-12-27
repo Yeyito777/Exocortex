@@ -726,6 +726,27 @@ describe("restart recovery file", () => {
     expect(listDeferredChronoSleeps(childConvId)).toHaveLength(1);
   });
 
+  test("an unreadable interrupted turn also holds back its own goal continuation", async () => {
+    const store = await import("./conversations");
+    const child = makeConversation("unreadable"), peer = makeConversation("peer");
+    writeInterruptedTurns(new Map([[child, { turnId: "pending" }]]));
+    const progress = new Map([["task", { unreadable: { childConvId: child, startedAt: 1 } }]]);
+    const replays = recoverInterruptedStreams(makeServer(), [], progress);
+    expect(replays).toEqual([]);
+    const summaries = [child, peer].map(id => ({ id, goal: { status: "active" } }));
+    const all = spyOn(store, "listAllSummaries").mockReturnValue(summaries as never);
+    const indexed = spyOn(store, "getIndexedSummary").mockImplementation(id => summaries.find(item => item.id === id) as never);
+    try {
+      writeActiveGoalRestartMarker();
+      expect(recoverActiveGoals(makeServer(), replays)).toEqual([peer]);
+      expect(readInterruptedStreamIds()).toEqual([child]);
+    } finally {
+      indexed.mockRestore();
+      all.mockRestore();
+    }
+    expect(recoverInterruptedStreams(makeServer())).toEqual([child]);
+  });
+
   test("daemon boot resumes active goals that were not in interrupted-stream recovery", () => {
     const activeConvId = makeConversation("active-goal");
     setGoal(activeConvId, "keep working");

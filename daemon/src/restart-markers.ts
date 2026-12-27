@@ -29,6 +29,8 @@ interface InterruptedStreamsFile {
 
 interface InterruptedTurn {
   turnId?: string;
+  /** The report can retire before the interrupted child's history is readable. */
+  verifyTask?: { id: string; startedAt: number };
   /** Prevent the detached relay from independently reviving a stopped turn. */
   stopped?: true;
 }
@@ -66,9 +68,18 @@ function decodeTurns(file: Partial<InterruptedStreamsFile>): InterruptedTurns {
   if (!Array.isArray(file?.convIds)) throw new SyntaxError("Malformed interrupted streams file: missing convIds array");
   const turns: InterruptedTurns = new Map(normalizeConvIds(file.convIds).map(id => [id, {}]));
   for (const [id, entry] of Object.entries(file.turns ?? {})) {
-    if (typeof entry?.turnId !== "string" || !entry.turnId) continue;
-    if (entry.stopped === true) turns.set(id, { turnId: entry.turnId, stopped: true });
-    else if (turns.has(id)) turns.set(id, { turnId: entry.turnId });
+    const turnId = typeof entry?.turnId === "string" && entry.turnId ? entry.turnId : undefined;
+    if (turnId && entry.stopped === true) {
+      turns.set(id, { turnId, stopped: true });
+      continue;
+    }
+    const turn = turns.get(id);
+    if (!turn) continue;
+    if (turnId) turn.turnId = turnId;
+    const task = entry?.verifyTask;
+    if (typeof task?.id === "string" && task.id && Number.isFinite(task.startedAt)) {
+      turn.verifyTask = { id: task.id, startedAt: task.startedAt };
+    }
   }
   return turns;
 }

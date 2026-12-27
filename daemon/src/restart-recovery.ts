@@ -34,9 +34,8 @@ import { describeSubagentPendingWork, subagentAwaitsWake } from "./subagent-pend
 import {
   canFinishSubagentAdmission,
   clearPendingSubagentNotifications,
-  completedSubagentOutcomeFromHistory,
   getSubagentNotificationRuntime,
-  hasSubagentTaskStarted,
+  taskProgressFromHistory,
   type SubagentProgress,
   type SubagentNotificationOutcome,
   parentsAwaitingSubagentReports,
@@ -354,17 +353,41 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
   const sleepingChildren = new Set(listDeferredChronoSleeps().map((sleep) => sleep.conversationId));
   const completedBeforeSettlement = new Map<string, SubagentNotificationOutcome>();
   const finishedTurns = new Set<string>();
-  for (const { completed } of progress.values()) {
-    if (!completed || completed.newerPrompt) continue;
-    const recorded = interrupted.get(completed.childConvId)?.turnId;
+  // Decide whether each task needs a replay or its original prompt before
+  // consuming any markers. A failed read must not lose unrelated turns.
+  const checked = new Map(progress);
+  for (const record of persistedRunningNotifications) {
+    if (!checked.has(record.id) && !sleepingChildren.has(record.childConvId)) {
+      checked.set(record.id, taskProgressFromHistory(record));
+    }
+  }
+  const unreadable = new Map<string, { id: string; startedAt: number }>();
+  const markFinished = (id: string, reply: { newerPrompt: boolean; turnId?: string }) => {
+    const recorded = interrupted.get(id)?.turnId;
     // Old rows lack a journal identity. A newer prompt still proves that a
     // distinct turn started. A manual replay can have only the new identity.
-    if (!recorded || !completed.turnId || recorded === completed.turnId) finishedTurns.add(completed.childConvId);
+    if (!reply.newerPrompt && (!recorded || !reply.turnId || recorded === reply.turnId)) finishedTurns.add(id);
+  };
+  for (const [id, task] of checked) {
+    if (task.completed) markFinished(task.completed.childConvId, task.completed);
+    if (task.unreadable) unreadable.set(task.unreadable.childConvId, { id, startedAt: task.unreadable.startedAt });
+  }
+  // A previous startup may have paid the report before it could check
+  // whether this journal entry belonged to the finished task or a later turn.
+  for (const [id, { verifyTask, stopped }] of interrupted) {
+    if (!verifyTask || stopped || checked.has(verifyTask.id) || !convStore.hasConversation(id)) continue;
+    try {
+      const reply = convStore.completedTaskReply(id, verifyTask.startedAt, verifyTask.id);
+      if (reply) markFinished(id, reply);
+    } catch (error) {
+      log("error", `restart-recovery: still cannot verify interrupted task in ${id}: ${error}`);
+      unreadable.set(id, verifyTask);
+    }
   }
   const runningNotifications = persistedRunningNotifications.filter((record) => {
     if (sleepingChildren.has(record.childConvId)) return true;
-    const known = progress.get(record.id);
-    const completedOutcome = known ? known.outcome : completedSubagentOutcomeFromHistory(record);
+    const known = checked.get(record.id);
+    const completedOutcome = known?.outcome;
     if (!completedOutcome) return true;
     completedBeforeSettlement.set(record.childConvId, completedOutcome);
     if (!known?.completed) finishedTurns.add(record.childConvId);
@@ -384,8 +407,17 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
   // An adopted relay is independently showing a live turn, even if the
   // previous delegated turn ended and no journal entry survived for this one.
   convIds = convIds.filter(convId => !finishedTurns.has(convId) || alsoReplay.includes(convId));
+  const deferred: InterruptedTurns = new Map();
   convIds = normalizeConvIds([...convIds, ...runningNotifications.map((record) => record.childConvId)])
-    .filter((convId) => !sleepingChildren.has(convId));
+    .filter((id) => {
+      if (sleepingChildren.has(id)) return false;
+      const verifyTask = unreadable.get(id);
+      if (!verifyTask || alsoReplay.includes(id) || !convStore.hasConversation(id)) return true;
+      const turn = interrupted.get(id);
+      if (turn && !turn.stopped) deferred.set(id, { ...turn, verifyTask });
+      // Without a journal entry the running notice itself survives for retry.
+      return false;
+    });
   for (const record of runningNotifications) {
     if (!record.trackAsSubagent) continue;
     const childTitle = convStore.subagentTaskTitle(record.childConvId)
@@ -410,11 +442,11 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
     })) broadcastConversationUpdated(server, record.parentConvId);
   }
 
-  // Clear once we have captured the work list. This avoids an infinite replay
-  // loop if a recovered replay itself errors or crashes the daemon. One that has
-  // not begun when the daemon is restarted again is recorded anew (trackReplay).
-  clearInterruptedStreamIds({ required: true });
-  unconsumedRecovery = false;
+  // Consume the captured work before starting it, so a crashing replay
+  // cannot loop. Leave only the turns we could not safely identify. A
+  // restart during a cold handoff records that turn anew (trackReplay).
+  writeInterruptedTurns(deferred);
+  unconsumedRecovery = deferred.size > 0;
 
   const scheduled: string[] = [];
   for (const convId of convIds) {
@@ -455,7 +487,7 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
     const adopted = alsoReplay.includes(convId) ? getClaudeCodeSession(convId) : undefined;
     const pendingNotification = runningNotifications.find((record) => record.childConvId === convId);
     if (pendingNotification) {
-      const taskAlreadyStarted = progress.get(pendingNotification.id)?.started || hasSubagentTaskStarted(pendingNotification);
+      const taskAlreadyStarted = checked.get(pendingNotification.id)?.started ?? alsoReplay.includes(convId);
       log("info", `restart-recovery: ${taskAlreadyStarted ? "replaying" : "restoring"} interrupted subagent ${convId} for parent ${pendingNotification.parentConvId}`);
       const turn = taskAlreadyStarted
         ? orchestrateReplayConversation(
@@ -551,6 +583,8 @@ export function recoverActiveGoals(server: DaemonServer, excludeConvIds: Iterabl
   if (!consumeActiveGoalRestartMarker()) return [];
 
   const excluded = new Set(excludeConvIds);
+  // An automatic continuation would supersede the unresolved turn.
+  if (unconsumedRecovery) for (const id of readInterruptedTurns().keys()) excluded.add(id);
   const scheduled: string[] = [];
 
   for (const summary of convStore.listAllSummaries()) {
