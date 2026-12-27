@@ -157,17 +157,33 @@ describe("sidebar display rows cache", () => {
     expect(ids(sidebar)).toEqual(["box", "b"]);
   });
 
+  test("search keeps the same matches while scrolling across top-level and nested chats", () => {
+    const sidebar = sidebarWith("tree");
+    for (const chat of sidebar.conversations) editConversation(sidebar, chat, { title: "match" });
+    sidebar.search = { barOpen: false, barMode: "search", barInput: "", query: "match", highlightsVisible: true } as SidebarState["search"];
+    const rows = buildDisplayRows(sidebar);
+    focusConversationById(sidebar, "c");
+    expect(sidebar.currentFolderId).toBe("box");
+    expect(buildDisplayRows(sidebar)).toBe(rows);
+    focusConversationById(sidebar, "a");
+    expect(buildDisplayRows(sidebar)).toBe(rows);
+  });
+
   test("search shows the Pinned label only at the top level, including after a tree focus change", () => {
     const sidebar = sidebarWith("tree");
     sidebar.folders.push(folder("next", 5));
     editConversation(sidebar, sidebar.conversations[0]!, { pinned: true });
     sidebar.search = { barOpen: false, barMode: "search", barInput: "", query: "a", highlightsVisible: true } as SidebarState["search"];
     expect(ids(sidebar)).toEqual(["label", "a"]);
+    const top = buildDisplayRows(sidebar);
     sidebar.currentFolderId = "box";
     expect(ids(sidebar)).toEqual(["a"]);
     const inside = buildDisplayRows(sidebar);
     sidebar.currentFolderId = "next";
     expect(buildDisplayRows(sidebar)).toBe(inside);
+    sidebar.currentFolderId = null;
+    expect(buildDisplayRows(sidebar)).toBe(top);
+    expect(inside[0]).toBe(top[1]);
   });
 
   test("a search lists its matches and the cached layout returns after it", () => {

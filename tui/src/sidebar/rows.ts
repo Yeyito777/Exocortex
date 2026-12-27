@@ -77,11 +77,9 @@ function buildTreeDisplayRows(sidebar: SidebarRowsState): DisplayRow[] {
   return rows;
 }
 
-// In the tree the current folder follows the cursor. Only navigate mode
-// filters rows by it. In search, it controls the Pinned label in both modes.
-function layoutFolderKey(sidebar: SidebarRowsState, query: string | null): string | null | boolean {
-  if (query) return !sidebar.currentFolderId;
-  return isTreeFolderView(sidebar) ? null : sidebar.currentFolderId;
+// Only navigate mode outside search filters the list by the current folder.
+function layoutFolderKey(sidebar: SidebarRowsState, query: string | null): string | null {
+  return query || isTreeFolderView(sidebar) ? null : sidebar.currentFolderId;
 }
 
 /** Every input the layout reads, in order. */
@@ -124,6 +122,7 @@ interface DisplayRowsCache {
   folderKey: ReturnType<typeof layoutFolderKey>;
   expanded: string[];
   rows: readonly DisplayRow[];
+  withoutLabel?: readonly DisplayRow[];
   /** Under SIDEBAR_VERSION_CHECK: every input, to catch an edit that skipped the bump. */
   inputs: unknown[] | null;
 }
@@ -131,6 +130,13 @@ const displayRowsCaches = new WeakMap<SidebarRowsState, DisplayRowsCache>();
 // A flat search or a Shift+H/L jump through collapsed folders should not
 // displace the ordinary layout. Only the most recent of these is kept.
 const alternateRowsCaches = new WeakMap<SidebarRowsState, DisplayRowsCache>();
+
+// Search spans every folder. As the tree cursor crosses levels only the
+// Pinned label changes. Reuse the entries and their order in both views.
+function rowsForFolder(layout: DisplayRowsCache, sidebar: SidebarRowsState): readonly DisplayRow[] {
+  if (!layout.query || !sidebar.currentFolderId || layout.rows[0]?.type !== "label") return layout.rows;
+  return layout.withoutLabel ??= layout.rows.slice(1);
+}
 
 function expandedIds(sidebar: SidebarRowsState): string[] {
   return isTreeFolderView(sidebar) ? [...(sidebar.expandedFolderIds ?? [])] : [];
@@ -163,16 +169,17 @@ export function buildDisplayRows(sidebar: SidebarRowsState, scope: "visible" | "
     && cached.folderKey === layoutFolderKey(sidebar, query)
     && sameInputs(cached.expanded, expanded)) {
     if (cached.inputs) assertNoUnversionedEdit("rows", cached.inputs, collectAll(allFolders ? expandAll(sidebar) : sidebar));
-    return cached.rows;
+    return rowsForFolder(cached, sidebar);
   }
   const layout = allFolders ? expandAll(sidebar) : sidebar;
   const rows = buildUncachedDisplayRows(layout, query);
-  caches.set(sidebar, {
+  const next: DisplayRowsCache = {
     conversations: sidebar.conversations, folders: sidebar.folders, version, query,
     folderView: sidebar.folderView, folderKey: layoutFolderKey(sidebar, query), expanded, rows,
     inputs: SIDEBAR_VERSION_CHECK ? collectAll(layout) : null,
-  });
-  return rows;
+  };
+  caches.set(sidebar, next);
+  return rowsForFolder(next, sidebar);
 }
 
 function expandAll(sidebar: SidebarRowsState): SidebarRowsState {
@@ -199,7 +206,7 @@ function buildUncachedDisplayRows(sidebar: SidebarRowsState, activeQuery: string
   const pinned = entries.filter(entry => entry.pinned);
   const unpinned = entries.filter(entry => !entry.pinned);
   if (pinned.length > 0) {
-    if (!sidebar.currentFolderId) rows.push({ type: "label", text: " Pinned" });
+    if (activeQuery || !sidebar.currentFolderId) rows.push({ type: "label", text: " Pinned" });
     for (const entry of pinned) rows.push(entry.row);
     if (unpinned.length > 0) rows.push({ type: "delimiter" });
   }
