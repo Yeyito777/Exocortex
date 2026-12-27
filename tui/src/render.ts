@@ -229,7 +229,7 @@ function appendPositionedPayload(ctx: RenderCtx, payload: string): void {
 function emitSidebarCol(ctx: RenderCtx, screenRow: number): void {
   const index = screenRow - 1;
   const body = ctx.sidebarOpen && ctx.sbRows[index];
-  if (!body) return;
+  if (!body || index >= ctx.frameRows.length) return;
   // Record the range here so scrolling can compare the sidebar independently
   // without searching for it or stripping cursor positions from every row.
   const start = ctx.frameRows[index].length;

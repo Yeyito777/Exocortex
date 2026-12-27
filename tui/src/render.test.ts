@@ -75,6 +75,16 @@ function makeState(): RenderState {
 }
 
 describe("render caching and frame diffing", () => {
+  test("the open sidebar survives a one-row terminal during resize", () => {
+    const state = makeState();
+    state.sidebar.open = true;
+    renderSilently(state);
+    state.rows = 1;
+    renderSilently(state);
+    state.rows = 40;
+    expect(captureRenderOutput(state)).toContain("Heading");
+  });
+
   for (const mode of ["normal", "visual", "visual-line"] as const) {
     for (const key of ["<", ">"]) {
       test(`${mode} ${key}${key} uses an underline cursor only while pending`, () => {
