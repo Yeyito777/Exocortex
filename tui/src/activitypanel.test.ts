@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import * as textwrap from "./textwrap";
 
 import {
   focusedConversationIntegrations,
@@ -204,6 +205,41 @@ describe("focused conversation task panel", () => {
     const panel = renderTaskPanel(state, 100, 60, 0)!;
     expect(panel.lines).toHaveLength(MAX_TASK_PANEL_HEIGHT);
     expect(panel.lines.map(stripAnsi).join("\n")).toContain("▸ 18 more · click to expand");
+  });
+
+  test("staggered clocks and scrolling leave unchanged task rows reusable", () => {
+    const state = stateWithTasks();
+    state.sidebar.conversations[0].tasks = Array.from({ length: 60 }, (_, i) => ({
+      id: "child-" + i, kind: "subagent" as const, title: "Check the output from the last build 📦 " + i,
+      startedAt: i * 15,
+    }));
+    toggleTaskPanelExpansion(state);
+    const check = (width: number, now: number) => {
+      const fresh = stateWithTasks();
+      fresh.sidebar.conversations[0].tasks = structuredClone(state.sidebar.conversations[0].tasks);
+      fresh.taskPanelExpansion = { ...state.taskPanelExpansion! };
+      const expected = renderTaskPanel(fresh, width, 14, now)!;
+      const wrap = spyOn(textwrap, "wordWrap");
+      try {
+        const panel = renderTaskPanel(state, width, 14, now)!;
+        const measured = wrap.mock.calls.length;
+        expect(panel.lines).toEqual(expected.lines);
+        expect(panel.maxScroll).toBe(expected.maxScroll);
+        expect(panel.links?.map(link => [link.line, link.convId, link.hoverLine()]))
+          .toEqual(expected.links?.map(link => [link.line, link.convId, link.hoverLine()]));
+        return measured;
+      } finally {
+        wrap.mockRestore();
+      }
+    };
+    check(100, 9_999);
+    expect(check(100, 10_000)).toBeLessThan(2);
+    state.taskPanelExpansion!.scroll = 4;
+    expect(check(100, 10_000)).toBe(0);
+    state.sidebar.conversations[0].tasks[3]!.title = "Updated title";
+    check(100, 10_000);
+    check(35, 10_015);
+    check(100, 10_020);
   });
 
   test("is absent without focused tasks or enough room", () => {

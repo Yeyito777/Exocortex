@@ -437,21 +437,20 @@ function taskTitle(task: TaskPanelEntry): string {
   return cleanPanelText(task.title) || fallbackTitle;
 }
 
-/**
- * One entry: label, the title truncated (or wrapped) to fit, and the countdown,
- * elapsed time, or a paused goal's status. `highlight` draws its rows on
- * the hover background.
- */
-function taskRows(
+interface TaskCardEntry extends CardEntry {
+  key: unknown[];
+}
+
+/** Clocks tick independently. Keep the other tasks' rows when one
+ * changes, and keep the whole list when only the scroll offset changes. */
+function taskCardEntry(
   task: TaskPanelEntry,
   palette: PanelPalette,
-  innerWidth: number,
   compactExocortex: boolean,
   now: number,
   indicator: ConversationActivityIndicator | null,
-  wrap: boolean,
-  highlight = false,
-): string[] {
+  previous?: TaskCardEntry,
+): TaskCardEntry {
   const isSubagent = task.kind === "subagent";
   const isGoal = task.kind === "goal";
   const color = isGoal ? palette.goal
@@ -459,13 +458,29 @@ function taskRows(
     : task.kind === "chrono" ? palette.chrono
     : palette.bash;
   const label = taskLabel(task, compactExocortex, indicator !== null);
-  const title = taskTitle(task);
   const time = taskTime(task, now);
-  const titleWidth = innerWidth - termWidth(label) - ELAPSED_WIDTH - 3;
   const lead = `${color}${indicator ? `${indicator.color}${label[0]}${color}${label.slice(1)}` : label}`;
+  const key = [task.id, task.kind, task.toolName, task.title, time, lead, theme.name];
+  if (previous && previous.key.every((value, i) => key[i] === value)) return previous;
+
+  const title = taskTitle(task);
+  const labelWidth = termWidth(label);
   // A subagent's title is its prompt, which can run long: expanded, it gets a few rows, not the whole prompt.
   const limit = isSubagent ? { chars: EXPANDED_SUBAGENT_TITLE_CHARS, rows: EXPANDED_SUBAGENT_TITLE_ROWS } : undefined;
-  return entryRows(palette, lead, termWidth(label), titleRows(title, titleWidth, wrap, limit), time, ELAPSED_WIDTH, highlight);
+  let layout: { width: number; wrap: boolean; titles: string[]; lines: string[] } | undefined;
+  return {
+    key,
+    fitWidth: entryFitWidth(taskLabel(task, compactExocortex), title, ELAPSED_WIDTH),
+    ...(isSubagent ? { linkConvId: task.id } : {}),
+    rows(innerWidth, wrap, highlight) {
+      const width = innerWidth - labelWidth - ELAPSED_WIDTH - 3;
+      if (!layout || layout.width !== width || layout.wrap !== wrap) {
+        const titles = titleRows(title, width, wrap, limit);
+        layout = { width, wrap, titles, lines: entryRows(palette, lead, labelWidth, titles, time, ELAPSED_WIDTH) };
+      }
+      return highlight ? entryRows(palette, lead, labelWidth, layout.titles, time, ELAPSED_WIDTH, true) : layout.lines;
+    },
+  };
 }
 
 function integrationStyle(state: RenderState, integration: ExternalIntegrationSummary): { label: string; color: string } {
@@ -717,7 +732,7 @@ function buildEntryCard(state: RenderState, spec: EntryCardSpec, chatWidth: numb
   return { width: panelWidth, lines, scroll: 0, maxScroll: 0, toggleable, links: linksFrom(0, body.length) };
 }
 
-const taskPanelCache = new WeakMap<RenderState, { key: unknown[]; panel: TaskPanelRender | null }>();
+const taskPanelCache = new WeakMap<RenderState, { key: unknown[]; panel: TaskPanelRender | null; entries: TaskCardEntry[] }>();
 
 /**
  * The Tasks card, built again only when something it shows changed: its
@@ -742,12 +757,13 @@ export function renderTaskPanel(
   }
   const cached = taskPanelCache.get(state);
   if (cached && cached.key.length === key.length && cached.key.every((value, index) => value === key[index])) return cached.panel;
-  const panel = buildTaskPanel(state, chatWidth, maxHeight, now);
-  taskPanelCache.set(state, { key, panel });
+  const entries = cached?.entries ?? [];
+  const panel = buildTaskPanel(state, chatWidth, maxHeight, now, entries);
+  taskPanelCache.set(state, { key, panel, entries });
   return panel;
 }
 
-function buildTaskPanel(state: RenderState, chatWidth: number, maxHeight: number, now: number): TaskPanelRender | null {
+function buildTaskPanel(state: RenderState, chatWidth: number, maxHeight: number, now: number, entries: TaskCardEntry[]): TaskPanelRender | null {
   // Priority tasks lead the card, collapsed or expanded; the rest keep the daemon's order.
   const allTasks = focusedConversationTasks(state);
   const tasks = [...allTasks.filter(isPriorityTask), ...allTasks.filter(task => !isPriorityTask(task))];
@@ -758,14 +774,12 @@ function buildTaskPanel(state: RenderState, chatWidth: number, maxHeight: number
     entries: collapsedWidth => {
       // Only a card at MAX_PANEL_WIDTH widens, so a subagent's label keeps its form when the card expands.
       const compactExocortex = collapsedWidth < 38;
-      return tasks.map(task => {
+      entries.length = tasks.length;
+      tasks.forEach((task, i) => {
         const indicator = subagentIndicator(state, task);
-        return {
-          fitWidth: entryFitWidth(taskLabel(task, compactExocortex), taskTitle(task), ELAPSED_WIDTH),
-          rows: (innerWidth, wrap, highlight) => taskRows(task, palette, innerWidth, compactExocortex, now, indicator, wrap, highlight),
-          ...(task.kind === "subagent" ? { linkConvId: task.id } : {}),
-        };
+        entries[i] = taskCardEntry(task, palette, compactExocortex, now, indicator, entries[i]);
       });
+      return entries;
     },
     expansion: isTaskPanelExpanded(state) ? state.taskPanelExpansion : null,
     folded: isCardFolded(state, "tasks"),
