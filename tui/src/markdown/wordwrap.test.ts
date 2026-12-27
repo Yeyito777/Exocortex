@@ -9,6 +9,22 @@ function stripAnsi(s: string): string {
 }
 
 describe("markdown inline formatting across wraps", () => {
+  test("a one-column hard wrap keeps a wide glyph intact in prose and code", () => {
+    const text = "a 🦋🇵🇦中\u0301b";
+    const result = markdownWordWrap(text, 1, "\x1b[0m");
+    expect(result.lines).toEqual(["a", "🦋", "🇵🇦", "中\u0301", "b"]);
+    expect(result.join).toEqual(["", " ", "", "", ""]);
+    const code = markdownWordWrap("```\n🦋🇵🇦中\u0301b\n```", 3, "\x1b[0m");
+    expect(code.copy?.map(row => row?.text)).toEqual(result.lines.slice(1));
+  });
+
+  test("a narrow table cannot split an emoji into lone surrogates", () => {
+    const table = "| a | b |\n|---|---|\n| 🦋 | x |";
+    const result = markdownWordWrap(table, 9, "\x1b[0m");
+    expect(result.lines.join("\n")).toContain("🦋");
+    expect(result.lines.every(line => visibleLength(line) <= 9)).toBe(true);
+  });
+
   test("short ASCII list items skip measuring individual words before formatting", () => {
     const lines = Array.from({ length: 80 }, (_, i) => "- check **response " + i + "** now");
     const measure = spyOn(formatting, "stripMarkdown");

@@ -1,4 +1,4 @@
-import { formatMarkdownChunks, stripMarkdown, termWidth, sliceByWidth, visibleLength } from "./formatting";
+import { formatMarkdownChunks, stripMarkdown, termWidth, wrapLongWord, visibleLength } from "./formatting";
 import { renderInlineMath } from "./math";
 import { wrapLinkedParagraphs } from "./linkwrap";
 import type { LinkSpan } from "../links";
@@ -119,34 +119,6 @@ interface CellWrapResult {
   join: string[];
 }
 
-function takeChunkByWidth(text: string, width: number): [string, string] {
-  const [taken, rest] = sliceByWidth(text, width);
-  if (taken !== "") return [taken, rest];
-  return [text.slice(0, 1), text.slice(1)];
-}
-
-function seedLongWord(
-  word: string,
-  width: number,
-  firstJoin: string,
-): { pushedLines: string[]; pushedJoins: string[]; line: string; lineJoin: string } {
-  const pushedLines: string[] = [];
-  const pushedJoins: string[] = [];
-  let remaining = word;
-  let joinBefore = firstJoin;
-
-  for (;;) {
-    const [taken, rest] = takeChunkByWidth(remaining, width);
-    if (!rest) {
-      return { pushedLines, pushedJoins, line: taken, lineJoin: joinBefore };
-    }
-    pushedLines.push(taken);
-    pushedJoins.push(joinBefore);
-    remaining = rest;
-    joinBefore = "";
-  }
-}
-
 /**
  * Word-wrap cell content using markdown-aware visible width measurement.
  * Uses termWidth(stripMarkdown(line)) to decide breaks so that markdown
@@ -173,11 +145,7 @@ function wrapCellContent(text: string, width: number, naturalColumnWidth: number
       lineJoin = firstJoin;
       return;
     }
-    const seeded = seedLongWord(word, width, firstJoin);
-    result.push(...seeded.pushedLines);
-    joins.push(...seeded.pushedJoins);
-    line = seeded.line;
-    lineJoin = seeded.lineJoin;
+    ({ line, lineJoin } = wrapLongWord(word, width, firstJoin, result, joins));
   };
 
   for (const word of words) {
@@ -311,16 +279,20 @@ export function renderTableBlock(
       for (let ln = 0; ln < rowHeight; ln++) {
         const rowLinks: LinkSpan[] = [];
         let offset = 1;
+        let fits = true;
         const parts = colWidths.map((w, c) => {
           const cellLine = wrapped[c]?.lines[ln] || "";
           const renderedCellLine = formatted[c]?.[ln] || "";
           const visLen = bgRestore ? visibleLength(renderedCellLine) : termWidth(stripMarkdown(cellLine));
+          if (w === 1 && visLen > w) fits = false;
           const pad = " ".repeat(Math.max(0, w - visLen));
           for (const span of linked[c]?.links[ln] ?? []) rowLinks.push({ ...span, start: span.start + offset + 1, end: span.end + offset + 1 });
           const part = " " + renderedCellLine + pad + " ";
           if (hasLinks) offset += stripAnsi(part).length + 1;
           return part;
         });
+        // Fall back to prose if a single wide glyph cannot fit its column.
+        if (!fits) return null;
         links[result.length] = rowLinks;
         result.push("│" + parts.join("│") + "│");
       }

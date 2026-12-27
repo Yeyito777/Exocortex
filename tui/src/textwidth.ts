@@ -276,19 +276,15 @@ export function visibleLength(s: string): number {
 
 export function hardBreak(word: string, width: number, result: string[]): string {
   let start = 0;
-  for (;;) {
-    const [end] = sliceByWidthFrom(word, start, width);
-    if (end >= word.length) return word.slice(start);
-    if (end === start) {
-      const cp = word.codePointAt(start)!;
-      const next = start + (cp > 0xFFFF ? 2 : 1);
-      result.push(word.slice(start, next));
-      start = next;
-    } else {
-      result.push(word.slice(start, end));
-      start = end;
-    }
+  while (start < word.length) {
+    const [fit] = sliceByWidthFrom(word, start, width);
+    // Even a one-column wrap has to consume a whole wide glyph.
+    const end = fit > start ? fit : nextGrapheme(word, start)[1];
+    if (end >= word.length) break;
+    result.push(word.slice(start, end));
+    start = end;
   }
+  return word.slice(start);
 }
 
 export function truncateToWidth(text: string, maxCols: number): string {

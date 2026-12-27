@@ -1,8 +1,17 @@
 import { paintRefs, projectChats, type ChatRef, type ChatTitles } from "../chatrefs";
 import { hexToAnsiBg, theme } from "../theme";
 import { inlineLinkAt, type LinkSpan } from "../links";
+import { hardBreak } from "../textwidth";
 
 export { hardBreak, sliceByWidth, termWidth, visibleLength } from "../textwidth";
+
+/** Push complete rows directly, leaving the last chunk open for the next word. */
+export function wrapLongWord(word: string, width: number, firstJoin: string, lines: string[], joins: string[]) {
+  const before = lines.length;
+  const line = hardBreak(word, width, lines);
+  for (let i = before; i < lines.length; i++) joins.push(i === before ? firstJoin : "");
+  return { line, lineJoin: lines.length === before ? firstJoin : "" };
+}
 
 // Markdown-specific background not in the theme system
 const BG_CODE = hexToAnsiBg("#162030"); // subtle tint for inline code

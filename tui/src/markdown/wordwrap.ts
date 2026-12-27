@@ -1,6 +1,6 @@
 import type { ChatTitles } from "../chatrefs";
 import { theme } from "../theme";
-import { formatMarkdownChunks, stripMarkdown, termWidth, sliceByWidth, isHorizontalRule } from "./formatting";
+import { formatMarkdownChunks, stripMarkdown, termWidth, wrapLongWord, isHorizontalRule } from "./formatting";
 import { FENCE_OPEN_RE, isFenceClose, renderCodeBlockWrapped, stripFenceIndent, type StreamingFence } from "./codeblocks";
 import { isTableLine, renderTableBlock, type StreamingTable } from "./tables";
 import { DISPLAY_PLACEHOLDER, extractDisplayMath, mathFenceTex, renderDisplayMath, renderInlineMathLines, type ExtractedDisplayMath } from "./math";
@@ -47,34 +47,6 @@ function pushStandaloneLines(result: string[], cont: boolean[], join: string[], 
   cont.push(...lines.map(() => false));
   join.push(...lines.map(() => ""));
   copy.push(...lines.map(() => null));
-}
-
-function takeChunkByWidth(text: string, width: number): [string, string] {
-  const [taken, rest] = sliceByWidth(text, width);
-  if (taken !== "") return [taken, rest];
-  return [text.slice(0, 1), text.slice(1)];
-}
-
-function seedLongWord(
-  word: string,
-  width: number,
-  firstJoin: string,
-): { pushedLines: string[]; pushedJoins: string[]; line: string; lineJoin: string } {
-  const pushedLines: string[] = [];
-  const pushedJoins: string[] = [];
-  let remaining = word;
-  let joinBefore = firstJoin;
-
-  for (;;) {
-    const [taken, rest] = takeChunkByWidth(remaining, width);
-    if (!rest) {
-      return { pushedLines, pushedJoins, line: taken, lineJoin: joinBefore };
-    }
-    pushedLines.push(taken);
-    pushedJoins.push(joinBefore);
-    remaining = rest;
-    joinBefore = "";
-  }
 }
 
 /**
@@ -313,11 +285,7 @@ function wrapParagraphRaw(paragraph: string, width: number, bgRestore?: string):
       lineWidth = wordWidth;
       return;
     }
-    const seeded = seedLongWord(word, width, firstJoin);
-    wrapped.push(...seeded.pushedLines);
-    wrappedJoin.push(...seeded.pushedJoins);
-    line = seeded.line;
-    lineJoin = seeded.lineJoin;
+    ({ line, lineJoin } = wrapLongWord(word, width, firstJoin, wrapped, wrappedJoin));
     lineWidth = measureCached(line);
   };
 
