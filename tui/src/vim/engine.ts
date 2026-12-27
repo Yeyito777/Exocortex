@@ -16,11 +16,11 @@ import type {
 import { resetPending, hasPending, keyString } from "./types";
 import { lookupCommand, isPrefix } from "./keymap";
 import {
-  resolveMotion, reverseFindKind, firstNonBlank, wordEnd, wordEndBig, type FindKind,
+  resolveMotion, reverseFindKind, firstNonBlank, wordEnd, type FindKind,
 } from "./motions";
 import { resolveTextObject, isTextObjectKey } from "./textobjects";
 import { lineStartOf, lineEndOf, clampNormal, nextGraphemeEnd, previousGraphemeStart } from "./buffer";
-import { isBufferSpace, isPunct, isWordChar } from "../chars";
+import { wordRunEnd, wordSpaceAt } from "../wordboundaries";
 import * as ops from "./operators";
 import { applyFindMotion, handleVisualMode } from "./visual";
 
@@ -317,21 +317,13 @@ function executeMotion(
 
 // ── Operator + motion execution ────────────────────────────────────
 
-/** Character class for Vim's word motions: 0 blank, 1 punctuation, 2 word. */
-function wordClass(ch: string | undefined, big: boolean): number {
-  if (ch === undefined || isBufferSpace(ch)) return 0;
-  if (big) return 2;
-  return isWordChar(ch) ? 2 : isPunct(ch) ? 1 : 0;
-}
-
 /**
  * cw/cW on a non-blank — Vim changes to the end of the word, like ce/cE,
  * except the cursor's own word counts even when already on its last character.
  */
 function changeWordEnd(buffer: string, cursor: number, count: number, big: boolean): number {
-  const cls = wordClass(buffer[cursor], big);
-  let end = wordClass(buffer[cursor + 1], big) === cls ? (big ? wordEndBig : wordEnd)(buffer, cursor) : cursor;
-  for (let i = 1; i < count; i++) end = (big ? wordEndBig : wordEnd)(buffer, end);
+  let end = previousGraphemeStart(buffer, wordRunEnd(buffer, cursor, big));
+  for (let i = 1; i < count; i++) end = wordEnd(buffer, end, big);
   return end;
 }
 
@@ -354,7 +346,7 @@ function executeOperatorMotion(
   }
 
   const isWordForward = motionName === "word_forward" || motionName === "word_forward_big";
-  if (operator === "change" && isWordForward && cursor < buffer.length && !isBufferSpace(buffer[cursor])) {
+  if (operator === "change" && isWordForward && cursor < buffer.length && !wordSpaceAt(buffer, cursor)) {
     const end = changeWordEnd(buffer, cursor, count, motionName === "word_forward_big");
     return applyOperatorToRange(operator, buffer, cursor, nextGraphemeEnd(buffer, end));
   }
@@ -382,7 +374,8 @@ function executeOperatorMotion(
   // An operated w/W whose last word ends its line stops at that line's end
   // rather than eating the line break (dw on a line's last word).
   if (isWordForward && buffer.slice(from, target).includes("\n")) {
-    const le = lineEndOf(buffer, from);
+    const newline = lineEndOf(buffer, from);
+    const le = buffer[newline - 1] === "\r" ? newline - 1 : newline;
     if (le > from) target = le;
   }
 

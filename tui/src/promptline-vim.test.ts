@@ -315,6 +315,13 @@ describe("prompt linewise yank and put", () => {
     expect(await put("ab", 0, "yl3p")).toEqual({ buffer: "aaaab", cursor: 3 });
   });
 
+  test("yanking a word or visual word keeps all parts of the emoji", async () => {
+    for (const keys of ["yiwp", "viwyp"]) {
+      const glyph = "🏳️‍🌈";
+      expect((await put(glyph + "a", 0, keys)).buffer).toBe(glyph + glyph + "a");
+    }
+  });
+
   test("a trailing newline stripped by the clipboard still counts as linewise", () => {
     const state = prompt("abc", 0);
     keys(state, "yy");
@@ -416,6 +423,44 @@ describe("prompt insert-mode Home", () => {
 });
 
 describe("prompt word motions treat non-ASCII letters as word characters", () => {
+  for (const glyph of ["❤️", "🏳️‍🌈", "👨🏽‍⚕️", "🧑‍💻", "🇵🇦", "e\u0301", "é", "東", "שׁ"]) {
+    test("word motions and operators treat " + glyph + " as one character", () => {
+      const text = glyph + " next";
+      const next = glyph.length + 1;
+      expect(vim(text, 0, "w").cursor).toBe(next);
+      expect(vim(text, 0, "e").cursor).toBe(text.length - 1);
+      expect(vim(text, 0, "E").cursor).toBe(text.length - 1);
+      expect(vim(text, next, "b").cursor).toBe(0);
+      expect(vim(text, next, "db").buffer).toBe("next");
+      expect(vim(text, 0, "dw").buffer).toBe("next");
+      expect(vim(text, 0, "diw").buffer).toBe(" next");
+      expect(vim(text, 0, "cw").buffer).toBe(" next");
+      expect(vim(text, 0, "daw").buffer).toBe("next");
+    });
+  }
+
+  test("a variation selector stays with punctuation between words", () => {
+    const text = "東京❤️!מָחָר cafe\u0301";
+    expect(vim(text, 0, "2w").cursor).toBe(text.indexOf("מ"));
+    expect(vim(text, 2, "diw").buffer).toBe("東京מָחָר cafe\u0301");
+    expect(vim(text, 2, "cw").buffer).toBe("東京מָחָר cafe\u0301");
+    expect(vim(text, 2, "ved").buffer).toBe("東京מָחָר cafe\u0301");
+    expect(vim("❤️next", 2, "diw").buffer).toBe("❤️");
+    expect(vim(text, text.indexOf("מ"), "dw").buffer).toBe("東京❤️!cafe\u0301");
+    expect(vim(text, text.indexOf("!"), "diW").buffer).toBe(" cafe\u0301");
+    expect(vim("a𐐀b!", 0, "dw").buffer).toBe("!");
+  });
+
+  test("word edits preserve complete CRLF boundaries and marks attached to whitespace", () => {
+    const text = "café\r\n\r\n  שלום";
+    expect(vim(text, 0, "dw").buffer).toBe("\r\n\r\n  שלום");
+    expect(vim(text, 0, "w").cursor).toBe(6);
+    expect(vim(text, 6, "w").cursor).toBe(10);
+    expect(vim("A \u0301B", 0, "daw").buffer).toBe("B");
+    expect(vim("A \u0301B", 0, "dw").buffer).toBe("B");
+    expect(vim("A \u0301B", 1, "diw").buffer).toBe("AB");
+  });
+
   test("dw and diw take the whole accented word", () => {
     expect(vim("canción x", 0, "dw").buffer).toBe("x");
     expect(vim("canción x", 1, "diw").buffer).toBe(" x");

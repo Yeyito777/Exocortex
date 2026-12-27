@@ -11,107 +11,43 @@
  */
 
 import type { Range } from "./types";
-import { lineStartOf, lineEndOf } from "./buffer";
-import { isWordChar, isSpace as isWhitespace, isWORDChar } from "../chars";
+import { lineStartOf, lineEndOf, nextGraphemeEnd, previousGraphemeStart } from "./buffer";
+import { graphemeStartAtOrAfter } from "../graphemes";
+import { isSpace } from "../chars";
+import { wordRunEnd, wordRunStart } from "../wordboundaries";
 
-// ── Word objects (iw, aw) ──────────────────────────────────────────
+// ── Word objects (iw, aw, iW, aW) ─────────────────────────────────
 
 /** iw — inner word: the word under the cursor. */
-export function innerWord(buf: string, cursor: number): Range | null {
-  if (buf.length === 0) return null;
-  const pos = Math.min(cursor, buf.length - 1);
-  const ch = buf[pos];
-
-  let start: number, end: number;
-
-  if (isWordChar(ch)) {
-    start = pos;
-    while (start > 0 && isWordChar(buf[start - 1])) start--;
-    end = pos;
-    while (end < buf.length - 1 && isWordChar(buf[end + 1])) end++;
-    return { start, end: end + 1 };
-  }
-
-  if (isWhitespace(ch)) {
-    start = pos;
-    while (start > 0 && isWhitespace(buf[start - 1])) start--;
-    end = pos;
-    while (end < buf.length - 1 && isWhitespace(buf[end + 1])) end++;
-    return { start, end: end + 1 };
-  }
-
-  // Punctuation / symbols
-  start = pos;
-  while (start > 0 && !isWordChar(buf[start - 1]) && !isWhitespace(buf[start - 1]) && buf[start - 1] !== "\n") start--;
-  end = pos;
-  while (end < buf.length - 1 && !isWordChar(buf[end + 1]) && !isWhitespace(buf[end + 1]) && buf[end + 1] !== "\n") end++;
-  return { start, end: end + 1 };
+export function innerWord(buf: string, cursor: number, big = false): Range | null {
+  if (!buf.length) return null;
+  const pos = graphemeStartAtOrAfter(buf, Math.min(cursor, buf.length - 1));
+  return { start: wordRunStart(buf, pos, big), end: wordRunEnd(buf, pos, big) };
 }
 
-/** aw — a word: word + trailing whitespace (or leading if at end). */
-export function aWord(buf: string, cursor: number): Range | null {
-  const inner = innerWord(buf, cursor);
+/** aw — include trailing blanks if available, otherwise leading blanks. */
+export function aWord(buf: string, cursor: number, big = false): Range | null {
+  const inner = innerWord(buf, cursor, big);
   if (!inner) return null;
-
   let { start, end } = inner;
-
-  // Try to include trailing whitespace
-  if (end < buf.length && isWhitespace(buf[end])) {
-    while (end < buf.length && isWhitespace(buf[end])) end++;
-    return { start, end };
+  if (end < buf.length && isSpace(buf[end])) {
+    while (end < buf.length && isSpace(buf[end])) end = nextGraphemeEnd(buf, end);
+  } else {
+    while (start > 0) {
+      const prev = previousGraphemeStart(buf, start);
+      if (!isSpace(buf[prev])) break;
+      start = prev;
+    }
   }
-
-  // No trailing — include leading whitespace
-  if (start > 0 && isWhitespace(buf[start - 1])) {
-    while (start > 0 && isWhitespace(buf[start - 1])) start--;
-    return { start, end };
-  }
-
   return { start, end };
 }
 
-// ── WORD objects (iW, aW) ──────────────────────────────────────────
-
-/** iW — inner WORD: contiguous non-whitespace. */
 export function innerWORD(buf: string, cursor: number): Range | null {
-  if (buf.length === 0) return null;
-  const pos = Math.min(cursor, buf.length - 1);
-  const ch = buf[pos];
-
-  if (!isWORDChar(ch)) {
-    // On whitespace — select whitespace run
-    let start = pos;
-    while (start > 0 && !isWORDChar(buf[start - 1])) start--;
-    let end = pos;
-    while (end < buf.length - 1 && !isWORDChar(buf[end + 1])) end++;
-    return { start, end: end + 1 };
-  }
-
-  let start = pos;
-  while (start > 0 && isWORDChar(buf[start - 1])) start--;
-  let end = pos;
-  while (end < buf.length - 1 && isWORDChar(buf[end + 1])) end++;
-  return { start, end: end + 1 };
+  return innerWord(buf, cursor, true);
 }
 
-/** aW — a WORD: WORD + trailing whitespace (or leading if at end). */
 export function aWORD(buf: string, cursor: number): Range | null {
-  const inner = innerWORD(buf, cursor);
-  if (!inner) return null;
-
-  let { start, end } = inner;
-
-  if (end < buf.length && isWhitespace(buf[end])) {
-    while (end < buf.length && isWhitespace(buf[end])) end++;
-    return { start, end };
-  }
-
-  if (start > 0 && isWhitespace(buf[start - 1])) {
-    while (start > 0 && isWhitespace(buf[start - 1])) start--;
-    return { start, end };
-  }
-
-  return { start, end };
+  return aWord(buf, cursor, true);
 }
 
 // ── Quote objects (i", a", i', a', i`, a`) ────────────────────────

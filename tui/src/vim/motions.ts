@@ -6,7 +6,7 @@
  */
 
 import { lineStartOf, lineEndOf, nextGraphemeEnd, previousGraphemeStart } from "./buffer";
-import { isWordChar, isBufferSpace as isSpace, isPunct } from "../chars";
+import { lineBreakAt, wordRunEnd, wordRunStart, wordSpaceAt } from "../wordboundaries";
 
 // ── Character motions ──────────────────────────────────────────────
 
@@ -34,110 +34,46 @@ export function charRight(buffer: string, pos: number): number {
 
 /** True when `pos` is on an empty line, where Vim's w/W/b/B stop. */
 function isEmptyLineAt(buffer: string, pos: number): boolean {
-  return (pos === 0 || buffer[pos - 1] === "\n") && (pos === buffer.length || buffer[pos] === "\n");
+  return (pos === 0 || buffer[pos - 1] === "\n") && (pos === buffer.length || lineBreakAt(buffer, pos));
 }
 
-/** w — move to start of next word. */
-export function wordForward(buffer: string, pos: number): number {
-  const len = buffer.length;
-  if (pos >= len) return pos;
-  let i = pos;
-
-  // Skip current word or punctuation block
-  if (isWordChar(buffer[i])) {
-    while (i < len && isWordChar(buffer[i])) i++;
-  } else if (isPunct(buffer[i])) {
-    while (i < len && isPunct(buffer[i])) i++;
-  } else {
-    i++;
-  }
-
-  // Skip whitespace, stopping at an empty line
-  while (i < len && isSpace(buffer[i]) && !isEmptyLineAt(buffer, i)) i++;
-
+/** w/W — move to the start of the next word or whitespace-delimited WORD. */
+export function wordForward(buffer: string, pos: number, big = false): number {
+  if (pos >= buffer.length) return pos;
+  let i = wordSpaceAt(buffer, pos)
+    ? (big ? pos : nextGraphemeEnd(buffer, pos))
+    : wordRunEnd(buffer, pos, big);
+  while (i < buffer.length && wordSpaceAt(buffer, i) && !isEmptyLineAt(buffer, i)) i = nextGraphemeEnd(buffer, i);
   return i;
 }
 
-/** b — move to start of previous word. */
-export function wordBackward(buffer: string, pos: number): number {
+/** b/B — move to the start of the previous word. */
+export function wordBackward(buffer: string, pos: number, big = false): number {
   if (pos <= 0) return 0;
-  let i = pos - 1;
-
-  // Skip whitespace backwards, stopping at an empty line
-  while (i > 0 && isSpace(buffer[i]) && !isEmptyLineAt(buffer, i)) i--;
-
-  // Skip current word or punctuation block backwards
-  if (i >= 0 && isWordChar(buffer[i])) {
-    while (i > 0 && isWordChar(buffer[i - 1])) i--;
-  } else if (i >= 0 && isPunct(buffer[i])) {
-    while (i > 0 && isPunct(buffer[i - 1])) i--;
-  }
-
-  return Math.max(0, i);
+  let i = previousGraphemeStart(buffer, pos);
+  while (i > 0 && wordSpaceAt(buffer, i) && !isEmptyLineAt(buffer, i)) i = previousGraphemeStart(buffer, i);
+  return wordSpaceAt(buffer, i) ? i : wordRunStart(buffer, i, big);
 }
 
-/** e — move to end of current/next word. */
-export function wordEnd(buffer: string, pos: number): number {
-  const len = buffer.length;
-  if (pos >= len - 1) return Math.max(0, len - 1);
-  let i = pos + 1;
-
-  // Skip whitespace
-  while (i < len && isSpace(buffer[i])) i++;
-
-  // Skip word or punctuation block
-  if (i < len && isWordChar(buffer[i])) {
-    while (i < len - 1 && isWordChar(buffer[i + 1])) i++;
-  } else if (i < len && isPunct(buffer[i])) {
-    while (i < len - 1 && isPunct(buffer[i + 1])) i++;
-  }
-
-  return i;
+/** e/E — move to the last grapheme of this word, or of the next one if already there. */
+export function wordEnd(buffer: string, pos: number, big = false): number {
+  let i = nextGraphemeEnd(buffer, pos);
+  if (i >= buffer.length) return previousGraphemeStart(buffer, buffer.length);
+  while (i < buffer.length && wordSpaceAt(buffer, i)) i = nextGraphemeEnd(buffer, i);
+  if (i >= buffer.length) return i;
+  return previousGraphemeStart(buffer, wordRunEnd(buffer, i, big));
 }
 
-// ── WORD motions (whitespace-delimited) ────────────────────────────
-
-/** W — move to start of next WORD. */
 export function wordForwardBig(buffer: string, pos: number): number {
-  const len = buffer.length;
-  let i = pos;
-
-  // Skip current non-whitespace
-  while (i < len && !isSpace(buffer[i])) i++;
-
-  // Skip whitespace, stopping at an empty line
-  while (i < len && isSpace(buffer[i]) && !isEmptyLineAt(buffer, i)) i++;
-
-  return i;
+  return wordForward(buffer, pos, true);
 }
 
-/** B — move to start of previous WORD. */
 export function wordBackwardBig(buffer: string, pos: number): number {
-  if (pos <= 0) return 0;
-  let i = pos - 1;
-
-  // Skip whitespace backwards, stopping at an empty line
-  while (i > 0 && isSpace(buffer[i]) && !isEmptyLineAt(buffer, i)) i--;
-
-  // Skip non-whitespace backwards
-  while (i > 0 && !isSpace(buffer[i - 1])) i--;
-
-  return Math.max(0, i);
+  return wordBackward(buffer, pos, true);
 }
 
-/** E — move to end of current/next WORD. */
 export function wordEndBig(buffer: string, pos: number): number {
-  const len = buffer.length;
-  if (pos >= len - 1) return Math.max(0, len - 1);
-  let i = pos + 1;
-
-  // Skip whitespace
-  while (i < len && isSpace(buffer[i])) i++;
-
-  // Skip non-whitespace
-  while (i < len - 1 && !isSpace(buffer[i + 1])) i++;
-
-  return i;
+  return wordEnd(buffer, pos, true);
 }
 
 // ── Line motions ───────────────────────────────────────────────────
