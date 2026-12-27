@@ -14,6 +14,7 @@ import {
   getViewStartFor,
 } from "./chatscroll";
 import { stripAnsi } from "./historycursor";
+import { handleSearchBarKey, openSearchBar } from "./search";
 import { createInitialState } from "./state";
 import type { RenderState } from "./state";
 
@@ -122,6 +123,54 @@ describe("resize scroll preservation", () => {
     preserveViewportAcrossResize(state, 44, 16);
 
     expect(state.scrollOffset).toBe(0);
+  });
+});
+
+describe("history changing during a search", () => {
+  function searchForNextLabel() {
+    const state = buildWrappedState(80, 20);
+    state.sidebar.open = false;
+    state.panelFocus = "chat";
+    state.chatFocus = "history";
+    state.vim.mode = "normal";
+    captureRender(state);
+    state.historyCursor = { row: firstRowForLabel(state.historyLines, "L14"), col: 6 };
+    state.scrollOffset = getScrollOffsetForViewStart(state.layout.totalLines, state.layout.messageAreaHeight,
+      firstRowForLabel(state.historyLines, "L10"));
+    openSearchBar(state, "forward");
+    handleSearchBarKey(state, { type: "paste", text: "L1" });
+    captureRender(state);
+    expect(lineLabel(state.historyLines[state.historyCursor.row])).toBe("L15");
+    return state;
+  }
+
+  test("Enter starts at the original message after older history arrives", () => {
+    const state = searchForNextLabel();
+    preserveViewportAcrossHistoryPrepend(state, () => {
+      state.messages = [{ role: "user", text: "older text", metadata: null }, ...state.messages];
+    });
+    handleSearchBarKey(state, { type: "enter" });
+    expect(lineLabel(state.historyLines[state.historyCursor.row])).toBe("L15");
+  });
+
+  test.each(["resize", "sidebar", "append", "stream update"])("Escape restores the original message and viewport after %s", change => {
+    const state = searchForNextLabel();
+    if (change === "resize") preserveViewportAcrossResize(state, 40, 17);
+    else if (change === "sidebar") toggleSidebarPreservingViewport(state);
+    else {
+      const append = () => {
+        state.messages = [...state.messages, { role: "user", text: "newer text", metadata: null }];
+      };
+      if (change === "append") preserveViewportAcrossHistoryMutation(state, append);
+      else {
+        append();
+        captureRender(state);
+      }
+    }
+    handleSearchBarKey(state, { type: "escape" });
+    captureRender(state);
+    expect(lineLabel(state.historyLines[state.historyCursor.row])).toBe("L14");
+    expect(lineLabel(state.historyLines[getViewStart(state)])).toBe("L10");
   });
 });
 

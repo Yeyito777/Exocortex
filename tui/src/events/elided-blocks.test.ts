@@ -328,7 +328,7 @@ describe("elided history blocks", () => {
     const { daemon, requests } = fakeDaemon();
     state.search = {
       barOpen: false, barMode: "search", direction: "backward", query: "needle-1", barInput: "", barCursorPos: 0,
-      highlightsVisible: false, savedScrollOffset: 0, savedHistoryCursor: { row: 0, col: 0 }, originChatFocus: "prompt",
+      highlightsVisible: false, savedScrollOffset: 0, savedViewportHeight: 0, savedHistoryCursor: { row: 0, col: 0 }, originChatFocus: "prompt",
     };
     expect(jumpToSearchMatch(state, "backward")).toBe(true);
     expect(state.searchAfterElidedLoad?.direction).toBe("backward");

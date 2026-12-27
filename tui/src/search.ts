@@ -134,6 +134,7 @@ function buildBarState(
     barCursorPos: 0,
     highlightsVisible: state.search?.highlightsVisible ?? false,
     savedScrollOffset: surface.scrollOffset,
+    savedViewportHeight: surface.viewportHeight,
     savedHistoryCursor: { ...surface.cursor },
     originChatFocus: state.chatFocus,
   };

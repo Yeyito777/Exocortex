@@ -196,6 +196,7 @@ export interface SearchState {
   barCursorPos: number;
   highlightsVisible: boolean;
   savedScrollOffset: number;
+  savedViewportHeight: number;
   savedHistoryCursor: HistoryCursor;
   originChatFocus: ChatFocus;
 }

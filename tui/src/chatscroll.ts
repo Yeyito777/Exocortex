@@ -263,6 +263,29 @@ export function historyWithTurnWork(state: RenderState): RenderedHistory {
   }
 }
 
+/** The search preview moves the live cursor. Escape and Enter both still
+ * need the original row and scroll position, even if a page arrives meanwhile. */
+function remapSearchOrigin(
+  state: RenderState,
+  before: RenderedHistory,
+  after: RenderedHistory,
+  mapRow: (row: number) => number,
+  resizedHeight?: number,
+): void {
+  const search = state.search;
+  if (!search?.barOpen || search.originChatFocus === "btw") return;
+  search.savedHistoryCursor.row = mapRow(search.savedHistoryCursor.row);
+  // The viewport we are restoring has no search bar.
+  const oldHeight = search.savedViewportHeight;
+  if (resizedHeight !== undefined) search.savedViewportHeight = resizedHeight + 1;
+  if (search.savedScrollOffset === 0) return;
+  const top = getViewStartFor(before.lines.length, oldHeight, search.savedScrollOffset);
+  const first = firstMovableHistoryRowInViewport(top, before, oldHeight);
+  search.savedScrollOffset = getScrollOffsetForViewStart(
+    after.lines.length, search.savedViewportHeight, mapRow(first) - (first - top),
+  );
+}
+
 export function preserveViewportAcrossResize(state: RenderState, nextCols: number, nextRows: number): void {
   markRelayout(state);
   const oldMessageAreaHeight = state.layout.messageAreaHeight;
@@ -281,6 +304,9 @@ export function preserveViewportAcrossResize(state: RenderState, nextCols: numbe
   const newRender = buildMessageLines(state, newChatW);
   const newAnchorIndex = buildAnchorIndex(newRender.lineAnchors);
   const newLineIndex = buildRenderedLineIndex(newRender.lines);
+  remapSearchOrigin(state, oldRender, newRender, row =>
+    remapRenderedRow(row, oldRender.lines, oldRender.lineAnchors, newRender.lines, newAnchorIndex, newLineIndex),
+    newMessageAreaHeight);
 
   if (state.scrollOffset > 0) {
     const oldViewStart = getViewStartFor(oldRender.lines.length, oldMessageAreaHeight, state.scrollOffset);
@@ -347,6 +373,9 @@ export function toggleSidebarPreservingViewport(state: RenderState): void {
   const newRender = buildMessageLines(state, newChatW);
   const newAnchorIndex = buildAnchorIndex(newRender.lineAnchors);
   const newLineIndex = buildRenderedLineIndex(newRender.lines);
+  remapSearchOrigin(state, oldRender, newRender, row =>
+    remapRenderedRow(row, oldRender.lines, oldRender.lineAnchors, newRender.lines, newAnchorIndex, newLineIndex),
+    newMessageAreaHeight);
 
   if (state.scrollOffset > 0) {
     const newViewStart = remapRenderedRow(
@@ -472,6 +501,8 @@ function preserveViewportAcrossHistoryMutationFromRow(
   const newRender = buildMessageLines(state, chatW);
   const newAnchorIndex = buildAnchorIndex(newRender.lineAnchors);
   const newLineIndex = buildRenderedLineIndex(newRender.lines);
+  remapSearchOrigin(state, oldRender, newRender, row =>
+    remapRenderedRow(row, oldRender.lines, oldRender.lineAnchors, newRender.lines, newAnchorIndex, newLineIndex, sameObjects));
 
   if (anchorOnCursor) {
     const newCursorRow = remapRenderedRow(oldCursorRow, oldRender.lines, oldRender.lineAnchors, newRender.lines, newAnchorIndex, newLineIndex, sameObjects);

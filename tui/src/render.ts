@@ -1655,6 +1655,9 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   // offset already points to the requested row, even on the first wheel tick.
   if (!scrolledSuffix || hasDeferredHistoryRenderWork(state)) {
     state.scrollOffset = pinBottomRelativeScrollOffset(state.scrollOffset, prevTotal, totalLines);
+    if (state.search?.barOpen && state.search.originChatFocus !== "btw") {
+      state.search.savedScrollOffset = pinBottomRelativeScrollOffset(state.search.savedScrollOffset, prevTotal, totalLines);
+    }
   }
   const scrollPinDelta = state.scrollOffset - unpinnedScrollOffset;
 
