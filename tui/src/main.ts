@@ -48,6 +48,7 @@ import { continuesPromptEdit, handleFocusedKey, toggleSidebar, type KeyResult } 
 import { resolveAction } from "./keybinds";
 import { modelLadderFrameDelay, pressModelLadder } from "./modelladder";
 import { handleModifierEvent, handleMouseEvent, isInsideResourcesBlock, refreshMouseCursor, trackMouseCursor } from "./mouse";
+import { queueContentHash } from "@exocortex/shared/history-delta";
 import { clearPrompt, replacePrompt } from "./promptstate";
 import { PromptDraftStore } from "./promptdrafts";
 import { MACRO_COMMAND, MACRO_ERROR_DELAY_MS, tryCommand } from "./commands";
@@ -256,6 +257,28 @@ let pendingNewConversationConvId: string | null = null;
 type DeferredEditResend = { convId: string; message: UserMessage; startedAt: number };
 const pendingEdits = new Map<string, PendingEditMessageUnwind & { resend?: DeferredEditResend }>();
 const currentEdit = () => state.convId ? pendingEdits.get(state.convId) : undefined;
+// Ctrl-W puts the queue entry in the prompt immediately. An Enter typed
+// before the reply must not race the delivery it is trying to replace.
+function promptSnapshot() {
+  const { inputBuffer, cursorPos, pendingImages, replyTarget } = state;
+  return { inputBuffer, cursorPos, pendingImages: pendingImages.slice(), replyTarget };
+}
+type PromptSnapshot = ReturnType<typeof promptSnapshot>;
+function stillInPrompt(prompt: PromptSnapshot): boolean {
+  return state.inputBuffer === prompt.inputBuffer && state.replyTarget === prompt.replyTarget
+    && state.pendingImages.length === prompt.pendingImages.length
+    && state.pendingImages.every((image, i) => image === prompt.pendingImages[i]);
+}
+interface Pullback {
+  convId: string | null;
+  queueId: string;
+  before: PromptSnapshot;
+  recalled: PromptSnapshot;
+  disconnected?: true;
+  submit?: { generation: number; prompt: PromptSnapshot };
+}
+const pullbacks = new Map<string, Pullback>();
+const currentPullback = () => pullbacks.values().find(p => p.convId === state.convId);
 let instructionsPrefetchTimer: ReturnType<typeof setTimeout> | null = null;
 let instructionsPrefetchFor = "";
 // Local-only user-message echoes whose audio jobs are still transcribing. They
@@ -719,6 +742,7 @@ function resetForDaemonRouteSwitch(newRouteKey: string): void {
   state.pendingReads.clear();
   for (const pending of pendingEdits.values()) restoreDeferredEditResend(pending.resend, "Daemon changed");
   pendingEdits.clear();
+  pullbacks.clear();
   reconnectNavigationTarget = null;
   pendingStartingState = null;
   startingConversationLoad = null;
@@ -942,6 +966,26 @@ function onDaemonEvent(event: Event): void {
     state.sshConnecting = null;
   }
   if (flushAfterEvent) flushDeferredEditResend(flushAfterEvent);
+  if ((event.type === "ack" || event.type === "error") && event.reqId) {
+    const recall = pullbacks.get(event.reqId);
+    if (recall) {
+      pullbacks.delete(event.reqId);
+      state.pendingQueueRemovalIds.delete(recall.queueId);
+      if (state.convId === recall.convId) {
+        if (event.type === "error") {
+          // After a lost reply the original pull may have worked. Never
+          // erase that text, or a correction typed before a refusal.
+          if (!recall.disconnected && stillInPrompt(recall.recalled)) {
+            replacePrompt(state, recall.before.inputBuffer);
+            Object.assign(state, recall.before);
+          }
+        } else if (recall.submit && inputGeneration === recall.submit.generation && stillInPrompt(recall.submit.prompt)) {
+          if (event.removedQueueId === recall.queueId) handleSubmit();
+          else pushSystemMessage(state, "Queue removal unconfirmed. The draft was not sent.", theme.warning);
+        }
+      }
+    }
+  }
   maybePrewarmOpenAI();
   let paintFirstText = false;
   if (event.type === "text_chunk" && event.convId === state.convId) {
@@ -1391,6 +1435,12 @@ function handleSubmit(): void {
   const hasImages = state.pendingImages.length > 0;
 
   if (!text && !hasImages) return;
+
+  const recall = currentPullback();
+  if (recall) {
+    recall.submit = { generation: inputGeneration, prompt: promptSnapshot() };
+    return;
+  }
 
   // /macro's text (its "= text" part may hold slash words and several lines)
   // must reach it verbatim, before shorthand or inline-command parsing.
@@ -2107,6 +2157,12 @@ function confirmSelectedEditMessage(): void {
     pushSystemMessage(state, "Finishing conversation rewind; submit again in a moment.", theme.warning);
     return;
   }
+  if (currentPullback()) {
+    cancelEditMessage(state);
+    pushSystemMessage(state, "Queue removal pending.", theme.warning);
+    return;
+  }
+  const before = selected?.queuedMessage?.id ? promptSnapshot() : null;
   const er = confirmEditMessage(state);
   if (er.action === "stale_queue") {
     pushSystemMessage(state, "That message changed or left the queue. Your draft is unchanged.", theme.warning);
@@ -2114,9 +2170,11 @@ function confirmSelectedEditMessage(): void {
     pushSystemMessage(state, "That message changed or is still sending. Your draft is unchanged.", theme.warning);
   } else if (er.action === "edit_queued") {
     removeQueuedMessageByReference(state, er.queuedMessage);
-    if (er.queuedMessage.id) {
-      state.pendingQueueRemovalIds.add(er.queuedMessage.id);
-      daemon.unqueueMessage(er.queuedMessage.id);
+    if (er.queuedMessage.id && before) {
+      const queueId = er.queuedMessage.id;
+      state.pendingQueueRemovalIds.add(queueId);
+      const reqId = daemon.unqueueMessage(queueId, queueContentHash(er.queuedMessage));
+      pullbacks.set(reqId, { convId: state.convId, queueId, before, recalled: promptSnapshot() });
     }
   } else if (er.action === "edit_sent" && state.convId) {
     const convId = state.convId;
@@ -2655,6 +2713,7 @@ async function reconnectToDaemon(): Promise<void> {
 
 function handleDaemonConnectionLost(shutdownMode: DaemonShutdownMode | null): void {
   state.daemonLinkDown = true;
+  for (const recall of pullbacks.values()) recall.disconnected = true;
   state.pendingReads.clear();
   remoteFileLinks?.cancel();
   // The daemon's senders went with the connection.

@@ -455,6 +455,20 @@ describe("DaemonClient commands", () => {
     expect(internal.unresolvedQueueCommands.size).toBe(0);
   });
 
+  test("a pullback needs its own ack even when an enqueue replay settled the same id", () => {
+    const client = new DaemonClient(() => {});
+    const wire = client as any;
+    wire.socket = { write: () => {} };
+    wire._connected = true;
+    const reqId = client.unqueueMessage("recall", "content");
+    const replay = () => wire.flushPendingCommands();
+    const reply = (event: unknown) => wire.onData(Buffer.from(JSON.stringify(event) + "\n"));
+    reply({ type: "queue_updated", messages: [], settledQueueIds: ["recall"] });
+    expect(replay()).toEqual([{ type: "unqueue_message", reqId, queueId: "recall", requirePresent: true, expectedContent: "content" }]);
+    reply({ type: "ack", reqId });
+    expect(replay()).toEqual([]);
+  });
+
   test("preserves queue and ordinary command issuance order while replaying", () => {
     const client = new DaemonClient(() => {});
     const internal = client as any;

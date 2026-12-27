@@ -1259,8 +1259,11 @@ export class DaemonClient {
     });
   }
 
-  unqueueMessage(queueId: string): void {
-    this.send({ type: "unqueue_message", reqId: unqueueRequestId(queueId), queueId });
+  unqueueMessage(queueId: string, expectedContent?: string): string {
+    const reqId = unqueueRequestId(queueId);
+    this.send({ type: "unqueue_message", reqId, queueId,
+      ...(expectedContent !== undefined ? { requirePresent: true, expectedContent } : {}) });
+    return reqId;
   }
 
   updateQueuedMessage(queueId: string, text: string, timing: QueueTiming, images?: ImageAttachment[]): void {
@@ -1743,10 +1746,12 @@ export class DaemonClient {
   }
 
   private settleQueueCommands(event: Event): void {
-    if (event.type === "error" && event.reqId) {
-      // A rejected queue mutation is final; replaying it would fail again.
-      for (const [key, pending] of this.unresolvedQueueCommands) {
-        if (pending.command.reqId === event.reqId) this.unresolvedQueueCommands.delete(key);
+    if ((event.type === "error" || event.type === "ack") && event.reqId) {
+      // Only a direct reply settles a strict pullback. An earlier enqueue
+      // can settle the same id after delivery, without a successful removal.
+      for (const [key, { command }] of this.unresolvedQueueCommands) {
+        if (command.reqId === event.reqId && (event.type === "error"
+            || (command.type === "unqueue_message" && command.requirePresent))) this.unresolvedQueueCommands.delete(key);
       }
       return;
     }
@@ -1759,7 +1764,7 @@ export class DaemonClient {
       if (!queueId) continue;
       if (command.type === "queue_message") {
         if (canonicalIds.has(queueId) || settledIds.has(queueId)) this.unresolvedQueueCommands.delete(key);
-      } else if (settledIds.has(queueId) && !canonicalIds.has(queueId)) {
+      } else if (!command.requirePresent && settledIds.has(queueId) && !canonicalIds.has(queueId)) {
         // An idempotent enqueue response can settle the same id while the entry
         // remains canonical. Only absence plus the targeted settlement proves
         // that an unqueue was applied.
