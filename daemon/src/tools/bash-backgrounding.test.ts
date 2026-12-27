@@ -7,6 +7,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs
 import { dirname, join } from "path";
 import { tmpdir } from "os";
 import { bash, executeBashBackgroundable, intentionalBackgroundTaskStopPidsForTest, setIsolatedBashRunnerPathForTest } from "./bash";
+import { gate } from "./bash-test-helpers";
 import * as shellRunner from "./shell-runner";
 import type { ActiveToolBackgrounder, BackgroundTaskCompletion } from "./types";
 import * as taskState from "../background-task-state";
@@ -18,21 +19,6 @@ const isWindows = process.platform === "win32";
 
 function platformCommand(posix: string, windows: string): string {
   return isWindows ? windows : posix;
-}
-
-/**
- * A shell wait that ends once release() runs, so a command cannot finish
- * before the test acts on it. It gives up after ~30 s if a failed test never releases it.
- */
-function gate(): { wait: string; path: string; release: () => void; cleanup: () => void } {
-  const dir = mkdtempSync(join(tmpdir(), "exo-bash-gate-"));
-  const path = join(dir, "open");
-  return {
-    path,
-    wait: `i=0; until [ -e '${path}' ] || [ $i -ge 3000 ]; do sleep 0.01; i=$((i + 1)); done`,
-    release: () => writeFileSync(path, ""),
-    cleanup: () => rmSync(dir, { recursive: true, force: true }),
-  };
 }
 
 async function waitUntil(done: () => boolean, timeoutMs = 3_000): Promise<void> {

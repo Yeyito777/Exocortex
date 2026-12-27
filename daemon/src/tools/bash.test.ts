@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, rmSync } from "fs";
+import { readFileSync, rmSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import { runtimeDir } from "@exocortex/shared/paths";
 import { spawn } from "child_process";
 import { bash, executeBashBackgroundable, spillAndPreview } from "./bash";
+import { gate } from "./bash-test-helpers";
 import { setLoadedExternalToolsForTest } from "../external-tools";
 import type { LoadedTool } from "../external-tools-types";
 
@@ -106,17 +107,27 @@ describe("bash timeouts with escaped descendants", () => {
 });
 
 describe("backgrounded bash output", () => {
-  async function capture(command: string, input: Record<string, unknown> = { background: true }) {
-    const result = await executeBashBackgroundable({ command, ...input }, undefined, 60_000, { cwd: tmpdir() });
-    const path = /Output is being written to: (\S+)/.exec(result.output)?.[1];
-    expect(path).toBeDefined();
-    let text = "";
-    for (let i = 0; i < 6_000 && !text.includes("[process "); i++) {
-      await Bun.sleep(10);
-      text = existsSync(path!) ? readFileSync(path!, "utf8") : "";
+  async function capture(command: string, timeoutSeconds?: number) {
+    // Start writing after the runner has switched to the background output cap.
+    // A slow parent must not cost the command its early output.
+    const held = timeoutSeconds === undefined ? gate() : null;
+    const done = Promise.withResolvers<void>();
+    try {
+      const result = await executeBashBackgroundable({
+        command: held ? `${held.wait}; ${command}` : command, background: true, timeout_seconds: timeoutSeconds,
+      }, undefined, 60_000, { cwd: tmpdir(), onBackgroundTaskComplete: () => done.resolve() });
+      const path = /Output is being written to: (\S+)/.exec(result.output)?.[1];
+      expect(path).toBeDefined();
+      held?.release();
+      // The runner signals completion after closing its output. Polling by
+      // re-reading the growing file copied hundreds of MiB per run.
+      await done.promise;
+      const text = readFileSync(path!, "utf8");
+      rmSync(path!, { force: true });
+      return { path: path!, text };
+    } finally {
+      held?.cleanup();
     }
-    rmSync(path!, { force: true });
-    return { path: path!, text };
   }
 
   test.skipIf(isWindows)("is captured on disk, keeps the newest output past 64 MiB, and the process runs on", async () => {
@@ -124,7 +135,7 @@ describe("backgrounded bash output", () => {
     const { path, text } = await capture("seq 1 14000000; echo still-running");
     // Under the runtime directory (on disk in production; tests root it in a temp dir).
     expect(path.startsWith(join(runtimeDir(), "tool-output"))).toBe(true);
-    const lines = text.split("\n");
+    const lines = text.split("\n", 3);
     expect(lines[0]).toBe("[earlier output dropped: kept the last 32 MiB; the process keeps running]");
     // The kept part starts on a whole line and runs, in order, to the newest output.
     const first = Number(lines[1]);
@@ -136,14 +147,14 @@ describe("backgrounded bash output", () => {
   }, 120_000);
 
   test.skipIf(isWindows)("output a backgrounded command writes under the cap is kept whole", async () => {
-    const { text } = await capture("sleep 0.5; seq 1 1000");
+    const { text } = await capture("seq 1 1000");
     expect(text.startsWith("1\n2\n")).toBe(true);
     expect(text).toContain("\n1000\n");
     expect(text).not.toContain("earlier output dropped");
   }, 60_000);
 
   test.skipIf(isWindows)("a command killed by its timeout does not end with a success line", async () => {
-    const { text } = await capture("echo working; sleep 60", { background: true, timeout_seconds: 1 });
+    const { text } = await capture("echo working; sleep 60", 1);
     expect(text).toBe("working\n\n[process terminated by signal SIGTERM]\n");
   }, 60_000);
 
