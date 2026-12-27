@@ -485,6 +485,28 @@ describe("elided history blocks", () => {
     expect(msg.blocks).toEqual(fullBlocks(3));
   });
 
+  test("Ctrl+I fills the bottom screen of short runs in one newest-first request", () => {
+    const state = foldedState();
+    state.messages = Array.from({ length: 20 }, (_, turn) => [
+      { role: "user" as const, text: "Prompt " + turn, metadata: null },
+      { role: "assistant" as const, blocks: [
+        { type: "thinking" as const, text: "", elided: { entry: 2 * turn + 1, block: 0, end: 3, tool: true } },
+        { type: "text" as const, text: "Done." },
+      ], metadata: null },
+    ]).flat();
+    layOut(state);
+    const { daemon, requests, limits } = fakeDaemon();
+    handleFocusedKey({ type: "ctrl-i" }, state);
+    requestElidedBlocksIfNeeded(state, daemon);
+    const asked = requests[0]!;
+    expect(asked[0]).toEqual({ entry: 39, start: 2, end: 3 });
+    expect(asked[3]).toEqual({ entry: 37, start: 2, end: 3 });
+    expect(asked.length).toBeLessThanOrEqual(2 * state.rows);
+    expect(limits[0]).toBeLessThanOrEqual(128 * 1024);
+    answer(state, daemon, "blocks-1", asked, { rounds: 1 });
+    expect(state.showTurnWork).toBe(true);
+  });
+
   test("Ctrl+I at the bottom of Chat asks for the end of a long run first, and shows a screen of it at once", () => {
     const state = foldedState(400), stored = fullBlocks(400);
     const run = { type: "thinking" as const, text: "", elided: { entry: ENTRY, block: 0, end: 1200, tool: true } };

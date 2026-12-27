@@ -322,17 +322,19 @@ function walkBottomScreen(state: RenderState, visit: (ref: ElidedBlockRef) => bo
 /**
  * The bottom screen's elided blocks, newest first and one range each, so that
  * an answer cut at its limit has the newest: when a run Chat left out is among
- * them. Of a run, its last blocks: a screen of calls and their results.
+ * them. Several short runs can share the same round trip. Budget a screen
+ * of calls and their results over all of them, newest blocks first.
  */
 function bottomScreenRanges(state: RenderState): Array<{ entry: number; start: number; end: number }> {
   const ranges: Array<{ entry: number; start: number; end: number }> = [];
+  const limit = Math.min(MAX_RANGES_PER_REQUEST, Math.max(1, 2 * state.rows));
   let run = false;
   walkBottomScreen(state, ({ entry, block, end = block + 1 }) => {
     if (end > block + 1) run = true;
-    for (let at = end - 1; at >= Math.max(block, end - 2 * state.rows) && ranges.length < MAX_RANGES_PER_REQUEST; at--) {
+    for (let at = end - 1; at >= Math.max(block, end - limit) && ranges.length < limit; at--) {
       if (!state.elidedBlocksUnavailable.has(`${entry}:${at}`)) ranges.push({ entry, start: at, end: at + 1 });
     }
-    return run;
+    return ranges.length >= limit;
   });
   return run ? ranges : [];
 }
