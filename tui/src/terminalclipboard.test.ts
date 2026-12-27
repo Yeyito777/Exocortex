@@ -339,6 +339,20 @@ describe("terminal control stream framing", () => {
     buffer.dispose();
   });
 
+  test("delivers repeated wheel ticks together without waiting for another read", () => {
+    const input: string[] = [];
+    const buffer = new TerminalControlBuffer(data => input.push(data), () => {});
+    const up = "\x1b[<64;120;20M";
+    const down = "\x1b[<65;120;20M";
+    const click = "\x1b[<0;120;20M";
+    buffer.feed(up.repeat(8) + down + down.slice(0, -1));
+    expect(input).toEqual([up.repeat(8), down]);
+    buffer.feed("M" + down + click + "j");
+    expect(input).toEqual([up.repeat(8), down, down.repeat(2), click, "j"]);
+    expect(input.flatMap(parseInput)).toEqual(parseInput(up.repeat(8) + down.repeat(3) + click + "j"));
+    buffer.dispose();
+  });
+
   test("keeps multibyte characters split across stdin reads intact", () => {
     const pasted = "\x1b[200~canción 日本語 🎤abcd\rnext\x1b[201~";
     const bytes = Buffer.from(pasted);

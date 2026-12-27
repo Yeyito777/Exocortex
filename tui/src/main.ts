@@ -2394,7 +2394,7 @@ function handleModifiers(ev: ModifierEvent): void {
   if (taskPanelHoverChanged(state)) renderAfterLocalUiMutation();
 }
 
-function handleMouse(ev: MouseEvent): void {
+function handleMouse(ev: MouseEvent, moreWheelTicks: boolean): void {
   if (ev.action === "press") inputGeneration++;
   // Hidden old-route controls must not remain clickable during the transition.
   if (state.sshConnecting) return;
@@ -2455,6 +2455,7 @@ function handleMouse(ev: MouseEvent): void {
     return;
   }
 
+  const previousOffset = state.scrollOffset;
   const result = handleMouseEvent(ev, state);
 
   switch (result.type) {
@@ -2491,6 +2492,13 @@ function handleMouse(ev: MouseEvent): void {
   }
 
   maybeRequestOlderHistory();
+  // Keep every tick, including its paging decision. Repaint a run of
+  // identical history scrolls on the last tick in this very input read.
+  // The first paint can change the scroll limits. Smooth terminals also
+  // need the intermediate layouts to keep their glide in sync.
+  if (moreWheelTicks && state.scrollOffset !== previousOffset
+    && !smoothScrollerFor(state) && !hasDeferredHistoryRenderWork(state)
+    && !state.conversationScroll.pendingRestore) return;
   renderAfterLocalUiMutation();
 }
 
@@ -2933,14 +2941,16 @@ async function main(): Promise<void> {
     if (STALL_PROFILE) stallMark(`input ${JSON.stringify(str).slice(0, 40)}`);
     if (!running) return;
     const events = parseInput(str);
-    for (const ev of events) {
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i]!;
       if (ev.type === "focus-in" || ev.type === "focus-out") {
         presence.focus(ev.type === "focus-in");
         continue;
       }
       if (ev.type !== "modifiers") presence.input();
       if (ev.type === "mouse") {
-        handleMouse(ev);
+        // TerminalControlBuffer groups only identical wheel presses.
+        handleMouse(ev, i + 1 < events.length && (ev.button === 64 || ev.button === 65));
       } else if (ev.type === "modifiers") {
         handleModifiers(ev);
       } else {

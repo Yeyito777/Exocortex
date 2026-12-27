@@ -538,6 +538,14 @@ export class TerminalControlBuffer {
           this.onControlSequence(sequence);
         } else if (sequence === PASTE_START) {
           this.pasteChunks = [sequence];
+        } else if (/^\x1b\[<6[45];\d+;\d+M$/.test(sequence) && this.buffer.startsWith(sequence)) {
+          // Keep identical wheel presses from this read together so the TUI
+          // can paint their combined movement. Never wait for the next one.
+          let end = sequence.length;
+          while (this.buffer.startsWith(sequence, end)) end += sequence.length;
+          const rest = this.buffer.slice(0, end);
+          this.buffer = this.buffer.slice(end);
+          this.emitInput(sequence + rest);
         } else {
           this.emitInput(sequence);
         }
