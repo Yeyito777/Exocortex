@@ -1950,6 +1950,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   };
 
   const isSafeClientConversationId = (id: string): boolean => /^\d+-[a-z0-9]{6}$/.test(id);
+  // App registration and draft insertion precede creation of the chat itself.
+  const conversationIdTaken = (id: string): boolean => convStore.hasConversation(id) || convStore.hasDeletedConversation(id)
+    || isAppConversation(id) || convStore.hasQueuedDraftConversation(id);
 
   // ── Daemon-owned queue scheduler ──────────────────────────────────
 
@@ -2858,11 +2861,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: id, message: "Tool selection is retired." });
           break;
         }
-        if (cmd.convId && (!isSafeClientConversationId(cmd.convId)
-            || convStore.hasConversation(cmd.convId)
-            || convStore.hasDeletedConversation(cmd.convId)
-            // Its app record is being stored: the conversation follows.
-            || isAppConversation(cmd.convId))) {
+        if (cmd.convId && (!isSafeClientConversationId(cmd.convId) || conversationIdTaken(cmd.convId))) {
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: "Invalid or duplicate client-supplied conversation id" });
           break;
         }
@@ -4360,9 +4359,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         }
 
         if (cmd.source === "global-idle" && cmd.target === "new-conversation") {
-          if (!isSafeClientConversationId(cmd.convId)
-              || convStore.hasConversation(cmd.convId)
-              || convStore.hasDeletedConversation(cmd.convId)) {
+          if (!isSafeClientConversationId(cmd.convId) || conversationIdTaken(cmd.convId)) {
             server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: "Invalid or duplicate client-supplied conversation id" });
             server.sendTo(client, { type: "queue_updated", messages: queuedMessagesFor(client), ...(queueId ? { settledQueueIds: [queueId] } : {}) });
             break;

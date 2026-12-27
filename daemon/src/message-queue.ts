@@ -242,6 +242,12 @@ export function queuedMessageEdit(id: string): Promise<void> | undefined { retur
 /** Check a queue head without attaching another waiter on every scheduler pass. */
 export function isQueuedMessageChanging(id: string): boolean { return arriving.has(id) || editing.has(id); }
 
+/** A new draft owns its conversation ID from insertion until the conversation
+ * exists, even during the initial write or after a restart before recovery. */
+export function hasQueuedDraftConversation(convId: string): boolean {
+  return messages.some(entry => entry.convId === convId && entry.target === "new-conversation");
+}
+
 /** For an entry being added or edited: resolves once it is stored or refused. */
 export function queuedMessageSettled(id: string): Promise<void> | undefined {
   return (arriving.get(id) ?? queuedMessageEdit(id))?.catch(() => {});

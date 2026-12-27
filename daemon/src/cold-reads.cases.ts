@@ -359,6 +359,86 @@ test.each(["pressure", "provider error", "stop", "replacement", "assignment", "r
   },
 );
 
+test.each(["create", "another draft", "retry", "refusal", "restored", "app"])(
+  "a queued draft and other creates cannot claim the same conversation (%s)", async mode => {
+    const apps = await import("./app-registry");
+    const wait = cold(prompt("dependency", LONG_AGO)), id = `${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
+    const key = crypto.randomUUID(), retry = mode === "retry" || mode === "refusal";
+    const titles = spyOn(titlegen, "startTitleGeneration").mockReturnValue(false);
+    const writing = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const store = persistence.saveQueuedMessages;
+    const save = spyOn(persistence, "saveQueuedMessages");
+    convStore.setActiveJob(wait, new AbortController(), Date.now());
+    setQueuePumpDelayForTest(1);
+    const draft = {
+      type: "queue_message", queueId: key, convId: id, text: "only for draft", timing: "message-end", reqId: "first",
+      source: "global-idle", target: "new-conversation", provider: "openai", model: "gpt-5.6-sol",
+      waitTarget: { type: "conversation", convId: wait, label: "wait" },
+    } as const;
+    try {
+      if (mode === "app") {
+        // An app has registered this conversation, before the chat itself exists.
+        await apps.registerAppConversation({
+          convId: id, app: "draft-test", lifetime: "ephemeral", createdAt: LONG_AGO, lastActivityAt: LONG_AGO,
+          system: { text: "", base: "none" }, builtin: [], appTools: [],
+        });
+        await handle(client, draft);
+        expect(events.find(event => event.reqId === "first")?.type).toBe("error");
+        expect(convStore.hasConversation(id)).toBe(false);
+        expect(convStore.getQueuedMessageById(key)).toBeUndefined();
+        return;
+      }
+      let first: Promise<void | string> | undefined;
+      let blocker: string | undefined;
+      if (mode === "restored") {
+        // Hold the global FIFO ahead of a draft stored just before a crash.
+        blocker = (await convStore.pushGlobalIdleQueuedMessage(wait, "first", undefined, { waitTarget: draft.waitTarget })).id;
+        await convStore.pushGlobalIdleQueuedMessage(id, draft.text, undefined, {
+          id: key, target: draft.target, provider: draft.provider, model: draft.model, waitTarget: draft.waitTarget,
+        });
+        convStore.loadQueuedMessagesFromDisk();
+      } else {
+        save.mockImplementationOnce(async entries => {
+          writing.resolve();
+          await release.promise;
+          if (mode === "refusal") throw new Error("enqueue refused");
+          await store(entries);
+        });
+        first = handle(client, draft).catch((error: Error) => error.message);
+        await writing.promise;
+      }
+      const second = handle(client, mode === "create" || mode === "restored" ? {
+        type: "new_conversation", convId: id, title: "another chat", provider: "openai", model: "gpt-6.1-sol", reqId: "second",
+      } : {
+        ...draft, reqId: "second", ...(retry ? {} : { queueId: crypto.randomUUID(), text: "other", model: "gpt-6.1-sol" }),
+      });
+      if (!retry) await second;
+      const early = convStore.hasConversation(id);
+      release.resolve();
+      expect(await first).toBe(mode === "refusal" ? "enqueue refused" : undefined);
+      await second;
+      expect(early).toBe(false);
+      if (blocker) {
+        convStore.removeQueuedMessageById(blocker);
+        await until(() => convStore.hasConversation(id));
+      }
+      expect(events.filter(event => event.reqId === "second" && event.type !== "conversation_created")
+        .map(event => event.type)).toEqual([retry ? "ack" : "error"]);
+      expect(convStore.get(id)?.model).toBe(draft.model);
+      expect(titles).toHaveBeenCalledTimes(1);
+      await convStore.queuedChangesStored();
+      expect(persistence.loadQueuedMessages().map(entry => entry.text)).toEqual([draft.text]);
+    } finally {
+      release.resolve();
+      save.mockRestore();
+      titles.mockRestore();
+      convStore.clearActiveJob(wait);
+      if (mode === "app") apps.removeAppConversationRecord(id);
+      setQueuePumpDelayForTest(null);
+    }
+  },
+);
+
 for (const kind of ["ordinary", "draft", "timed draft", "missing target"] as const) {
   test.each(["stored", "refused"])("the idle pump respects a %s change while timed peers keep moving (" + kind + ")", async mode => {
     const draft = kind === "draft" || kind === "timed draft";
