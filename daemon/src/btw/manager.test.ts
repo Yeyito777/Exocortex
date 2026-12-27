@@ -285,6 +285,42 @@ describe("conversation-owned BTW sessions", () => {
     }
   });
 
+  for (const action of ["start", "followup"]) test.each(["dispose", "remove"])(
+    `a committed aside ${action} cannot launch after %s`, async end => {
+      const convId = crypto.randomUUID();
+      convStore.create(convId, "deepseek", "deepseek-v4-pro", "aside");
+      const client = testClient("reader");
+      let runs = 0;
+      const events = new Map<string, Event[]>();
+      const manager = new BtwSessionManager(testServer([client], events), { onHeaders() {}, onComplete() {} }, {
+        hasConfiguredCredentials: () => true,
+        loadConversationBtwState: emptyPersistenceState,
+        writeChange: async () => {},
+        async runAgentLoop() { runs++; throw new Error("unexpected provider start"); },
+      });
+      const query = { type: "btw_query" as const, convId, sessionId: "panel", query: "why?", startedAt: 1 };
+      try {
+        if (action === "followup") await manager.start(client, { ...query, query: "" });
+        events.clear();
+        const pending = action === "start" ? manager.start(client, query)
+          : manager.followup(client, { ...query, type: "btw_followup", turnId: "next" });
+        // The writer resolved. End ownership between the receipt and the runner.
+        await Promise.resolve();
+        if (end === "dispose") manager.dispose();
+        else convStore.remove(convId);
+        await pending;
+        expect(runs).toBe(0);
+        const received = events.get(client.id) ?? [];
+        if (end === "dispose") expect(received).toHaveLength(0);
+        else expect(received).toMatchObject([{ type: "btw_mutation_settled", mutation: action }, { type: "btw_snapshot", btw: null }]);
+        expect(manager.hasRunningProvider("deepseek")).toBe(false);
+        expect(client.socket.listenerCount("close")).toBe(0);
+      } finally {
+        manager.dispose();
+        convStore.remove(convId);
+      }
+    });
+
   test("shutdown flushes the last aside chunk once and retires provider callbacks", async () => {
     const convId = `test-btw-shutdown-${crypto.randomUUID()}`;
     convStore.create(convId, "deepseek", "deepseek-v4-pro", "partial", "high", false);

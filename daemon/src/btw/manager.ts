@@ -271,15 +271,8 @@ export class BtwSessionManager {
       this.server.sendTo(client, { type: "error", convId: command.convId, message: "Failed to persist BTW start; it will be retried after reconnect." });
       return;
     }
-    this.runtime.set(command.convId, session);
+    if (!this.installSession(client, command, session, state)) return;
     if (previousSession?.running) previousSession.abort.abort("btw-replaced");
-    this.server.sendTo(client, {
-      type: "btw_mutation_settled",
-      reqId: command.reqId,
-      convId: command.convId,
-      sessionId: command.sessionId,
-      mutation: "start",
-    });
     if (previousState) {
       this.emit(command.convId, {
         type: "btw_closed",
@@ -383,16 +376,32 @@ export class BtwSessionManager {
       return;
     }
 
-    this.runtime.set(command.convId, session);
+    if (!this.installSession(client, command, session, nextState)) return;
+    this.launchTurn(prepared, nextState, turn, session, "followup");
+  }
+
+  /** Shutdown or conversation removal can run after the writer has
+   * committed the panel, before the caller resumes to launch it. */
+  private installSession(client: ConnectedClient, command: BtwQueryCommand | BtwFollowupCommand,
+    session: BtwSession, state: ConversationBtw): boolean {
+    if (this.disposed) {
+      this.runtime.clearRequesters(session);
+      return false;
+    }
+    const current = this.stateStore.get(session.convId) === state;
+    if (current) this.runtime.set(session.convId, session);
+    else this.runtime.clearRequesters(session);
     this.server.sendTo(client, {
       type: "btw_mutation_settled",
       reqId: command.reqId,
       convId: command.convId,
       sessionId: command.sessionId,
-      turnId: command.turnId,
-      mutation: "followup",
+      ...(command.type === "btw_followup"
+        ? { mutation: "followup", turnId: command.turnId } as const
+        : { mutation: "start" } as const),
     });
-    this.launchTurn(prepared, nextState, turn, session, "followup");
+    if (!current) this.sendSnapshot(client, command.convId);
+    return current;
   }
 
   private launchTurn(
