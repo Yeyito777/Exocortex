@@ -130,12 +130,31 @@ interface RunningCommand {
   child: ChildProcess;
   /** Null on Windows, which has no process groups. */
   group: ProcessGroup | null;
+  stopping?: boolean;
+}
+
+// Disconnect forgets exec ids immediately, but a command can still be in
+// its SIGTERM grace period. process.exit() will never run a pending timer.
+const stopOnExit = new Set<RunningCommand>();
+
+function stopBeforeExit(): void {
+  for (const command of stopOnExit) {
+    if (command.group) command.group.signal("SIGKILL");
+    else killTree(command);
+  }
+}
+
+function releaseExitHook(command: RunningCommand): void {
+  stopOnExit.delete(command);
+  if (!stopOnExit.size) process.off("exit", stopBeforeExit);
 }
 
 /** Stop everything a command started, also when only a background job of it is left. */
-function killTree({ child, group }: RunningCommand): void {
+function killTree(command: RunningCommand): void {
+  const { child, group } = command;
   const pid = child.pid;
-  if (!pid) return;
+  if (!pid || command.stopping) return;
+  command.stopping = true;
   if (group) {
     group.signal("SIGTERM");
   } else if (child.exitCode === null && child.signalCode === null) {
@@ -143,6 +162,7 @@ function killTree({ child, group }: RunningCommand): void {
   }
   setTimeout(() => {
     group?.signal("SIGKILL");
+    releaseExitHook(command);
     // A process out of reach (it left the group, or outlived its shell on
     // Windows) can still hold the output pipes; the command must end anyway.
     setTimeout(() => {
@@ -154,7 +174,6 @@ function killTree({ child, group }: RunningCommand): void {
 
 export class ClientExecutor {
   private readonly running = new Map<string, RunningCommand>();
-  private readonly exitHandler = () => this.cancelAll();
   private aliveTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(private readonly home = homedir(), private readonly options: ClientExecutorOptions = {}) {}
@@ -180,8 +199,9 @@ export class ClientExecutor {
       return fail(error instanceof Error ? error.message : String(error));
     }
 
-    if (this.running.size === 0) process.once("exit", this.exitHandler);
     const running: RunningCommand = { child, group: windows || !child.pid ? null : new ProcessGroup(child.pid) };
+    if (!stopOnExit.size) process.once("exit", stopBeforeExit);
+    stopOnExit.add(running);
     this.running.set(request.execId, running);
     this.reportAlive(request.execId);
     const chunks: Buffer[] = [];
@@ -212,6 +232,7 @@ export class ClientExecutor {
       settled = true;
       if (timer) clearTimeout(timer);
       running.group?.stopWatching();
+      if (!running.stopping) releaseExitHook(running);
       this.forget(request.execId, running);
       done({
         output: Buffer.concat(chunks).toString("utf8"),
@@ -249,7 +270,6 @@ export class ClientExecutor {
     if (this.running.get(execId) !== running) return;
     this.running.delete(execId);
     if (this.running.size === 0) {
-      process.off("exit", this.exitHandler);
       if (this.aliveTimer) clearInterval(this.aliveTimer);
       this.aliveTimer = null;
     }
