@@ -976,7 +976,31 @@ describe("Codex turns on the app-server", () => {
     });
   }
 
-  test("exit aborts a host tool even while committing a taken steer", async () => {
+  test("turn completion cuts off later frames in the same batch, including host calls and retries", async () => {
+    useScriptedServer([
+      ["turn/completed", { turnId: undefined, turn: { id: "previous", status: "completed" } }],
+      ["item/agentMessage/delta", { itemId: "m1", delta: "Finished." }],
+      ["thread/tokenUsage/updated", { tokenUsage: { last: { inputTokens: 100, outputTokens: 4 } } }],
+      ["turn/completed", { turnId: undefined, turn: { id: "turn-1", status: "completed" } }],
+      ["error", { willRetry: true, error: { message: "Reconnecting..." } }],
+      ["item/tool/call", { callId: "late", tool: "chrono", arguments: {} }],
+      ["item/completed", { item: { type: "agentMessage", id: "late", text: "Stale." } }],
+      ["thread/tokenUsage/updated", { tokenUsage: { last: { inputTokens: 100, outputTokens: 4 } } }],
+    ]);
+    const events: string[] = [];
+    const result = await runCodexTurn("conv-terminal", [{ role: "user", content: "go" }], "gpt-6.3-astra", turnCallbacks([], {
+      onText: text => { events.push(text); },
+      onRetry: () => { events.push("retry"); },
+    }), {
+      tools: toolDefs, workingDirectory: cwd,
+      toolExecutor: async calls => { events.push(...calls.map(call => call.id)); return []; },
+    }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+    expect(events).toEqual(["Finished."]);
+    expect(result.text).toBe("Finished.");
+    expect(result.accountedUsage).toMatchObject({ inputTokens: 100, outputTokens: 4, requests: 1 });
+  });
+
+  test.each(["exit", "completed", "failed"])("%s aborts a host tool even while committing a taken steer", async terminal => {
     const releaseTool = Promise.withResolvers<void>();
     const started = Promise.withResolvers<AbortSignal | undefined>();
     const committing = Promise.withResolvers<void>();
@@ -987,7 +1011,11 @@ describe("Codex turns on the app-server", () => {
       const signal = await started.promise;
       listener.onNotification("item/started", { item: { type: "userMessage", clientId: "q" } });
       await committing.promise;
-      listener.onNotification("exocortex/serverExited", { code: 1 });
+      if (terminal === "exit") listener.onNotification("exocortex/serverExited", { code: 1 });
+      else {
+        listener.onNotification("item/completed", { item: { type: "agentMessage", id: "msg", text: "Answer." } });
+        listener.onNotification("turn/completed", { turn: { id: "turn-1", status: terminal, error: { message: "failed turn" } } });
+      }
       const aborted = signal?.aborted === true;
       releaseTool.resolve();
       const reply = await pending;
@@ -1002,9 +1030,11 @@ describe("Codex turns on the app-server", () => {
       queuedInput: { pending: () => [{ id: "q", text: "report", timing: "next-turn" }], subscribe: () => () => {} },
       toolExecutor: async (calls, signal) => { started.resolve(signal); await releaseTool.promise; return executor(calls, signal); },
     }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
-    await expect(turn).rejects.toThrow("app-server exited mid-turn");
+    if (terminal === "completed") expect((await turn).text).toBe("Answer.");
+    else await expect(turn).rejects.toThrow(terminal === "exit" ? "app-server exited mid-turn" : "failed turn");
     expect(await observations.promise).toEqual({ aborted: true, accepted: false });
-    expect(rounds).toHaveLength(0);
+    expect(rounds).toHaveLength(terminal === "failed" ? 1 : 0);
+    if (terminal === "failed") expect(rounds[0].blocks).toEqual([{ type: "text", text: "Answer." }]);
   });
 
   for (const lateItem of [false, true]) {

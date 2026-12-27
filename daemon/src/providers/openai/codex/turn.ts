@@ -341,7 +341,7 @@ async function runTurn(
   // other conversations too, so reserve each id for this entire turn.
   const submitted = new Set<string>();
   const hostCalls = new Set<string>();
-  // A subprocess exit can end the turn without aborting the caller's signal.
+  // The app-server can end the turn without aborting the caller's signal.
   const hostLifetime = new AbortController();
   const hostSignal = signal ? AbortSignal.any([signal, hostLifetime.signal]) : hostLifetime.signal;
   let sawUserMessage = false;
@@ -351,9 +351,6 @@ async function runTurn(
   let retries = 0;
 
   const route = (method: string, params: Json): void => {
-    // Stop host work immediately on exit. Transcript notifications still
-    // wait for any pending queue commit so they stay in order.
-    if (method === "exocortex/serverExited") hostLifetime.abort();
     if (backlog) {
       backlog.push({ method, params });
       return;
@@ -364,7 +361,6 @@ async function runTurn(
         return;
       case "turn/completed": {
         const turn = (params.turn as Json | undefined) ?? {};
-        if (turnId && turn.id !== turnId) return;
         settle({ status: String(turn.status ?? "completed"), error: (turn.error as Json | null | undefined) ?? lastError });
         return;
       }
@@ -473,7 +469,7 @@ async function runTurn(
 
   const steerPending = (atTool = false): void => {
     const source = options.queuedInput;
-    if (!source || !turnId || state.done || signal?.aborted) return;
+    if (!source || !turnId || state.done || hostSignal.aborted) return;
     const inTool = atTool || state.openToolUses.size > 0 || hostCalls.size > 0;
     for (const queued of source.pending()) {
       if (submitted.has(queued.id)) continue;
@@ -499,8 +495,12 @@ async function runTurn(
       beforeStart.push({ method, params });
       return;
     }
+    if (hostLifetime.signal.aborted) return;
     if (typeof params.turnId === "string" && params.turnId !== turnId) return;
-    if (method === "turn/started" && (params.turn as Json | undefined)?.id !== turnId) return;
+    if ((method === "turn/started" || method === "turn/completed") && (params.turn as Json | undefined)?.id !== turnId) return;
+    // End host work and stop admitting new frames at the wire boundary.
+    // Earlier frames still drain in order behind any pending queue commit.
+    if (method === "turn/completed" || method === "exocortex/serverExited") hostLifetime.abort();
     // Release on the wire even while transcript notifications are held for
     // a previous dequeue. A tool may have only a completion notification.
     if (method === "item/started" || method === "item/completed") {
@@ -554,7 +554,7 @@ async function runTurn(
 
   let lastTroubleAt = 0;
   const ticker = setInterval(() => {
-    if (cancelled || state.done) return;
+    if (hostSignal.aborted || state.done) return;
     const now = state.now();
     if (state.openToolUses.size > 0) {
       // Codex's own tools are running: alive, however long they take.
