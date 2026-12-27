@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { isTranscribeAudioCommand, isUserMessageDispatchCommand, useVoiceTui, waitFor } from "./testhelpers/voicee2e";
 
 describe("voice recall real TUI flow", () => {
-  const launchVoiceTui = useVoiceTui();
+  const launchVoiceTui = useVoiceTui({ bundle: true });
 
   test("SSH: recording submission immediately queues a placeholder and sends only final locally transcribed text remotely", async () => {
     if (process.platform === "win32") return;
