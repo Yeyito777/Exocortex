@@ -397,15 +397,22 @@ export function countQueuedMessages(convId: string, { forDispatch = false } = {}
 export function getQueuedMessages(convId: string, { forDelivery = false, forDispatch = false } = {}): QueuedMessage[] {
   if (deliverySuspended.has(convId)) return [];
   const result: QueuedMessage[] = [];
-  let moving = false;
+  let moving = false, waitingForEdit = false;
   for (const entry of messages) {
     if (entry.convId !== convId || entry.source !== "daemon" || inTrash.has(entry)) continue;
     if (forDelivery) {
       const edit = editing.get(entry.id);
       if (edit?.swap) moving = true;
-      // No new input jumps over an unsettled swap. Keep offers already on
-      // the wire visible, or a move would accidentally withdraw them.
-      if (moving ? !offersByConversation.get(convId)?.has(entry.id) : !!edit) continue;
+      else if (edit) {
+        // A refused pullback or a retimed edit can leave this prompt
+        // first at the next tool boundary. Explicit steers still interrupt.
+        if (edit.after ? !waitsForTurnEnd(entry) || !waitsForTurnEnd(edit.after)
+          : !edit.transferring && !waitsForTurnEnd(entry)) waitingForEdit = true;
+        continue;
+      }
+      // Keep offers already on the wire visible to avoid withdrawing them.
+      if ((moving || (waitingForEdit && entry.timing === "next-turn"))
+          && !offersByConversation.get(convId)?.has(entry.id)) continue;
     }
     if (entry.rejectedNotice && (forDelivery || forDispatch)) continue;
     const copy = cloneEntry(entry);

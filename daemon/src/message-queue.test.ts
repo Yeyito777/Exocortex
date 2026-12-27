@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
+import { afterAll, beforeEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { conversationsDir } from "@exocortex/shared/paths";
@@ -19,6 +19,8 @@ import {
   pushGlobalIdleQueuedMessage,
   pushQueuedMessage,
   queuedMessageDelivered,
+  queuedMessageEdit,
+  pullBackQueuedMessage,
   removeDeliveredMessages,
   removeQueuedMessageById,
   setMessageQueuePersistenceFailureForTest,
@@ -147,6 +149,32 @@ describe("durable daemon message queue", () => {
     expect(removeQueuedMessageById("second")).toBe(true);
     expect(getQueuedMessageById("first")?.timing).toBe("next-turn");
     expect(getQueuedMessageById("second")).toBeUndefined();
+  });
+
+  test.each(["edit", "pullback", "retime", "message-end"])("later input waits for the earlier prompt's delivery decision (%s)", async action => {
+    const persistence = await import("./persistence");
+    const id = "ordered";
+    const timing = action === "retime" || action === "message-end" ? "message-end" : "next-turn";
+    const first = await pushQueuedMessage(id, "first", timing);
+    const offered = await pushQueuedMessage(id, "already offered", "next-turn");
+    await pushQueuedMessage(id, "later", "next-turn");
+    await pushQueuedMessage(id, "interrupt", "steer");
+    const unsubscribe = observeQueuedMessages(() => {}, id, { has: key => key === offered.id });
+    const gate = Promise.withResolvers<void>();
+    const save = spyOn(persistence, "saveQueuedMessages").mockImplementationOnce(() => gate.promise);
+    const pending = () => getQueuedMessages(id, { forDelivery: true }).map(entry => entry.text);
+    const change = action === "pullback" ? pullBackQueuedMessage(first.id, () => undefined)
+      : updateQueuedMessage(first.id, "edited", action === "message-end" ? "message-end" : "next-turn");
+    try {
+      expect(change).toBeTruthy();
+      expect(pending()).toEqual(action === "message-end" ? ["already offered", "later", "interrupt"] : ["already offered", "interrupt"]);
+    } finally {
+      gate.resolve();
+      await queuedMessageEdit(first.id);
+      unsubscribe();
+      save.mockRestore();
+    }
+    expect(pending()).toEqual([...(action === "pullback" ? [] : ["edited"]), "already offered", "later", "interrupt"]);
   });
 
   test("edits and reorders entries by stable id", () => {
