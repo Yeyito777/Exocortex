@@ -561,6 +561,7 @@ async function orchestrateAdmittedAssistantTurn(
   options: AssistantTurnOptions,
   ac: RetryableStreamAbortController,
 ): Promise<AssistantTurnOutcome> {
+  using position = options.queueEntryId ? convStore.holdQueuedPosition(options.queueEntryId) : null;
   const acceptedHandoffToken = options.streamChainHandoff === true ? convStore.getStreamHandoffToken(convId) : undefined;
   const refuse = (message: string): AssistantTurnOutcome => {
     if (client) server.sendTo(client, { type: "error", reqId, convId, message });
@@ -2161,10 +2162,9 @@ async function orchestrateAdmittedAssistantTurn(
       // Peek first. Queue entries are removed only after their user messages are
       // durably committed below, preventing a crash between dequeue and history.
       // Input the provider already took is committed as it was sent.
-      const drained = (taken
-        ? taken.map(takenQueueEntry)
-        : convStore.getQueuedMessages(convId, { forDelivery: true }).filter(message => steerOnly
-          ? inputTiming(message) === "steer" : !convStore.waitsForTurnEnd(message)))
+      const waiting = () => convStore.getQueuedMessages(convId, { forDelivery: true }).filter(message => steerOnly
+        ? inputTiming(message) === "steer" : !convStore.waitsForTurnEnd(message));
+      const drained = (taken ? taken.map(takenQueueEntry) : waiting())
         .filter(message => {
           // Claim during selection so a repeated ID in one batch also
           // counts as already taken, just like overlapping callbacks.
@@ -2235,9 +2235,12 @@ async function orchestrateAdmittedAssistantTurn(
 
       // Commit the accepted user prompts before removing their durable queue
       // copies or broadcasting them.
-      if (ac.signal.aborted || (!taken && drained.some(qm =>
-        convStore.queuedMessageEdit(qm.id) || !isDeepStrictEqual(convStore.getQueuedMessageById(qm.id), qm)))) {
-        return [];
+      if (ac.signal.aborted) return [];
+      if (!taken) {
+        // A move while preparing checkpoints can leave every entry unchanged
+        // but invalidate the batch. Leave it queued for the next boundary.
+        const current = waiting();
+        if (drained.some((qm, index) => !isDeepStrictEqual(current[index], qm))) return [];
       }
       using writing = taken ? null : convStore.holdQueuedInputs(drained);
       const latestHuman = injectedStored.findLast(message => !message.metadata?.automation);
@@ -2764,8 +2767,9 @@ async function orchestrateAdmittedAssistantTurn(
     }
     // A turn suspended in a long sleep or wait has not ended: all
     // message-end input waits for the turn that resumes it.
-    const allQueued = shutdownMode ? [] : convStore.getQueuedMessages(convId)
+    const queuedSuccessors = () => convStore.getQueuedMessages(convId)
       .filter(entry => !outcome?.suspended || !convStore.waitsForTurnEnd(entry));
+    const allQueued = shutdownMode ? [] : queuedSuccessors();
     let shouldContinueGoal = false;
     if (shutdownMode) {
       convStore.clearGoalContinuationAfterStream(convId);
@@ -2896,21 +2900,31 @@ async function orchestrateAdmittedAssistantTurn(
     // messages that arrived too late join message-end messages here. The entry
     // remains durable until the successor persists its user message.
     if (allQueued.length > 0) {
-      const first = allQueued[0];
-      log("info", `orchestrator: draining queued message: "${first.text.slice(0, 50)}"`);
+      let first: QueuedMessage | undefined = allQueued[0];
       // Await to keep queued turns in one promise. The private handoff option
       // is intentionally unavailable to ordinary callers.
       let queuedOk = false;
       try {
-        queuedOk = (await orchestrateAssistantTurn(server, null, undefined, convId, Date.now(), ext, {
-          userMessage: { text: first.text, images: first.images },
-          ...(first.subagentMaxDepth !== undefined ? { subagentMaxDepth: first.subagentMaxDepth } : {}),
-          subagentNotificationId: first.subagentNotificationId,
-          queueEntryId: first.id,
-          automation: first.automation,
-          streamChainHandoff: true,
-          ...(isOwnerPrompt(first.text, { automation: first.automation }) ? { takesWaitingMessages: true } : {}),
-        })).ok;
+        // A swap already saving when the turn ended can change the head.
+        // Keep the handoff reserved until the writer accepts or refuses it.
+        let pending;
+        while (first && (pending = convStore.queuedMessageEdit(first.id))) {
+          await pending.catch(() => {});
+          first = !getDaemonShutdownMode() && convStore.getStreamHandoffToken(convId) === successorHandoffToken
+            ? queuedSuccessors()[0] : undefined;
+        }
+        if (first) {
+          log("info", `orchestrator: draining queued message: "${first.text.slice(0, 50)}"`);
+          queuedOk = (await orchestrateAssistantTurn(server, null, undefined, convId, Date.now(), ext, {
+            userMessage: { text: first.text, images: first.images },
+            ...(first.subagentMaxDepth !== undefined ? { subagentMaxDepth: first.subagentMaxDepth } : {}),
+            subagentNotificationId: first.subagentNotificationId,
+            queueEntryId: first.id,
+            automation: first.automation,
+            streamChainHandoff: true,
+            ...(isOwnerPrompt(first.text, { automation: first.automation }) ? { takesWaitingMessages: true } : {}),
+          })).ok;
+        }
       } catch (err) {
         // A throwing successor preflight must not replace this turn's outcome
         // or leave its handoff marker holding the conversation "streaming".

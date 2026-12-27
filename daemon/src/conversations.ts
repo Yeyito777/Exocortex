@@ -70,7 +70,7 @@ export {
 } from "./streaming";
 export {
   getQueuedMessages, getQueuedMessageById, listQueuedMessages, listInternalQueuedMessages, hasQueuedUserSteer, hasQueuedNextTurn, waitsForTurnEnd,
-  holdQueuedInputs, storeTakenMessages, storingTakenMessage, pushQueuedMessage, pushGlobalIdleQueuedMessage, queuedMessageSettled, queuedMessageEdit, queuedChangesStored, steerGlobalIdleQueuedMessage, drainQueuedMessages,
+  holdQueuedPosition, holdQueuedInputs, storeTakenMessages, storingTakenMessage, pushQueuedMessage, pushGlobalIdleQueuedMessage, queuedMessageSettled, queuedMessageEdit, queuedChangesStored, steerGlobalIdleQueuedMessage, drainQueuedMessages,
   clearQueuedMessages, clearAllQueuedMessages, removeQueuedMessage, removeQueuedMessageById,
   removeQueuedMessagesById, removeDeliveredMessages, queuedMessageDelivered, madeSinceStart, updateQueuedMessage, moveQueuedMessage, tryChangeQueuedInput,
   persistQueuedMessagesSnapshot,

@@ -178,6 +178,15 @@ async function withdraw(id: string, convId: string, error: unknown): Promise<voi
   throw error;
 }
 
+// A handoff or idle dispatch has selected this entry for preflight. It can
+// still be edited or withdrawn, but moving it would not change who starts.
+const admitting = new Set<string>();
+export function holdQueuedPosition(id: string): Disposable | null {
+  if (admitting.has(id)) return null;
+  admitting.add(id);
+  return { [Symbol.dispose]() { admitting.delete(id); } };
+}
+
 /** From the last editable instant until the prompt is stored or refused. */
 export function holdQueuedInputs(inputs: readonly { id: string }[]): Disposable {
   const settled = Promise.withResolvers<void>();
@@ -543,6 +552,9 @@ export function moveQueuedMessage(id: string, direction: "up" | "down"): boolean
   const pending = queuedMessageSettled(id) ?? (other && queuedMessageSettled(other.id));
   if (pending) return pending.then(() => moveQueuedMessage(id, direction));
   if (!other) return false;
+  if (admitting.has(id) || admitting.has(other.id) || taken.has(id) || taken.has(other.id)) {
+    throw new Error("This message is being delivered.");
+  }
   const storing = stageEdit({ before: entry, after: other, swap: true });
   return storing ? storing.then(() => true) : true;
 }

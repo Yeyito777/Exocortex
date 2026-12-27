@@ -757,6 +757,89 @@ test.each(["up", "down", "refused", "later snapshot", "same pair", "next pair", 
   }
 });
 
+test.each(["selected", "neighbour", "batch", "refused batch"])("a move during admission cannot be acknowledged and ignored (%s)", async mode => {
+  const { id, client } = await opened();
+  const batch = mode.endsWith("batch");
+  for (const key of ["a", "b", "c"]) {
+    await convStore.pushQueuedMessage(id, key, !batch || key === "a" ? "message-end" : "next-turn", undefined, null, undefined, key);
+  }
+  const allow = mode === "refused batch" ? refuseWrites(path, "INSERT ON queued_messages", "NEW.id='c' AND NEW.position=0") : undefined;
+  let moved: Json | undefined;
+  const real = loader.prepareArchiveHashes;
+  const prepare = spyOn(loader, "prepareArchiveHashes").mockImplementation(async messages => {
+    // During the first prompt's preflight, or after it was stored when the
+    // other two are still preparing their rewind checkpoints as one batch.
+    if (!moved && (batch ? messages.at(-1)?.metadata?.queueEntryId === "a" : requests.length === 1)) {
+      client.send({ type: "move_queued_message", reqId: "move", queueId: batch ? "c" : mode === "selected" ? "a" : "b",
+        direction: mode === "selected" ? "down" : "up" });
+      moved = await client.wait(event => event.reqId === "move", "the queue move");
+    }
+    return real(messages);
+  });
+  try {
+    expect((await orchestrator.orchestrateSendMessage(server, null, undefined, id, "second", ++clock, callbacks)).ok).toBe(true);
+    expect(moved?.type).toBe(mode === "batch" ? "ack" : "error");
+    const order = mode === "batch" ? ["a", "c", "b"] : ["a", "b", "c"];
+    expect(stored(id).filter(value => order.includes(value))).toEqual(order);
+    expect(requests.at(-1)!.slice(-3)).toEqual(order);
+    expect(convStore.getQueuedMessages(id)).toEqual([]);
+  } finally {
+    prepare.mockRestore();
+    allow?.();
+  }
+});
+
+test.each(["saved", "refused"])("a handoff waits for an earlier queue move (%s)", async mode => {
+  const { id, client } = await opened();
+  for (const key of ["a", "b"]) await convStore.pushQueuedMessage(id, key, "message-end", undefined, null, undefined, key);
+  const allow = mode === "refused" ? refuseWrites(path, "INSERT ON queued_messages", "NEW.id='b' AND NEW.position=0") : undefined;
+  const gate = Promise.withResolvers<void>();
+  const save = persistence.saveQueuedMessages;
+  const blocked = spyOn(persistence, "saveQueuedMessages").mockImplementationOnce(async entries => {
+    await gate.promise;
+    await save(entries);
+  });
+  answer = async round => {
+    if (round === 1) {
+      client.send({ type: "move_queued_message", queueId: "b", reqId: "move", direction: "up" });
+      await until(() => !!convStore.queuedMessageEdit("b"), "the blocked swap");
+    }
+    return reply("done");
+  };
+  try {
+    const running = orchestrator.orchestrateSendMessage(server, null, undefined, id, "second", ++clock, callbacks);
+    await until(() => convStore.isStreamHandoffActive(id) && !!convStore.queuedMessageEdit("b"), "the pending handoff");
+    gate.resolve();
+    expect((await running).ok).toBe(true);
+    expect((await client.wait(event => event.reqId === "move", "the move")).type).toBe(mode === "saved" ? "ack" : "error");
+    expect(stored(id).filter(value => value === "a" || value === "b")).toEqual(mode === "saved" ? ["b", "a"] : ["a", "b"]);
+    expect(convStore.getQueuedMessages(id)).toEqual([]);
+  } finally {
+    gate.resolve();
+    blocked.mockRestore();
+    allow?.();
+  }
+});
+
+test("refused preflight leaves a selected queue entry movable", async () => {
+  const { id, client } = await opened();
+  convStore.suspendQueuedMessageDelivery(id);
+  const prepare = spyOn(loader, "prepareArchiveHashes").mockRejectedValueOnce(new Error("archive temporarily unavailable"));
+  try {
+    for (const key of ["a", "b"]) await convStore.pushQueuedMessage(id, key, "message-end", undefined, null, undefined, key);
+    const result = await orchestrator.orchestrateSendMessage(server, null, undefined, id, "a", ++clock, callbacks, undefined, { queueEntryId: "a" });
+    expect(result.error).toContain("archive temporarily unavailable");
+    client.send({ type: "move_queued_message", reqId: "move", queueId: "a", direction: "down" });
+    expect((await client.wait(event => event.reqId === "move", "the new move")).type).toBe("ack");
+    expect(persistence.loadQueuedMessages().map(entry => entry.id)).toEqual(["b", "a"]);
+    expect(requests).toEqual([]);
+  } finally {
+    prepare.mockRestore();
+    convStore.clearQueuedMessages(id);
+    convStore.resumeQueuedMessageDelivery(id);
+  }
+});
+
 test("a refused global move retains both chats' queue positions", async () => {
   const { id, client } = await opened();
   const other = convStore.generateId();
