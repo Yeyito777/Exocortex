@@ -43,6 +43,7 @@ export class RouteDraftStore {
   private readonly disk: DraftFile;
   private canClaim = true;
   private readonly files = new Map<string, DraftFile>();
+  private readonly routeFiles = new Map<string, DraftFile>();
   private readonly owner = new WeakMap<UserMessage | SavedDraft, DraftFile>();
   private readonly writeDelayMs: number;
   private pendingSave?: ReturnType<typeof setTimeout>;
@@ -83,9 +84,16 @@ export class RouteDraftStore {
   private restore({ route, convId, text, images, replyTo }: SavedDraft, disk: DraftFile): UserMessage {
     const message: UserMessage = { role: "user", text, images,
       metadata: replyTo ? { startedAt: 0, endedAt: 0, model: "", tokens: 0, replyTo } : null };
+    // Keep later messages for this daemon in the same file. A fresh
+    // window only claims the first matching file when it opens the route.
+    if (!this.routeFiles.has(route)) this.routeFiles.set(route, disk);
     this.owner.set(message, disk);
     this.entries(route).set(message, convId);
     return message;
+  }
+
+  private fileFor(route: string, message: UserMessage): DraftFile {
+    return this.owner.get(message) ?? this.routeFiles.get(route) ?? this.disk;
   }
 
   /** A second Ctrl-W replaced the recalled draft. Keep the first one,
@@ -109,7 +117,7 @@ export class RouteDraftStore {
   recalled(route: string, convId: string | null, message: UserMessage): void {
     const { text, images, metadata } = message;
     this.recall = { route, convId, text, images, replyTo: metadata?.replyTo };
-    this.owner.set(this.recall, this.owner.get(message) ?? this.disk);
+    this.owner.set(this.recall, this.fileFor(route, message));
   }
 
   /** A send can clear the buffer and a new paste fill it before we paint. */
@@ -145,12 +153,11 @@ export class RouteDraftStore {
     this.files.set(this.disk.file.path, this.disk);
     const byFile = new Map<DraftFile, SavedDraft[]>();
     for (const file of this.files.values()) byFile.set(file, []);
-    const group = (row: UserMessage | SavedDraft) => byFile.get(this.owner.get(row) ?? this.disk)!;
-    if (this.recall) group(this.recall).push(this.recall);
+    if (this.recall) byFile.get(this.owner.get(this.recall)!)!.push(this.recall);
     for (const [route, entries] of this.routes) {
       for (const [message, convId] of entries) {
         const { text, images, metadata } = message;
-        group(message).push({ route, convId, text, images, replyTo: metadata?.replyTo });
+        byFile.get(this.fileFor(route, message))!.push({ route, convId, text, images, replyTo: metadata?.replyTo });
       }
     }
     for (const [disk, drafts] of byFile) {

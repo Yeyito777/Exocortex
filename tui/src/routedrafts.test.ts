@@ -131,6 +131,32 @@ test("switching to a second orphan keeps each file independently recoverable", (
   expect([...next.forRoute("local").keys()].map(m => m.text)).toEqual(["for local"]);
 });
 
+test.each([false, true])("new messages stay with the second daemon’s recovered file (recalled: %s)", recalled => {
+  dir = mkdtempSync(join(tmpdir(), "route-drafts-"));
+  for (const [pid, route] of [[100, "local"], [101, "ssh:away"]] as const) {
+    const store = new RouteDraftStore(dir, { pid, isAlive: () => true });
+    store.forRoute(route).set({ role: "user", text: route, metadata: null }, "same");
+    store.save();
+    store.flushSync();
+  }
+
+  const first = new RouteDraftStore(dir, { pid: 200, isAlive: dead });
+  first.forRoute("local");
+  const route = first.forRoute("ssh:away");
+  const message = { role: "user" as const, text: "another", metadata: null };
+  route.set(message, "same");
+  if (recalled) {
+    route.delete(message);
+    first.recalled("ssh:away", "same", message);
+  }
+  first.save();
+  first.flushSync();
+
+  const next = new RouteDraftStore(dir, { pid: 300, isAlive: dead });
+  expect([...next.forRoute("ssh:away").keys()].map(m => m.text).sort()).toEqual(["another", "ssh:away"]);
+  expect([...next.forRoute("local").keys()].map(m => m.text)).toEqual(["local"]);
+});
+
 test("the switch notice survives a fresh layout and clears independently of the history", () => {
   const state = createInitialState();
   const visible = () => layoutHistory(state, 90, 25).lines.join("\n");
