@@ -137,7 +137,7 @@ test("parallel results across read batches verify their message once and check e
   const verify = spyOn(store as unknown as { verifyMessage: () => unknown }, "verifyMessage");
   try {
     expect([...store.readAllToolOutputs(conv.id)]).toEqual([
-      true, ...calls.map(({ id }) => ({ toolCallId: id, output: `output ${id}` })),
+      true, ...calls.map(({ id }, i) => ({ toolCallId: id, outputRef: i ? `2.${i.toString(36)}` : "2", output: `output ${id}` })),
     ]);
     expect(verify).toHaveBeenCalledTimes(1);
     store.db.exec("UPDATE tool_outputs SET tool_call_id='wrong' WHERE ordinal=64");
