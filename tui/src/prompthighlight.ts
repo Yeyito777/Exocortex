@@ -99,7 +99,7 @@ function findCommandSpans(
       if (validArgs[key]?.has(arg)) {
         spanEnd = word.end;
         key = key + " " + arg;
-      } else if (key.startsWith("/model ") && getProvidersWithCustomModels().has(key.slice("/model ".length))) {
+      } else if (key.startsWith("/model ") && !word.word.startsWith("/") && getProvidersWithCustomModels().has(key.slice("/model ".length))) {
         spanEnd = word.end;
         break;
       } else {
@@ -162,13 +162,23 @@ export function getPromptHighlightRanges(state: RenderState, buffer: string): Sp
   const roots = slashRoots(state, buffer, true);
   const spans = commandSpans(state, buffer, roots);
 
-  // Shorthand args Enter would resolve ("/model opus") are sendable, so they highlight too.
-  for (const shorthand of findSlashShorthands(state, buffer, roots)) {
-    const span = spans.find(candidate => candidate.start === shorthand.start);
-    if (span) span.end = Math.max(span.end, shorthand.end);
-    else spans.push({ start: shorthand.start, end: shorthand.end });
+  // Both passes visit the same roots in order. Merge sendable shorthands
+  // ("/model opus") without searching all the preceding commands each time.
+  const shorthands = findSlashShorthands(state, buffer, roots);
+  if (!shorthands.length) return spans;
+  const ranges: Span[] = [];
+  let index = 0;
+  for (const { start, end } of shorthands) {
+    while (index < spans.length && spans[index].start < start) ranges.push(spans[index++]);
+    const span = spans[index];
+    if (span?.start === start) {
+      span.end = Math.max(span.end, end);
+      ranges.push(span);
+      index++;
+    } else ranges.push({ start, end });
   }
-  return spans.sort((a, b) => a.start - b.start);
+  while (index < spans.length) ranges.push(spans[index++]);
+  return ranges;
 }
 
 // ── Line highlighting ────────────────────────────────────────────

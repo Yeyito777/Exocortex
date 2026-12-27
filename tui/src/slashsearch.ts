@@ -492,6 +492,7 @@ function normalizedCommandKey(text: string): string {
 
 /** A single-line prompt starting with "/" sends the popup's first option for the same text. */
 function promptCommandShorthand(state: RenderState, text: string, first: WordPosition): SlashShorthand | null {
+  if (!first.word.startsWith("/")) return null;
   const line = text.slice(first.start).trimEnd();
   if (line.includes("\n")) return null;
   // Exact /queue arguments are always literal. Building the popup here
@@ -515,23 +516,39 @@ function promptCommandShorthand(state: RenderState, text: string, first: WordPos
   return rewritesQueueTarget(replacement) ? null : { start: first.start, end: first.start + line.length, replacement };
 }
 
+/** Null ends the run. A provider alone can still match with another word. */
+type InlineSearch = (typed: string) => { replacement?: string } | null;
+
+/** Keep the catalog and the winning replacement for each phrase just for
+ * this scan. A pasted transcript can mention the same command many times. */
+function inlineSearch(registry: ArgRegistry): InlineSearch {
+  const parentKeys = new Set(Object.keys(registry).filter(key => registry[key].length > 0).map(normalizedCommandKey));
+  const matches = new Map<string, ReturnType<InlineSearch>>();
+  return typed => {
+    const known = matches.get(typed);
+    if (known !== undefined) return known;
+    const ranked = searchAnchoredArgs(typed, registry);
+    const best = ranked?.find(({ completion }) => !parentKeys.has(normalizedCommandKey(completionInsertText(completion))) && typedOut(completion, typed));
+    const match = best ? { replacement: completionInsertText(best.completion) } : ranked?.length ? {} : null;
+    matches.set(typed, match);
+    return match;
+  };
+}
+
 /**
  * Resolve the longest run of words after an inline modifier to its first
  * complete argument. Prose follows, so "please /model op fix" names a model
  * rather than stopping at the "openai" provider and reading "fix" as a model id.
  */
-function inlineCommandShorthand(text: string, root: WordPosition, registry: ArgRegistry): SlashShorthand | null {
-  const parentKeys = new Set(Object.keys(registry).filter(key => registry[key].length > 0).map(normalizedCommandKey));
+function inlineCommandShorthand(text: string, root: WordPosition, search: InlineSearch): SlashShorthand | null {
   let shorthand: SlashShorthand | null = null;
   let previous = root;
   for (let word = wordFrom(text, root.end); word; previous = word, word = wordFrom(text, word.end)) {
     if (word.word.startsWith("/") || text.slice(previous.end, word.start).includes("\n")) break;
-    const ranked = searchAnchoredArgs(text.slice(root.start, word.end), registry);
+    const match = search(text.slice(root.start, word.end));
     // Matches only shrink as words are added, so the first miss ends the run.
-    if (!ranked?.length) break;
-    const typed = text.slice(root.start, word.end);
-    const best = ranked.find(({ completion }) => !parentKeys.has(normalizedCommandKey(completionInsertText(completion))) && typedOut(completion, typed));
-    if (best) shorthand = { start: root.start, end: word.end, replacement: completionInsertText(best.completion) };
+    if (!match) break;
+    if (match.replacement !== undefined) shorthand = { start: root.start, end: word.end, replacement: match.replacement };
   }
   return shorthand;
 }
@@ -549,9 +566,13 @@ export function findSlashShorthands(state: RenderState, text: string, roots?: re
   if (promptCommand) return [promptCommand];
 
   const inlineArgs = slashArgRegistry(state, getInlineCommandArgs);
+  const searches = new Map<string, InlineSearch>();
   const shorthands: SlashShorthand[] = [];
   for (const root of roots ?? slashRoots(state, text)) {
-    const shorthand = INLINE_ROOT_NAMES.has(root.word) ? inlineCommandShorthand(text, root, inlineArgs(root.word)) : null;
+    if (!INLINE_ROOT_NAMES.has(root.word)) continue;
+    let search = searches.get(root.word);
+    if (!search) searches.set(root.word, search = inlineSearch(inlineArgs(root.word)));
+    const shorthand = inlineCommandShorthand(text, root, search);
     if (shorthand) shorthands.push(shorthand);
   }
   return shorthands;

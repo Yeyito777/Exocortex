@@ -107,6 +107,22 @@ describe("slash shorthand resolution", () => {
     expect(resolveSlashShorthands(state, "explain /effort levels")).toBe("explain /effort levels");
   });
 
+  test("repeated inline commands read the model catalog once per prompt and keep their own offsets", () => {
+    const state = fixture();
+    const providers = state.providerRegistry;
+    let reads = 0;
+    Object.defineProperty(state, "providerRegistry", { get() { reads++; return providers; } });
+    const line = "try /model opus then /effort med and /model son\n";
+    const expected = "try /model anthropic claude-opus-5-5 then /effort medium and /model anthropic claude-sonnet-5-5\n";
+    expect(resolveSlashShorthands(state, line)).toBe(expected);
+    const perPrompt = reads;
+    reads = 0;
+    expect(resolveSlashShorthands(state, line.repeat(32))).toBe(expected.repeat(32));
+    expect(reads).toBe(perPrompt);
+    providers.pop();
+    expect(resolveSlashShorthands(state, "try /model opus")).toBe("try /model opus");
+  });
+
   test("never rewrites /queue targets", () => {
     const state = fixture();
     let reads = 0;

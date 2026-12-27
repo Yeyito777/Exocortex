@@ -106,6 +106,15 @@ describe("prompt highlighting", () => {
     expect(line).toBe(`${theme.command}${input}${theme.reset}`);
   });
 
+  test("an incomplete custom model leaves the next command separate and visible exactly once", () => {
+    const state = createInitialState();
+    state.providerRegistry = structuredClone(providers);
+    const input = "please /model openai /queue 5m after /go";
+    expect(highlightPromptInput(state, [input], input, [0])).toEqual([
+      `please ${theme.command}/model openai${theme.reset} ${theme.command}/queue 5m${theme.reset} after ${theme.command}/go${theme.reset}`,
+    ]);
+  });
+
   test("does not highlight an unknown model for providers that disallow custom models", () => {
     const state = createInitialState();
     state.providerRegistry = structuredClone(providers);
