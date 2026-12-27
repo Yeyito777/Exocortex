@@ -793,6 +793,20 @@ describe("the chat view", () => {
     expect(sent(23)).toBe("  8:17am | phone");
   });
 
+  test("a reply split across assistant entries reads its finish times in linear work", () => {
+    const state = chatState();
+    const count = 120;
+    let reads = 0;
+    state.messages.push(user("start"));
+    for (let i = 0; i < count; i++) {
+      const fragment = reply("part " + i, true);
+      fragment.metadata = { ...fragment.metadata!, get endedAt() { reads++; return 2_000 + i; } };
+      state.messages.push(fragment);
+    }
+    expect(shows(state, "part 119")).toBe(true);
+    expect(reads).toBeLessThan(15 * count);
+  });
+
   test("a sent message's turn starts at its first work, or at the prompt when none is in", () => {
     const messages: Message[] = [
       user("x"),

@@ -539,16 +539,27 @@ export function olderHistoryUnloaded(state: Pick<RenderState, "historyHasOlder" 
 }
 
 /** When a stored message was sent, for the chat's order, groups and day rows: a reply when it was in. */
-function chatMessageTime(messages: readonly Message[], index: number): number | null {
-  const msg = messages[index]!;
-  if (msg.role === "user") return ownerSentAt(msg);
-  if (msg.role !== "assistant") return msg.metadata?.startedAt ?? null;
-  let at: number | null = null;
-  for (let i = index; i < messages.length && messages[i]!.role === "assistant"; i++) {
-    const metadata = messages[i]!.metadata;
-    if (metadata) at = metadata.endedAt ?? metadata.startedAt;
-  }
-  return at;
+function chatMessageTimeReader(messages: readonly Message[]) {
+  // A reply can span many entries. Each fragment takes the last known
+  // finish time at or after it, up to the next non-assistant message.
+  // Fill that run once, even when queue ordering asks about it backwards.
+  let times: Map<number, number | null> | undefined;
+  return (index: number): number | null => {
+    const msg = messages[index]!;
+    if (msg.role === "user") return ownerSentAt(msg);
+    if (msg.role !== "assistant") return msg.metadata?.startedAt ?? null;
+    if (messages[index + 1]?.role !== "assistant") return msg.metadata?.endedAt ?? msg.metadata?.startedAt ?? null;
+    times ??= new Map();
+    let end = index;
+    while (messages[end]?.role === "assistant" && !times.has(end)) end++;
+    let at = times.get(end) ?? null;
+    while (end > index) {
+      const metadata = messages[--end]!.metadata;
+      if (at === null && metadata) at = metadata.endedAt ?? metadata.startedAt;
+      times.set(end, at);
+    }
+    return at;
+  };
 }
 
 /** Discord's grouping window: a message joins the one before it within 7 minutes. */
@@ -1389,15 +1400,16 @@ export function buildMessageLines(
     .filter(ownQueued);
   const queued = chatView ? queuedHere : queuedMessagesInDisplayOrder(queuedHere);
   // The chat lists every message in the order it was sent, his waiting ones included.
+  const storedTime = chatMessageTimeReader(stored);
   const order = chatView
-    ? chatOrder(stored, startMessageIndex, storedPlan, queued.map(entry => ({ entry, message: waitingMessage(entry, waitingQuote(state, entry), now) })), index => chatMessageTime(stored, index))
+    ? chatOrder(stored, startMessageIndex, storedPlan, queued.map(entry => ({ entry, message: waitingMessage(entry, waitingQuote(state, entry), now) })), storedTime)
     : null;
   const messages = order?.messages ?? stored;
   const messageCount = messages.length;
   const plan: HistoryPlan = order ? { ...storedPlan, messages: order.plans, signatures: order.signatures } : storedPlan;
   /** A slot's index in the transcript, for what reads a turn as stored; -1 for a waiting message. */
   const storedIndex = (slot: number) => order && slot >= startMessageIndex ? order.stored[slot - startMessageIndex]! : slot;
-  const sentAt = (slot: number) => storedIndex(slot) < 0 ? ownerSentAt(messages[slot]!) : chatMessageTime(stored, storedIndex(slot));
+  const sentAt = (slot: number) => storedIndex(slot) < 0 ? ownerSentAt(messages[slot]!) : storedTime(storedIndex(slot));
   /** The slot of the transcript's last message: a live turn's text can go on from it. */
   const lastStoredSlot = order ? startMessageIndex + order.stored.lastIndexOf(stored.length - 1) : messageCount - 1;
   // A reaction re-renders the message it reacts to: its chip is part of that message's rows.
