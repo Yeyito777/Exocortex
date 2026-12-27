@@ -15,7 +15,7 @@ import { log } from "./log";
 import type { ImageAttachment } from "./messages";
 import type { QueuedInputOffers } from "./providers/types";
 import { queueContentHash } from "@exocortex/shared/history-delta";
-import type { QueueTiming, QueuedMessageInfo, QueueWaitTarget, UserMessageAutomation, UnwindConversationCommand } from "./protocol";
+import type { QueueTiming, ReviewedQueueEntry, QueuedMessageInfo, QueueWaitTarget, UserMessageAutomation, UnwindConversationCommand } from "./protocol";
 import * as persistence from "./persistence";
 
 export interface QueuedMessage extends QueuedMessageInfo {
@@ -714,8 +714,14 @@ export function updateQueuedMessage(
   return true;
 }
 
+function matchesReview(entry: QueuedMessage, expected: ReviewedQueueEntry): boolean {
+  return entry.id === expected?.id && entry.timing === expected.timing && queueContentHash(entry) === expected.content;
+}
+
 /** Reorder within the entry's FIFO: per-conversation for daemon queues, global for `/queue`. */
-export function moveQueuedMessage(id: string, direction: "up" | "down"): boolean | Promise<boolean> {
+export function moveQueuedMessage(
+  id: string, direction: "up" | "down", expectedPair?: [ReviewedQueueEntry, ReviewedQueueEntry],
+): boolean | Promise<boolean> {
   const entry = messages.find(candidate => candidate.id === id);
   if (!entry) return false;
   const candidates = messages.filter(candidate => entry.source === "global-idle"
@@ -724,12 +730,14 @@ export function moveQueuedMessage(id: string, direction: "up" | "down"): boolean
   const other = candidates[candidates.indexOf(entry) + (direction === "up" ? -1 : 1)];
   // A prior edit or move can change either entry or which neighbour it has.
   const pending = queuedMessageSettled(id) ?? (other && queuedMessageSettled(other.id));
-  if (pending) return pending.then(() => moveQueuedMessage(id, direction));
+  if (pending) return pending.then(() => moveQueuedMessage(id, direction, expectedPair));
   if (!other) return false;
   if (unverified.has(id) || unverified.has(other.id) ||
       admitting.has(id) || admitting.has(other.id) || taken.has(id) || taken.has(other.id)) {
     throw new Error("This message is being delivered.");
   }
+  if (expectedPair !== undefined && (!Array.isArray(expectedPair) || expectedPair.length !== 2
+      || !matchesReview(entry, expectedPair[0]) || !matchesReview(other, expectedPair[1]))) return false;
   const storing = stageEdit({ before: entry, after: other, swap: true });
   return storing ? storing.then(() => true) : true;
 }

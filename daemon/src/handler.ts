@@ -4506,8 +4506,11 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
 
       case "move_queued_message": {
         await queueEntryTaken(cmd.queueId);
-        const moved = await convStore.moveQueuedMessage(cmd.queueId, cmd.direction);
-        if (moved || convStore.getQueuedMessageById(cmd.queueId)) {
+        const moved = await convStore.moveQueuedMessage(cmd.queueId, cmd.direction, cmd.expectedPair);
+        if (!moved && cmd.expectedPair !== undefined) {
+          server.sendTo(client, { type: "error", reqId: cmd.reqId, message: "The queue changed. Review it and try again." });
+          server.sendTo(client, { type: "queue_updated", messages: queuedMessagesFor(client) });
+        } else if (moved || convStore.getQueuedMessageById(cmd.queueId)) {
           if (!moved) await convStore.queuedChangesStored();
           server.sendTo(client, { type: "ack", reqId: cmd.reqId });
         } else server.sendTo(client, { type: "error", reqId: cmd.reqId, message: `Queued message ${cmd.queueId} not found` });

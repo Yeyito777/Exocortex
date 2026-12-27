@@ -1199,6 +1199,57 @@ test("a refused cancellation is not acknowledged on retry just because the promp
   await finish();
 });
 
+test.each(["timing", "photos", "removed", "last", "cross-chat", "pending swap", "unrelated"])(
+  "a guarded move swaps only the reviewed pair (%s)", async mode => {
+    const { id, client } = await opened();
+    convStore.setActiveJob(id, new AbortController(), ++clock);
+    const other = convStore.generateId();
+    ids.push(other);
+    convStore.create(other, "openai", "gpt-6.1-sol", "other");
+    const global = mode === "cross-chat";
+    const photos = ["YQ==", "Yg=="].map(base64 => ({ mediaType: "image/png" as const, base64, sizeBytes: 1 }));
+    const add = (key: string, images?: typeof photos) => global
+      ? convStore.pushGlobalIdleQueuedMessage(key === "b" ? other : id, key, images, { id: key, waitTarget: delayed })
+      : convStore.pushQueuedMessage(id, key, "next-turn", images, null, undefined, key);
+    const a = await add("a"), b = await add("b", photos);
+    if (mode !== "last") await add("c");
+    const expectedPair = [a, b].map(entry => ({ id: entry.id, timing: entry.timing, content: queueContentHash(entry) }));
+    const disk = await stopDisk(path);
+    try {
+      if (mode === "removed" || mode === "last") convStore.removeQueuedMessageById("b");
+      if (mode === "timing") convStore.updateQueuedMessage("a", "a", "message-end");
+      if (mode === "photos" || global) convStore.updateQueuedMessage("b", "b", b.timing, photos.toReversed());
+      if (mode === "unrelated") convStore.updateQueuedMessage("c", "new", "next-turn");
+      const prior = mode === "pending swap" ? convStore.moveQueuedMessage("b", "down") : undefined;
+      client.send({ type: "move_queued_message", reqId: "move", queueId: "a", direction: "down", expectedPair });
+      client.send({ type: "get_history_revisions", reqId: "barrier", convIds: [] });
+      await client.wait(event => event.reqId === "barrier", "the move to arrive");
+      disk.release();
+      if (prior) expect(await prior).toBe(true);
+      const outcome = await client.wait(event => event.reqId === "move", "the guarded move");
+      await convStore.queuedChangesStored();
+      const expected = mode === "unrelated" ? ["b", "a", "new"] : mode === "pending swap" ? ["a", "c", "b"]
+        : mode === "removed" ? ["a", "c"] : mode === "last" ? ["a"] : ["a", "b", "c"];
+      expect(persistence.loadQueuedMessages().map(entry => entry.text)).toEqual(expected);
+      expect(convStore.listQueuedMessages().map(entry => entry.text)).toEqual(expected);
+      expect(outcome).toMatchObject(mode === "unrelated" ? { type: "ack" }
+        : { type: "error", message: expect.stringContaining("queue changed") });
+      if (global) {
+        const fresh = convStore.listQueuedMessages().slice(0, 2).map(entry => ({
+          id: entry.id, timing: entry.timing, content: queueContentHash(entry),
+        }));
+        client.send({ type: "move_queued_message", reqId: "retry", queueId: "a", direction: "down", expectedPair: fresh });
+        expect((await client.wait(event => event.reqId === "retry", "the reviewed cross-chat move")).type).toBe("ack");
+        expect([...queued()]).toEqual(["b", "a", "c"]);
+      }
+    } finally {
+      disk.release();
+      for (const chat of [id, other]) convStore.clearQueuedMessages(chat);
+      convStore.clearActiveJob(id);
+    }
+  },
+);
+
 test.each(["up", "down", "refused", "later snapshot", "same pair", "next pair", "removed", "already offered"])("a move changes only a stored pair (%s)", async mode => {
   const { id, client } = await opened();
   convStore.setActiveJob(id, new AbortController(), ++clock);

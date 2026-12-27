@@ -1247,11 +1247,20 @@ export interface UpdateQueuedMessageCommand {
   images?: ImageAttachment[];
 }
 
+/** A queued prompt as reviewed by a client. Content uses queueContentHash. */
+export interface ReviewedQueueEntry {
+  id: string;
+  timing: QueueTiming;
+  content: string;
+}
+
 export interface MoveQueuedMessageCommand {
   type: "move_queued_message";
   reqId?: string;
   queueId: string;
   direction: "up" | "down";
+  /** The moving entry followed by the neighbour it should trade places with. */
+  expectedPair?: [ReviewedQueueEntry, ReviewedQueueEntry];
 }
 
 export interface UnwindConversationCommand {
@@ -1269,7 +1278,7 @@ export interface UnwindConversationCommand {
   /** Last canonical prompt in the reviewed suffix. Refuse to remove newer prompts. */
   expectedLastUser?: { index: number; startedAt?: number; messageId?: string; fingerprint?: string };
   /** Queued follow-ups the requester saw and agreed to discard. Content uses queueContentHash. */
-  expectedQueue?: { id: string; timing: QueueTiming; content: string }[];
+  expectedQueue?: ReviewedQueueEntry[];
 }
 
 export interface SetSystemInstructionsCommand {
