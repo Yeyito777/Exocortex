@@ -1439,6 +1439,15 @@ describe("optimistic conversation creation", () => {
     expect(isOptimisticConversation(state.sidebar, "new-conv")).toBe(false);
   });
 
+  test.each(["history", undefined, "turn_1000_9_other"])("an unrelated failure on a provisional chat never removes its row (%s)", reqId => {
+    const state = sentDraft();
+    handleEvent({ type: "error", convId: "new-conv", reqId, message: "unrelated" }, state,
+      { ...daemon, hasUnresolvedCreation: convId => convId === "new-conv" });
+    expect(isOptimisticConversation(state.sidebar, "new-conv")).toBe(true);
+    expect(state.convId).toBe("new-conv");
+    expect(state.pendingAI).not.toBeNull();
+  });
+
   test("a rejected creation reports the error and returns to the draft", () => {
     const state = sentDraft();
 

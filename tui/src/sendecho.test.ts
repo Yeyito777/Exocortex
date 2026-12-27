@@ -151,6 +151,20 @@ describe("optimistic direct sends", () => {
     expect(local.metadata?.directSendId).toBe("deferred-id");
   });
 
+  test.each(["confirmed peer", "newer pending"])("a late error at the same clock cannot hide a %s turn", mode => {
+    const state = openState(), daemon = fakeDaemon();
+    if (mode === "confirmed peer") {
+      state.pendingAI = createPendingAI(1000, MODEL);
+      state.pendingAI.metadata!.streamTurnId = "phone";
+    } else {
+      const newer = send(state, "more", 1000);
+      newer.metadata!.directSendId = "second";
+    }
+    const current = state.pendingAI;
+    handleEvent({ type: "error", convId: CONV, reqId: turnRequestId(1000, 1, "old"), message: "late" }, state, daemon);
+    expect(state.pendingAI).toBe(current);
+  });
+
   test("a phone turn at the same time cannot confirm or erase a refused terminal send", () => {
     const state = openState(), daemon = fakeDaemon();
     const local = send(state, "terminal", 1000);

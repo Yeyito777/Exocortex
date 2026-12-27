@@ -71,7 +71,7 @@ import { failBtwRequest, handleBtwEvent } from "./btw/events";
 import { noteImmediateQueuedDeliveries, settleRejectedQueueRequest } from "./queue";
 import { confirmDirectSendRequest, restoreFailedSends, restoreUnconfirmedSends, settleRejectedDirectSend } from "./sendecho";
 import { formatChronoResult } from "./chronoschedule";
-import { turnRequestStartedAt } from "./request-ids";
+import { turnRequestDirectSendId, turnRequestStartedAt } from "./request-ids";
 import { applyMachineResources, machineResourcesBootstrapped } from "./machine-resources";
 import { handleResourcesBreakdownEvent, isResourcesBreakdownError } from "./resourcespanel";
 import { scratchpadHash } from "@exocortex/shared/scratchpad";
@@ -87,6 +87,9 @@ export function browserOpenCommand(url: string, platform: NodeJS.Platform = proc
 
 /** Whether `reqId` belongs to the turn-starting command that created the current pendingAI. */
 function isFailedSendOfPendingAI(state: RenderState, reqId: string | undefined): boolean {
+  // Direct sends with ids settle by identity in takeRejectedDirectSend.
+  // A timestamp alone also cannot identify a daemon-confirmed peer turn.
+  if (turnRequestDirectSendId(reqId) || state.pendingAI?.metadata?.streamTurnId) return false;
   const startedAt = turnRequestStartedAt(reqId);
   return startedAt !== null && startedAt === state.pendingAI?.metadata?.startedAt;
 }
@@ -187,7 +190,11 @@ export function handleEvent(
       }
       // The daemon rejected a creation shown optimistically. Its row goes now;
       // an opened one returns to the draft once the error is shown below.
-      const rejectedCreation = event.convId !== undefined && removeOptimisticConversation(state.sidebar, event.convId);
+      // A follow-up may fail first. While the creation itself still
+      // awaits a reply, preserve both its row and the pending response.
+      const creating = !!event.convId && state.sidebar.optimisticConversationIds.has(event.convId)
+        && daemon.hasUnresolvedCreation?.(event.convId);
+      const rejectedCreation = !creating && event.convId !== undefined && removeOptimisticConversation(state.sidebar, event.convId);
       // Rejected queue/BTW mutations settle the optimistic UI they created.
       const rejectedQueueEntry = settleRejectedQueueRequest(state, event.reqId, event.message);
       // Sent from the chat view: its bubble says it was not delivered.
@@ -231,7 +238,7 @@ export function handleEvent(
       // it. Unrelated errors on this conversation (a rejected /instructions
       // while streaming, an older-history page) must not hide the live turn.
       if (event.convId === state.convId && state.pendingAI && state.pendingAI.blocks.length === 0
-          && (rejectedCreation || isFailedSendOfPendingAI(state, event.reqId))) clearPendingAI(state);
+          && !creating && (rejectedCreation || isFailedSendOfPendingAI(state, event.reqId))) clearPendingAI(state);
       if (event.quiet) break;
       pushSystemMessage(state, /^Unknown command: provider_proxy\b/.test(event.message)
         ? "✗ The connected Exocortex daemon does not support /proxy; update it."

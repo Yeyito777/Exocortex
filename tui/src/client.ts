@@ -771,6 +771,14 @@ export class DaemonClient {
     this.send({ type: "unsubscribe", convId });
   }
 
+  /** The matching response is retired before it reaches the event handler. */
+  hasUnresolvedCreation(convId: string): boolean {
+    for (const { command } of this.unresolvedSendCommands.values()) {
+      if (command.type === "new_conversation" && command.convId === convId) return true;
+    }
+    return false;
+  }
+
   /** A slow admission is still replayable even after the UI's fallback timeout. */
   hasUnresolvedSend(convId: string, startedAt: number): boolean {
     for (const { command } of this.unresolvedSendCommands.values()) {
@@ -1832,6 +1840,9 @@ export class DaemonClient {
       if (!pending) return false;
       if (event.type === "error" && event.reason === "daemon_shutting_down") return true;
       if (pending.command.type === "new_conversation") {
+        // Some validation errors only echo the request id. The client
+        // reserved this id, so its optimistic row still has to settle.
+        if (event.type === "error") event.convId ??= pending.command.convId;
         // The first write may have landed before the link broke. The daemon
         // rejects both existing and deleted ids with the same error. Verify
         // existence without opening the chat or disturbing the user's focus.
