@@ -140,6 +140,36 @@ describe("sidebar display rows cache", () => {
     expect(ids(sidebar)).toEqual(["d", "b"]);
   });
 
+  test("search reuses the filtered order through activity but refreshes after title, folder and query changes", () => {
+    const sidebar = sidebarWith("tree");
+    sidebar.search = { barOpen: false, barMode: "search", barInput: "", query: "b", highlightsVisible: true } as SidebarState["search"];
+    const filtered = buildDisplayRows(sidebar);
+    expect(ids(sidebar)).toEqual(["box", "b"]);
+    updateConversation(sidebar, conversation("b", 2, { streaming: true }));
+    expect(buildDisplayRows(sidebar)).toBe(filtered);
+    updateConversation(sidebar, conversation("b", 2, { title: "renamed" }));
+    expect(ids(sidebar)).toEqual(["box"]);
+    editConversation(sidebar, sidebar.conversations[2]!, { title: "Beta" });
+    expect(ids(sidebar)).toEqual(["box", "c"]);
+    editFolder(sidebar, sidebar.folders[0]!, { name: "renamed" });
+    expect(ids(sidebar)).toEqual(["c"]);
+    sidebar.search!.query = "renamed";
+    expect(ids(sidebar)).toEqual(["box", "b"]);
+  });
+
+  test("search shows the Pinned label only at the top level, including after a tree focus change", () => {
+    const sidebar = sidebarWith("tree");
+    sidebar.folders.push(folder("next", 5));
+    editConversation(sidebar, sidebar.conversations[0]!, { pinned: true });
+    sidebar.search = { barOpen: false, barMode: "search", barInput: "", query: "a", highlightsVisible: true } as SidebarState["search"];
+    expect(ids(sidebar)).toEqual(["label", "a"]);
+    sidebar.currentFolderId = "box";
+    expect(ids(sidebar)).toEqual(["a"]);
+    const inside = buildDisplayRows(sidebar);
+    sidebar.currentFolderId = "next";
+    expect(buildDisplayRows(sidebar)).toBe(inside);
+  });
+
   test("a search lists its matches and the cached layout returns after it", () => {
     const sidebar = sidebarWith("tree");
     const unfiltered = buildDisplayRows(sidebar);

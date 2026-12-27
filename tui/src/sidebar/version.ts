@@ -14,6 +14,7 @@ import type { ConversationSummary, FolderSummary } from "../messages";
 
 const versions = new WeakMap<object, number>();
 const layoutVersions = new WeakMap<object, number>();
+const searchVersions = new WeakMap<object, number>();
 
 export const SIDEBAR_VERSION_CHECK = process.env.EXOCORTEX_SIDEBAR_VERSION_CHECK === "1";
 
@@ -27,21 +28,27 @@ export function sidebarLayoutVersion(sidebar: object): number {
   return layoutVersions.get(sidebar) ?? 0;
 }
 
+/** Filtering adds titles and folder names to the unfiltered layout inputs. */
+export function sidebarSearchVersion(sidebar: object): number {
+  return searchVersions.get(sidebar) ?? 0;
+}
+
 /** The sidebar's lists changed in place. */
-export function touchSidebar(sidebar: object, layoutChanged = true): void {
+export function touchSidebar(sidebar: object, layoutChanged = true, renamed = false): void {
   const version = sidebarListVersion(sidebar) + 1;
   versions.set(sidebar, version);
   if (layoutChanged) layoutVersions.set(sidebar, version);
+  if (layoutChanged || renamed) searchVersions.set(sidebar, version);
 }
 
 export function editConversation(sidebar: object, conversation: ConversationSummary, changes: Partial<ConversationSummary>): void {
   Object.assign(conversation, changes);
-  touchSidebar(sidebar, "id" in changes || "folderId" in changes || "pinned" in changes || "sortOrder" in changes);
+  touchSidebar(sidebar, "id" in changes || "folderId" in changes || "pinned" in changes || "sortOrder" in changes, "title" in changes);
 }
 
 export function editFolder(sidebar: object, folder: FolderSummary, changes: Partial<FolderSummary>): void {
   Object.assign(folder, changes);
-  touchSidebar(sidebar, "id" in changes || "parentId" in changes || "pinned" in changes || "sortOrder" in changes);
+  touchSidebar(sidebar, "id" in changes || "parentId" in changes || "pinned" in changes || "sortOrder" in changes, "name" in changes);
 }
 
 /** A version-keyed cache hit that a full recompute contradicts: an in-place edit skipped the bump. */

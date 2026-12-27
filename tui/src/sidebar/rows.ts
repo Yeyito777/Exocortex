@@ -3,7 +3,7 @@ import type { SidebarSelectableItem } from "./items";
 import type { SidebarPromptState } from "./prompt";
 import { sidebarPromptAutocompleteVisibleRows } from "./prompt";
 import { compareSidebarOrder } from "./order";
-import { assertNoUnversionedEdit, SIDEBAR_VERSION_CHECK, sidebarLayoutVersion } from "./version";
+import { assertNoUnversionedEdit, SIDEBAR_VERSION_CHECK, sidebarLayoutVersion, sidebarSearchVersion } from "./version";
 import { isTreeFolderView, type SidebarFolderView } from "./tree";
 import {
   getActiveSidebarSearchQuery,
@@ -78,18 +78,23 @@ function buildTreeDisplayRows(sidebar: SidebarRowsState): DisplayRow[] {
 }
 
 // In the tree the current folder follows the cursor. Only navigate mode
-// filters rows by it. Search bypasses this cache in both modes.
-function layoutFolder(sidebar: SidebarRowsState): string | null {
+// filters rows by it. In search, it controls the Pinned label in both modes.
+function layoutFolderKey(sidebar: SidebarRowsState, query: string | null): string | null | boolean {
+  if (query) return !sidebar.currentFolderId;
   return isTreeFolderView(sidebar) ? null : sidebar.currentFolderId;
 }
 
-/** Every input the layout without a search reads, in order. */
+/** Every input the layout reads, in order. */
 function collectDisplayRowInputs(sidebar: SidebarRowsState, out: unknown[]): void {
-  out.push(sidebar.folderView, layoutFolder(sidebar), sidebar.folders.length);
+  const query = getActiveSidebarSearchQuery(sidebar);
+  out.push(sidebar.folderView, layoutFolderKey(sidebar, query), query, sidebar.folders.length);
   for (const folder of sidebar.folders) out.push(folder.id, folder.parentId ?? null, folder.pinned, folder.sortOrder);
   out.push(sidebar.conversations.length);
   for (const conv of sidebar.conversations) out.push(conv.id, conv.folderId ?? null, conv.pinned, conv.sortOrder);
-  if (isTreeFolderView(sidebar)) {
+  if (query) {
+    for (const folder of sidebar.folders) out.push(folder.name);
+    for (const conv of sidebar.conversations) out.push(conv.title);
+  } else if (isTreeFolderView(sidebar)) {
     out.push(sidebar.expandedFolderIds?.size ?? 0);
     for (const id of sidebar.expandedFolderIds ?? []) out.push(id);
   }
@@ -114,17 +119,18 @@ interface DisplayRowsCache {
   conversations: ConversationSummary[];
   folders: FolderSummary[];
   version: number;
+  query: string | null;
   folderView: SidebarFolderView | undefined;
-  currentFolderId: string | null;
+  folderKey: ReturnType<typeof layoutFolderKey>;
   expanded: string[];
   rows: readonly DisplayRow[];
   /** Under SIDEBAR_VERSION_CHECK: every input, to catch an edit that skipped the bump. */
   inputs: unknown[] | null;
 }
 const displayRowsCaches = new WeakMap<SidebarRowsState, DisplayRowsCache>();
-// Shift+H/L follows tree order through collapsed folders. Keep that layout
-// separately so a jump neither displaces the visible rows nor rebuilds both.
-const allFolderRowsCaches = new WeakMap<SidebarRowsState, DisplayRowsCache>();
+// A flat search or a Shift+H/L jump through collapsed folders should not
+// displace the ordinary layout. Only the most recent of these is kept.
+const alternateRowsCaches = new WeakMap<SidebarRowsState, DisplayRowsCache>();
 
 function expandedIds(sidebar: SidebarRowsState): string[] {
   return isTreeFolderView(sidebar) ? [...(sidebar.expandedFolderIds ?? [])] : [];
@@ -142,28 +148,28 @@ function collectAll(sidebar: SidebarRowsState): unknown[] {
  * defined in one place. The result is shared between calls: never mutate it.
  */
 export function buildDisplayRows(sidebar: SidebarRowsState, scope: "visible" | "all-folders" = "visible"): readonly DisplayRow[] {
-  const activeQuery = getActiveSidebarSearchQuery(sidebar);
-  if (activeQuery) return buildUncachedDisplayRows(sidebar, activeQuery);
-  const allFolders = scope === "all-folders" && isTreeFolderView(sidebar) && sidebar.folders.length > 0;
-  const caches = allFolders ? allFolderRowsCaches : displayRowsCaches;
-  const version = sidebarLayoutVersion(sidebar);
-  const expanded = allFolders ? [] : expandedIds(sidebar);
+  const query = getActiveSidebarSearchQuery(sidebar);
+  const allFolders = !query && scope === "all-folders" && isTreeFolderView(sidebar) && sidebar.folders.length > 0;
+  const caches = query || allFolders ? alternateRowsCaches : displayRowsCaches;
+  const version = query ? sidebarSearchVersion(sidebar) : sidebarLayoutVersion(sidebar);
+  const expanded = query || allFolders ? [] : expandedIds(sidebar);
   const cached = caches.get(sidebar);
   if (cached
+    && cached.query === query
     && cached.conversations === sidebar.conversations
     && cached.folders === sidebar.folders
     && cached.version === version
     && cached.folderView === sidebar.folderView
-    && cached.currentFolderId === layoutFolder(sidebar)
+    && cached.folderKey === layoutFolderKey(sidebar, query)
     && sameInputs(cached.expanded, expanded)) {
     if (cached.inputs) assertNoUnversionedEdit("rows", cached.inputs, collectAll(allFolders ? expandAll(sidebar) : sidebar));
     return cached.rows;
   }
   const layout = allFolders ? expandAll(sidebar) : sidebar;
-  const rows = buildUncachedDisplayRows(layout, null);
+  const rows = buildUncachedDisplayRows(layout, query);
   caches.set(sidebar, {
-    conversations: sidebar.conversations, folders: sidebar.folders, version,
-    folderView: sidebar.folderView, currentFolderId: layoutFolder(sidebar), expanded, rows,
+    conversations: sidebar.conversations, folders: sidebar.folders, version, query,
+    folderView: sidebar.folderView, folderKey: layoutFolderKey(sidebar, query), expanded, rows,
     inputs: SIDEBAR_VERSION_CHECK ? collectAll(layout) : null,
   });
   return rows;
