@@ -710,6 +710,12 @@ export function clearStreamingTailMessages(state: RenderState): void {
   state.streamingTailMessages = [];
 }
 
+/** Fresh navigation supersedes jumps waiting for an older page or folded work. */
+export function cancelPendingHistoryNavigation(state: RenderState): void {
+  state.pendingHistoryNavigation = null;
+  state.searchAfterElidedLoad = null;
+}
+
 export function resetHistoryPagination(state: RenderState): void {
   state.historyStartIndex = 0;
   state.historyStartBlockIndex = 0;

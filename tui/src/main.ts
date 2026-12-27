@@ -66,7 +66,7 @@ import {
   IMAGE_CLIP_QUERY, parseImageClipReport,
 } from "./smoothscroll";
 import { enter_alt, leave_alt, hide_cursor, show_cursor, enable_bracketed_paste, disable_bracketed_paste, query_clipboard_paste_events, enable_clipboard_paste_events, disable_clipboard_paste_events, enable_kitty_kbd, disable_kitty_kbd, enable_mouse, disable_mouse, enable_focus_events, disable_focus_events, set_cursor_color, reset_cursor_color } from "./terminal";
-import { chatViewActive, createInitialState, isStreaming, canInterrupt, clearPendingAI, clearStreamingTailMessages, markStoppedLocally, isActiveConversationLoading, isProvisionalStale, modelSupportsImages, newConversationSelection, noConversationOpen, noteConversationOpenRequest, settleConversationRead, pushSystemMessage, resetDraftConversationState, resetHistoryPagination, resetNewConversationDefaults, resetToolOutputState } from "./state";
+import { cancelPendingHistoryNavigation, chatViewActive, createInitialState, isStreaming, canInterrupt, clearPendingAI, clearStreamingTailMessages, markStoppedLocally, isActiveConversationLoading, isProvisionalStale, modelSupportsImages, newConversationSelection, noConversationOpen, noteConversationOpenRequest, settleConversationRead, pushSystemMessage, resetDraftConversationState, resetHistoryPagination, resetNewConversationDefaults, resetToolOutputState } from "./state";
 import { workingRowVisible } from "./conversation";
 import { createMessageMetadata, createPendingAI, type ImageAttachment, type MessageQuote, type UserMessage } from "./messages";
 import { takeReplyTarget } from "./chatreply";
@@ -2190,7 +2190,10 @@ function handleKey(key: KeyEvent, next?: InputEvent): void {
     renderAfterLocalUiMutation();
     return;
   }
-  if (voiceInput?.handleKey(key)) return;
+  if (voiceInput?.handleKey(key)) {
+    if (key.event !== "release") cancelPendingHistoryNavigation(state);
+    return;
+  }
   if (key.event === "release") return;
 
   if (isAnyHistoryFocused(state)) {
@@ -2401,7 +2404,7 @@ function handleMouse(ev: MouseEvent, moreWheelTicks: boolean): void {
   if (ev.action === "press") inputGeneration++;
   // Hidden old-route controls must not remain clickable during the transition.
   if (state.sshConnecting) return;
-  if (ev.action !== "motion") state.pendingHistoryNavigation = null;
+  if (ev.action !== "motion") cancelPendingHistoryNavigation(state);
   if (voiceInput?.isBlockingMouse()) return;
   // The /instructions modal ignores the mouse rather than risk losing edits.
   if (state.instructionsModal) {
@@ -2450,7 +2453,7 @@ function handleMouse(ev: MouseEvent, moreWheelTicks: boolean): void {
         || state.sidebar.actionMenu?.selection !== prevSidebarActionSelection
         || state.historyCursor.row !== prevCursorRow
         || state.historyCursor.col !== prevCursorCol) {
-      state.pendingHistoryNavigation = null;
+      cancelPendingHistoryNavigation(state);
       renderAfterLocalUiMutation();
     } else if (taskPanelHoverChanged(state)) {
       renderAfterLocalUiMutation();

@@ -372,7 +372,7 @@ describe("elided history blocks", () => {
     expect(state.historyLines[state.historyCursor.row]).toContain("needle-latest");
   });
 
-  test.each(["new query", ":noh", "prompt edit", "insert key", "sidebar selection"])("a late folded result leaves a subsequent %s alone", action => {
+  test.each(["new query", ":noh", "prompt edit", "insert key", "j into prompt", "visual selection", "history movement", "sidebar selection"])("a late folded result leaves a subsequent %s alone", action => {
     const state = foldedState();
     const { daemon, requests } = fakeDaemon();
     openSearchBar(state, "forward");
@@ -385,6 +385,15 @@ describe("elided history blocks", () => {
       handleFocusedKey({ type: "char", char: "i" }, state);
       expect(state.chatFocus).toBe("prompt");
       expect(state.vim.mode).toBe("insert");
+    } else if (action === "j into prompt") {
+      state.historyCursor = { row: state.historyLines.length - 1, col: 0 };
+      handleFocusedKey({ type: "char", char: "j" }, state);
+      expect(state.chatFocus).toBe("prompt");
+    } else if (action === "visual selection") {
+      handleFocusedKey({ type: "char", char: "v" }, state);
+      expect(state.vim.mode).toBe("visual");
+    } else if (action === "history movement") {
+      handleFocusedKey({ type: "char", char: "k" }, state);
     } else if (action === "sidebar selection") focusSidebar(state);
     else if (action === ":noh") {
       openCommandBar(state);

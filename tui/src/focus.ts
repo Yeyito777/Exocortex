@@ -14,7 +14,7 @@
 import type { InputEvent, KeyEvent } from "./input";
 import type { MoveSidebarItemsOptions, SidebarItemRef } from "./protocol";
 import type { RenderState } from "./state";
-import { focusBtw, offersChatView, sidebarChatView, focusPrompt, focusHistory, focusSidebar, modelSupportsImages, pushSystemMessage } from "./state";
+import { cancelPendingHistoryNavigation, focusBtw, offersChatView, sidebarChatView, focusPrompt, focusHistory, focusSidebar, modelSupportsImages, pushSystemMessage } from "./state";
 import { clearReplyTarget, startReplyAtHistoryCursor } from "./chatreply";
 import { resolveAction, sidebarTopShortcutIndex } from "./keybinds";
 import { handleChatKey } from "./chat";
@@ -230,8 +230,7 @@ export function handleFocusedKey(
   onAsyncUiMutation?: AsyncUiMutationCallback,
   pathCompletionProvider?: PathCompletionProvider,
 ): KeyResult {
-  // A fresh input supersedes any jump still waiting for an older page.
-  if (key.event !== "release") state.pendingHistoryNavigation = null;
+  if (key.event !== "release") cancelPendingHistoryNavigation(state);
   // Ctrl-C is always quit, regardless of focused panel, prompt/modal, or vim state.
   if (key.type === "ctrl-c") return { type: "quit" };
 
