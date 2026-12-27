@@ -2,8 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { createInitialState } from "./state";
 import { clearPreferredProvider } from "./preferences";
 import { tryCommand } from "./commands";
-import { applyInlineCommands } from "./inlineeffort";
-import { updateAutocomplete } from "./autocomplete";
+import { applyInlineCommands, previewInlineCommands } from "./inlineeffort";
+import { cycleAutocomplete, updateAutocomplete } from "./autocomplete";
+import { expandMacros } from "./macros";
 import { getPromptHighlightRanges } from "./prompthighlight";
 import { commandCompletions, inlineSlashCompletions, resolveSlashShorthands } from "./slashsearch";
 
@@ -126,6 +127,44 @@ describe("slash shorthand resolution", () => {
     expect(commandCompletions(state, "/e edium")[0]?.name).toBe("/queue Edium");
     expect(resolveSlashShorthands(state, "/e edium")).toBe("/e edium");
     expect(resolveSlashShorthands(state, "/e high")).toBe("/effort high");
+  });
+
+  test("a shorthand inside a /queue title cannot redirect the wait to a different chat", () => {
+    const state = fixture();
+    state.sidebar.conversations = ["Review /effort lo", "Review /effort low", "Review"].map((title, i) => ({
+      id: "review-" + i, title, provider: "openai", model: "gpt-5.4", effort: "high", fastMode: false,
+      createdAt: i, updatedAt: i, messageCount: 0, marked: false, pinned: false, streaming: false, unread: false, sortOrder: i,
+    }));
+    for (const prefix of ["", "please "]) {
+      const text = prefix + "/queue Review /effort lo after /effort med";
+      const resolved = resolveSlashShorthands(state, text);
+      expect(previewInlineCommands(resolved, state)).toMatchObject({
+        queue: { type: "conversation", convId: "review-0", label: "Review /effort lo" }, efforts: ["medium"],
+      });
+      expect(resolved).toBe(prefix + "/queue Review /effort lo after /effort medium");
+    }
+  });
+
+  test("an inline /queue target owns its slash words in the popup and leaves message macros alone", () => {
+    const state = fixture();
+    state.sidebar.conversations = [{
+      id: "review", title: "Review /go", provider: "openai", model: "gpt-5.4", effort: "high", fastMode: false,
+      createdAt: 1, updatedAt: 1, messageCount: 0, marked: false, pinned: false, streaming: false, unread: false, sortOrder: 1,
+    }];
+    const prefix = "please /queue Review /go";
+    state.inputBuffer = prefix + " after /go";
+    state.cursorPos = prefix.length;
+    updateAutocomplete(state);
+    expect(state.autocomplete?.tokenStart).toBe("please ".length);
+    expect(state.autocomplete?.matches[0]?.name).toBe("Review /go");
+    cycleAutocomplete(state, 1);
+    expect(state.inputBuffer).toBe(prefix + " after /go");
+    state.cursorPos = state.inputBuffer.length;
+    updateAutocomplete(state);
+    expect(state.autocomplete?.matches[0]?.name).toBe("/go");
+    const parsed = previewInlineCommands(resolveSlashShorthands(state, state.inputBuffer), state);
+    expect(parsed.queue).toEqual({ type: "conversation", convId: "review", label: "Review /go" });
+    expect(expandMacros(parsed.text)).toBe("please after Go ahead and implement that");
   });
 
   test("both /queue popups rank only possible matches, including chat IDs", () => {

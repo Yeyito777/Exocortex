@@ -18,7 +18,7 @@
 
 import type { RenderState } from "./state";
 import type { CompletionItem } from "./commands";
-import { commandCompletions, completionInsertText, inlineSlashCompletions, type SlashCompletion } from "./slashsearch";
+import { commandCompletions, completionInsertText, inlineSlashCompletions, slashRoots, type SlashCompletion } from "./slashsearch";
 import { macroParseContext } from "./commands";
 import { macroCompletions } from "./usermacros/guide";
 import { isMacroCommandText } from "./usermacros/parse";
@@ -96,9 +96,9 @@ function atWordBoundary(input: string, pos: number): boolean {
  * Returns the token text and its start offset, or null.
  */
 function extractSlashToken(
-  input: string,
-  cursorPos: number,
+  state: RenderState,
 ): { token: string; start: number } | null {
+  const { inputBuffer: input, cursorPos } = state;
   const safeCursor = Math.max(0, Math.min(cursorPos, input.length));
   if (safeCursor <= 0) return null;
 
@@ -113,6 +113,11 @@ function extractSlashToken(
   let slash = input.lastIndexOf("/", searchFrom);
   while (slash >= segmentStart) {
     if (atWordBoundary(input, slash)) {
+      // A slash inside a matched title belongs to the /queue completion.
+      if (slash > 0 && input.lastIndexOf("/queue", slash - 1) >= 0) {
+        const owner = slashRoots(state, input).find(root => root.start < slash && (root.targetEnd ?? 0) > slash);
+        if (owner) slash = owner.start;
+      }
       return { token: input.slice(slash, safeCursor), start: slash };
     }
     slash = input.lastIndexOf("/", slash - 1);
@@ -160,7 +165,7 @@ export function updateAutocomplete(state: RenderState): void {
   }
 
   // Mid-message slash autocomplete: macros plus explicitly registered inline commands
-  const slashToken = extractSlashToken(state.inputBuffer, state.cursorPos);
+  const slashToken = extractSlashToken(state);
   // Both registries search the same sidebar for /queue. After the full
   // command misses, only a different token or a shorter prefix can match.
   const searchedQueue = slashToken?.start === firstNonWs && state.cursorPos === state.inputBuffer.length

@@ -14,8 +14,7 @@ import { macroErrorRange } from "./usermacros/guide";
 import { isMacroCommandText, parseMacroCommand } from "./usermacros/parse";
 import { isMacroName, getMacroArgs, macroEnvironmentForState } from "./macros";
 import { INLINE_COMMANDS, getInlineCommandArgs } from "./inlineeffort";
-import { matchQueueTargetAfterCommand } from "./queuetargets";
-import { findSlashShorthands, slashWordFrom, wordFrom } from "./slashsearch";
+import { findSlashShorthands, slashRoots, wordFrom, type SlashRoot } from "./slashsearch";
 import { theme } from "./theme";
 
 // ── Valid names & args ────────────────────────────────────────────
@@ -69,14 +68,14 @@ interface Span { start: number; end: number; color?: string }
  */
 function findCommandSpans(
   buffer: string,
+  roots: readonly SlashRoot[],
   getValidArgs: (baseName: string) => Record<string, Set<string>>,
   getProvidersWithCustomModels: () => Set<string>,
-  getQueueTargetEnd: (commandEnd: number) => number | null,
 ): Span[] {
   const spans: Span[] = [];
   const promptStart = buffer.search(/\S/);
 
-  for (let firstWord = slashWordFrom(buffer, 0); firstWord; firstWord = slashWordFrom(buffer, firstWord.end)) {
+  for (const firstWord of roots) {
     // Commands are only commands at the start of a prompt.  Macros and
     // explicitly registered inline commands can appear anywhere.
     const baseCmd = firstWord.word;
@@ -86,7 +85,7 @@ function findCommandSpans(
     let spanEnd = firstWord.end;
 
     if (baseCmd === "/queue") {
-      spanEnd = getQueueTargetEnd(firstWord.end) ?? spanEnd;
+      spanEnd = firstWord.targetEnd ?? spanEnd;
       spans.push({ start: firstWord.start, end: spanEnd });
       continue;
     }
@@ -114,11 +113,12 @@ function findCommandSpans(
   return spans;
 }
 
-function commandSpans(state: RenderState, buffer: string): Span[] {
+function commandSpans(state: RenderState, buffer: string, roots = slashRoots(state, buffer, true)): Span[] {
   const validArgsByBase = new Map<string, Record<string, Set<string>>>();
   let providersWithCustomModels: Set<string> | null = null;
   return findCommandSpans(
     buffer,
+    roots,
     (baseName) => {
       let validArgs = validArgsByBase.get(baseName);
       if (!validArgs) {
@@ -128,7 +128,6 @@ function commandSpans(state: RenderState, buffer: string): Span[] {
       return validArgs;
     },
     () => providersWithCustomModels ??= customModelProviders(state),
-    (commandEnd) => matchQueueTargetAfterCommand(state, buffer, commandEnd)?.end ?? null,
   );
 }
 
@@ -160,10 +159,11 @@ function macroCommandSpans(state: RenderState, buffer: string): Span[] {
 export function getPromptHighlightRanges(state: RenderState, buffer: string): Span[] {
   if (!buffer.includes("/")) return [];
   if (isMacroCommandText(buffer)) return macroCommandSpans(state, buffer);
-  const spans = commandSpans(state, buffer);
+  const roots = slashRoots(state, buffer, true);
+  const spans = commandSpans(state, buffer, roots);
 
   // Shorthand args Enter would resolve ("/model opus") are sendable, so they highlight too.
-  for (const shorthand of findSlashShorthands(state, buffer)) {
+  for (const shorthand of findSlashShorthands(state, buffer, roots)) {
     const span = spans.find(candidate => candidate.start === shorthand.start);
     if (span) span.end = Math.max(span.end, shorthand.end);
     else spans.push({ start: shorthand.start, end: shorthand.end });

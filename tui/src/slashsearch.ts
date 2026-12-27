@@ -12,7 +12,7 @@ import type { RenderState } from "./state";
 import { commandList, getCommandArgs, type CompletionItem } from "./commands";
 import { macroList, getMacroArgs, isBuiltInMacroName, macroEnvironmentForState } from "./macros";
 import { INLINE_COMMANDS, getInlineCommandArgs } from "./inlineeffort";
-import { queueTargetCompletionItems } from "./queuetargets";
+import { matchQueueTargetAfterCommand, queueTargetCompletionItems } from "./queuetargets";
 
 // ── Types ───────────────────────────────────────────────────────────
 
@@ -467,6 +467,25 @@ export function slashWordFrom(text: string, from: number): WordPosition | null {
   return null;
 }
 
+export interface SlashRoot extends WordPosition {
+  /** A matched /queue target is literal, including any slash words inside it. */
+  targetEnd?: number;
+}
+
+/** Walk the same target boundaries as inline command parsing, before
+ * shorthand expansion can turn one conversation's title into another. */
+export function slashRoots(state: RenderState, text: string, highlight = false): SlashRoot[] {
+  const roots: SlashRoot[] = [];
+  for (let root = slashWordFrom(text, 0); root;) {
+    // Only highlighting needs the target when no other slash follows.
+    const targetEnd = root.word === "/queue" && (highlight || text.includes("/", root.end))
+      ? matchQueueTargetAfterCommand(state, text, root.end)?.end : undefined;
+    roots.push(targetEnd ? { ...root, targetEnd } : root);
+    root = slashWordFrom(text, targetEnd ?? root.end);
+  }
+  return roots;
+}
+
 function normalizedCommandKey(text: string): string {
   return text.toLowerCase().split(/\s+/).filter(Boolean).join(" ");
 }
@@ -524,17 +543,16 @@ function inlineCommandShorthand(text: string, root: WordPosition, registry: ArgR
  * "/goal <objective>", is left alone. Otherwise inline modifiers resolve their
  * arguments and leave any prose after them. /queue targets are never rewritten.
  */
-export function findSlashShorthands(state: RenderState, text: string): SlashShorthand[] {
+export function findSlashShorthands(state: RenderState, text: string, roots?: readonly SlashRoot[]): SlashShorthand[] {
   if (!text.includes("/")) return [];
   const promptCommand = promptCommandShorthand(state, text, wordFrom(text, 0)!);
   if (promptCommand) return [promptCommand];
 
   const inlineArgs = slashArgRegistry(state, getInlineCommandArgs);
   const shorthands: SlashShorthand[] = [];
-  for (let root = slashWordFrom(text, 0), next = 0; root; root = slashWordFrom(text, next)) {
+  for (const root of roots ?? slashRoots(state, text)) {
     const shorthand = INLINE_ROOT_NAMES.has(root.word) ? inlineCommandShorthand(text, root, inlineArgs(root.word)) : null;
     if (shorthand) shorthands.push(shorthand);
-    next = shorthand?.end ?? root.end;
   }
   return shorthands;
 }

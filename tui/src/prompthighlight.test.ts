@@ -147,6 +147,18 @@ describe("prompt highlighting", () => {
     expect(line).toBe(`please ${theme.command}/queue Build the Thing${theme.reset} answer this`);
   });
 
+  test("slash words within conversation and folder targets appear exactly once", () => {
+    const state = createInitialState();
+    state.sidebar.conversations = [conversation("review", "Review /go")];
+    state.sidebar.folders = [folder("logs", "Logs /queue /go")];
+    for (const label of ["Review /go", "📁 Logs /queue /go"]) {
+      const input = `please /queue ${label} after /go`;
+      expect(highlightPromptInput(state, [input], input, [0])).toEqual([
+        `please ${theme.command}/queue ${label}${theme.reset} after ${theme.command}/go${theme.reset}`,
+      ]);
+    }
+  });
+
   test("highlighting /queue avoids sorting unrelated conversations or counting their folders", () => {
     const state = createInitialState();
     let reads = 0;
