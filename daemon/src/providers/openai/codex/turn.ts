@@ -379,6 +379,8 @@ async function runTurn(
   // other conversations too, so reserve each id for this entire turn.
   const submitted = new Set<string>();
   const hostCalls = new Set<string>();
+  // Yielding drops a call from hostCalls, but never makes it safe to run again.
+  const requestedHostCalls = new Set<string>();
   // The app-server can end the turn without aborting the caller's signal.
   const hostLifetime = new AbortController();
   const hostSignal = signal ? AbortSignal.any([signal, hostLifetime.signal]) : hostLifetime.signal;
@@ -569,6 +571,10 @@ async function runTurn(
     // The host call can arrive before its item. Write steers before the
     // tool reply lets Codex begin its next request.
     const id = String(params.callId ?? "");
+    if (id && requestedHostCalls.has(id)) {
+      return { success: false, contentItems: [{ type: "inputText", text: "This tool call was already requested. The original may have run." }] };
+    }
+    if (id) requestedHostCalls.add(id);
     hostCalls.add(id);
     try {
       steerPending();

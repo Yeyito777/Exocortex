@@ -1371,6 +1371,30 @@ describe("Codex turns on the app-server", () => {
     if (terminal === "failed") expect(rounds[0].blocks).toEqual([{ type: "text", text: "Answer." }]);
   });
 
+  test("replayed Codex host requests do not execute a tool twice during or after its call", async () => {
+    const rounds: ProviderRound[] = [];
+    const executed: string[] = [];
+    const replies: unknown[] = [];
+    useScriptedServer(async listener => {
+      const request = { turnId: "turn-1", callId: "rpc", tool: "chrono", arguments: { action: "list" } };
+      listener.onNotification("item/started", { item: { ...request, type: "dynamicToolCall", id: request.callId } });
+      const first = listener.onToolCall(request);
+      const repeated = listener.onToolCall(request);
+      replies.push((await first).success, (await repeated).success);
+      listener.onNotification("error", { willRetry: true, error: { message: "Reconnecting" } });
+      replies.push((await listener.onToolCall(request)).success);
+      replies.push((await listener.onToolCall({ ...request, callId: "next" })).success);
+      listener.onNotification("turn/completed", { turn: { id: "turn-1", status: "completed" } });
+    });
+    await runCodexTurn("conv-rpc-replay", [{ role: "user", content: "go" }], "gpt-6.3-astra", turnCallbacks(rounds), {
+      tools: toolDefs, workingDirectory: cwd,
+      toolExecutor: async (calls, signal) => { executed.push(...calls.map(call => call.id)); return executor(calls, signal); },
+    }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+    expect(executed).toEqual(["rpc", "next"]);
+    expect(replies).toEqual([true, false, false, true]);
+    expect(rounds.map(round => round.blocks.map(block => block.type))).toEqual([["tool_call", "tool_result"], ["tool_call", "tool_result"]]);
+  });
+
   for (const timing of ["no items", "both late", "only start", "late completion"]) {
     test(`a completed host RPC precedes the final answer even without timely tool items (${timing})`, async () => {
       const rounds: ProviderRound[] = [];
