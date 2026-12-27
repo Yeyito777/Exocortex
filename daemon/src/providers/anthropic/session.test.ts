@@ -1105,6 +1105,57 @@ describe("Claude Code processes outliving a turn", () => {
     ]);
   });
 
+  test.each(["one", "two", "failed", "end", "EOF"])("Stop preserves received Claude work behind an input save (%s)", async mode => {
+    const { session, runtime, bind } = open();
+    const queue = new FakeQueue();
+    queue.set({ id: "one", text: "send" });
+    if (mode === "two") queue.set(...queue.pending(), { id: "two", text: "verify" });
+    const save = Promise.withResolvers<void>();
+    const controller = new AbortController();
+    const events: string[] = [];
+    const rounds: ProviderRound[] = [];
+    const state = createClaudeStreamState({
+      ...takingCallbacks(events, rounds),
+      async onQueuedInput(inputs) {
+        await save.promise;
+        events.push(...inputs.map(input => input.text));
+        return inputs.map(input => ({ role: "user", content: input.text }));
+      },
+    }, "/work", "p1");
+    const turn = session.run(state, "go", async () => [
+      { toolCallId: "local", toolName: "exo", output: "Sent.", isError: false },
+    ], controller.signal, [], queue);
+    const host = await bind();
+    runtime().emit(lifecycle("p1", "started"));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const ids = sentInput(runtime()).map(input => String(input.uuid));
+    runtime().emit(...ids.map(id => lifecycle(id, "started")), toolCall("call", "local", "mcp__exocortex__exo", {}));
+    await runtime().flush();
+    await host.execute([{ id: "local", name: "exo", input: {} }], host.signal);
+    if (mode === "end") runtime().emit(output("out", "local", "Sent."), answered("p1", ...ids));
+    if (mode === "EOF") runtime().close();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    controller.abort();
+    const interrupts = runtime().interrupts;
+    expect(host.signal?.aborted).toBe(true);
+    expect(queue.subscribed).toBe(false);
+    if (mode !== "EOF" && mode !== "end") {
+      runtime().emit(call("late", "late", "unwanted"), result(ids.at(-1)!));
+      await runtime().flush();
+    }
+    if (mode === "failed") save.reject(new Error("save failed"));
+    else save.resolve();
+    await expect(turn).rejects.toThrow();
+    expect(events).toEqual(mode === "failed" ? [] : [...queue.pending().map(q => q.text), "round:assistant,user"]);
+    if (mode === "failed") return;
+    expect(interrupts).toBe(mode === "EOF" ? 0 : 1);
+    expect(rounds[0].messages[1].content).toMatchObject([{ tool_use_id: "local", content: "Sent.", is_error: false }]);
+    if (mode === "EOF") return;
+    const next = session.run(createClaudeStreamState(callbacks(), "/work", "p2"), "next", undefined, undefined);
+    runtime().emit(text("after", "Next."), result("p2"));
+    expect((await next).text).toBe("Next.");
+  });
+
   test("EOF stops host tools while a received answer waits for its input save", async () => {
     const { session, runtime, bind } = open();
     const save = Promise.withResolvers<ApiMessage[]>();

@@ -612,6 +612,8 @@ interface Turn {
   backlog: (SdkRecord | (() => void))[] | null;
   /** One bounded wait for the first receipt of a sent-only command on adoption. */
   receiptTimer?: ReturnType<typeof setTimeout> | null;
+  /** Stop signalled while received frames wait for an input save. */
+  stopping?: boolean;
   /** Runtime exit behind frames waiting for an input save. */
   exit?: { error: unknown };
   /** The last consecutive buffered answer belonging to this wake. */
@@ -1358,7 +1360,7 @@ export class ClaudeCodeSession {
 
   /** End the turn at its result, unless Claude Code has queued input of it still to take in. */
   private complete(turn: Turn, waitForReceipt = true): void {
-    if (this.turn !== turn || !turn.state.done || turn.backlog || turn.input?.waiting) return;
+    if (this.turn !== turn || turn.stopping || !turn.state.done || turn.backlog || turn.input?.waiting) return;
     // Only restored sends without an acknowledgment can still be outstanding
     // here. The SDK may yield the result and receipt in separate reads. Expiry
     // leaves the entry queued and never counts as acceptance or cancellation.
@@ -1461,22 +1463,40 @@ export class ClaudeCodeSession {
       this.detach("the daemon is restarting");
       return;
     }
-    this.turn = null;
-    // Queued messages Claude Code has not taken in stay queued for the next turn.
-    const untaken = turn.input?.untaken ?? [];
     turn.input?.end();
+    const through = this.lastSeenUuid;
+    if (!turn.backlog) return this.finishAbort(turn, through);
+    // Stop the runtime now, but commit the inputs and replies already
+    // received before cutting off the transcript at this exact frame.
+    turn.stopping = true;
+    turn.hostLifetime.abort();
+    const interrupt = this.heldExit || turn.exit ? undefined
+      : this.runtime.interrupt(turn.input?.untaken.length ? { cancelQueued: true } : undefined);
+    // Its rejection belongs to this interrupt once the save settles.
+    interrupt?.catch(() => {});
+    const finish = () => {
+      // A second started frame may have opened a new save.
+      if (turn.backlog) turn.backlog.push(finish);
+      else this.finishAbort(turn, through, interrupt);
+    };
+    turn.backlog.push(finish);
+  }
+
+  private finishAbort(turn: Turn, through: string | null, interrupt?: Promise<unknown>): void {
+    this.turn = null;
+    const untaken = turn.input?.untaken ?? [];
     turn.finish(null, createAbortError());
     if (this.closed) return;
-    if (this.heldExit) return this.close("its replay was aborted");
+    if (this.heldExit || turn.exit) return this.close("its process exited before Stop completed");
     if (turn.state.done) {
       // Its result is in: Claude Code was only still to take in queued input.
-      this.relay?.commit(this.lastSeenUuid, null);
+      this.relay?.commit(through, null);
       for (const uuid of untaken) void this.withdrawInput(uuid);
     } else {
       // The Claude Code turn now running answers the last queued input it took in, or the prompt.
       const promptUuid = turn.state.inputUuids.at(-1) ?? turn.state.promptUuid;
       // Everything read so far is saved; the relay drops the rest of the turn.
-      this.relay?.commit(this.lastSeenUuid, null, { promptUuid });
+      this.relay?.commit(through, null, { promptUuid });
       // A follow-up can itself be stopped before the first result arrives.
       // Only the current interrupt may time out or fail this process.
       if (this.discard) clearTimeout(this.discard.deadline);
@@ -1484,11 +1504,10 @@ export class ClaudeCodeSession {
       deadline.unref?.();
       const discard = { promptUuid, deadline, closeAfter: this.adopted };
       this.discard = discard;
-      this.runtime.interrupt(untaken.length > 0 ? { cancelQueued: true } : undefined).catch((error) => {
+      (interrupt ?? this.runtime.interrupt(untaken.length > 0 ? { cancelQueued: true } : undefined)).catch((error) => {
         if (this.discard === discard) this.fail(error);
       });
     }
-    this.drainBacklog(turn);
   }
 
   private drainBacklog(turn: Turn): void {
@@ -1648,7 +1667,7 @@ export class ClaudeCodeSession {
   /** The turn a host tool call runs under; Claude Code can make one before its own turn is shown. */
   private turnBinding(): Promise<HostToolBinding> {
     if (this.closed || this.heldExit || this.turn?.exit) return Promise.reject(new Error("The Claude Code process closed."));
-    if (this.discard) return Promise.reject(new Error("Claude Code is still interrupting the previous turn."));
+    if (this.discard || this.turn?.stopping) return Promise.reject(new Error("Claude Code is still interrupting the previous turn."));
     const current = this.turn?.binding;
     if (current) return Promise.resolve(current);
     return new Promise((resolve, reject) => {
