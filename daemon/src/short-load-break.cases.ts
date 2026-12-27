@@ -11,6 +11,7 @@ import { SHORT_LOAD_MIN_ROWS } from "./load-start";
 import { isRealUserMessage, type ApiMessage, type StoredMessage } from "./messages";
 import { orchestrateSendMessage } from "./orchestrator";
 import * as persistence from "./persistence";
+import * as streaming from "./streaming";
 import { getClaudeBinary } from "./providers/anthropic/cli";
 import * as auth from "./providers/anthropic/auth";
 import * as notices from "./turn-notices";
@@ -73,12 +74,18 @@ test("an unwind to an older prompt while a turn is starting waits for it, and st
   });
   await reached;
   const target = persistence.load(id)!.messages.filter(isRealUserMessage)[40]!;
+  const handoff = spyOn(streaming, "isStreamHandoffActive");
+  spies.push(handoff);
   let settled = false;
   const unwinding = convStore.unwindTo(id, 40, undefined, target.metadata!.startedAt!).finally(() => { settled = true; });
-  // Long enough to have loaded the chat, which it must not replace under the turn.
-  await Bun.sleep(1_500);
-  expect(settled).toBe(false);
-  go();
+  // The unwind should still be waiting on the same handoff on its second poll.
+  try {
+    for (let i = 0; i < 200 && !settled && handoff.mock.calls.length < 2; i++) await Bun.sleep(5);
+    expect(handoff.mock.calls.slice(0, 2)).toEqual([[id], [id]]);
+    expect(settled).toBe(false);
+  } finally {
+    go();
+  }
   const [unwound, outcome] = await Promise.all([unwinding, running]);
   await convStore.allStored();
   const stored = persistence.load(id)!.messages;
@@ -290,10 +297,15 @@ test("instructions wait when the full load is still a part, instead of asking fo
   const id = await compactedChat("still-a-part"), real = loader.loadConversationOffThread;
   let loads = 0;
   spies.push(spyOn(loader, "loadConversationOffThread").mockImplementation((chat, _full, ...rest) => { loads++; return real(chat, false, ...rest); }));
-  await convStore.getAsync(id);
+  const before = await convStore.getAsync(id);
   convStore.setSystemInstructions(id, "be brief");
-  await Bun.sleep(500);
-  expect(loads).toBeLessThanOrEqual(3);
+  // Wait for the attempted full load to replace the cached object. A loop
+  // would start another load synchronously on seeing the sparse replacement.
+  for (let i = 0; i < 1_000 && convStore.getCached(id) === before; i++) await Bun.sleep(5);
+  const after = convStore.getCached(id);
+  expect(after).not.toBe(before);
+  expect(archiveWindow(after!.messages)?.sparse).toBeDefined();
+  expect(loads).toBe(2);
   expect(convStore.getSystemInstructions(id)).toBe("be brief");
   for (const spy of spies.splice(0)) spy.mockRestore();
   expect(await convStore.applyPendingSystemInstructions(id)).toBe(true);
