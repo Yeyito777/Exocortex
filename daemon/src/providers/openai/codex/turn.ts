@@ -522,11 +522,12 @@ async function runTurn(
       steerPending();
       const reply = await callHostTool(params);
       const host = state.hostResults.get(id);
-      if (host && !state.toolNames.has(id)) {
-        // The RPC finished before either tool item. Record its pair before
-        // replying, so subsequent assistant output stays in the next round.
+      if (host) {
+        // The RPC reply lets Codex generate the answer. Close the tool
+        // first so the answer starts a new round, even if only the start
+        // arrived. A later item/completed for this id is a no-op.
         const item = { type: "dynamicToolCall", id, tool: host.name, arguments: host.input };
-        route("item/started", { item });
+        if (!state.toolNames.has(id)) route("item/started", { item });
         route("item/completed", { item });
       }
       return reply;

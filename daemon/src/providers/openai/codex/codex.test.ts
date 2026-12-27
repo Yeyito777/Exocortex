@@ -1037,17 +1037,16 @@ describe("Codex turns on the app-server", () => {
     if (terminal === "failed") expect(rounds[0].blocks).toEqual([{ type: "text", text: "Answer." }]);
   });
 
-  for (const lateItem of [false, true]) {
-    test(`a completed host RPC precedes the final answer even without timely tool items (late=${lateItem})`, async () => {
+  for (const timing of ["no items", "both late", "only start", "late completion"]) {
+    test(`a completed host RPC precedes the final answer even without timely tool items (${timing})`, async () => {
       const rounds: ProviderRound[] = [];
       useScriptedServer(async listener => {
         const item = { type: "dynamicToolCall", id: "rpc", tool: "chrono", arguments: { action: "list" } };
+        if (timing === "only start" || timing === "late completion") listener.onNotification("item/started", { item });
         await listener.onToolCall({ turnId: "turn-1", callId: item.id, tool: item.tool, arguments: item.arguments });
         listener.onNotification("item/completed", { item: { type: "agentMessage", id: "m", text: "Finished" } });
-        if (lateItem) {
-          listener.onNotification("item/started", { item });
-          listener.onNotification("item/completed", { item });
-        }
+        if (timing === "both late") listener.onNotification("item/started", { item });
+        if (timing === "both late" || timing === "late completion") listener.onNotification("item/completed", { item });
         listener.onNotification("turn/completed", { turn: { id: "turn-1", status: "completed" } });
       });
       const result = await runCodexTurn("conv-finish", [{ role: "user", content: "go" }], "gpt-6.3-astra", turnCallbacks(rounds), {
