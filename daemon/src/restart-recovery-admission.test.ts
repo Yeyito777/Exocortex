@@ -422,6 +422,41 @@ test("a terminal replay preflight error clears a tracked child even without a pe
   }
 });
 
+test.each(["owner", "different task", "no answer"])("recovery prefers the marked child reply over a later prompt in the same millisecond (%s)", async mode => {
+  const parent = crypto.randomUUID(), child = crypto.randomUUID();
+  try {
+    for (const id of [parent, child]) convStore.create(id, "openai", "gpt-5.5", "fixture");
+    const record = beginPendingSubagentNotification({ convId: parent }, child, "run task", 1000, 0);
+    const meta = { model: "gpt-5.5", startedAt: record.childStartedAt, endedAt: 1001, tokens: 0 };
+    convStore.appendMessages(child, [
+      { role: "user", content: record.task, metadata: meta },
+      { role: "assistant", content: "Child report.", metadata: {
+        ...meta, startedAt: 1001, subagentTaskResult: record.id, subagentTaskTurnId: "original",
+      } },
+      { role: "user", content: "Owner input.", metadata: meta },
+    ]);
+    if (mode !== "no answer") convStore.appendMessages(child, [
+      { role: "assistant", content: "Other reply.", metadata: {
+        ...meta, ...(mode === "different task" ? { subagentTaskResult: "other" } : {}),
+      } },
+    ]);
+    convStore.flushAll();
+    await convStore.saved(child);
+    const hot = convStore.completedTaskText(child, record.childStartedAt, record.id);
+    const stored = persistence.completedTaskReply(child, record.childStartedAt, record.id);
+    convStore.conversationCacheInternalsForTest.evictClean();
+    const progress = await readSubagentProgress();
+    expect([hot, stored, progress.get(record.id)?.outcome?.blocks]).toEqual([
+      ["Child report."],
+      { text: ["Child report."], turnId: "original", newerPrompt: true },
+      [{ type: "text", text: "Child report." }],
+    ]);
+  } finally {
+    resetPendingSubagentNotificationsForTest();
+    for (const id of [child, parent]) convStore.remove(id);
+  }
+});
+
 for (const interrupted of [false, true]) {
   test(`recovery distinguishes an unfinished provider round from a final child answer (replayed: ${interrupted})`, async () => {
     const child = crypto.randomUUID(), parent = crypto.randomUUID();

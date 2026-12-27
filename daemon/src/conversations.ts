@@ -9,7 +9,7 @@ import { performanceProfilingEnabled, wholeChatLoads } from "@exocortex/shared/c
  */
 
 import type { Conversation, ProviderId, ModelId, EffortLevel, ConversationSummary, ExternalIntegrationSummary, FolderSummary, SidebarItemRef, StoredMessage, Block, MessageMetadata, MetadataSearch, PersistedConversationSummary, PersistedFolderSummary, ConversationGoal, ConversationGoalStatus, SubagentPolicy, UserMessageAutomation, FolderAgentRef } from "./messages";
-import { CONTEXT_COMPACTION_FINISHED_KIND, SUBAGENTS_FOLDER_NAME, isQueuedObligation, DEFAULT_MODEL_BY_PROVIDER, DEFAULT_PROVIDER_ID, cachedValidatedHistoryPrefixHashBeforeMessage, createConversation, countConversationMessages, createMessageMetadata, createModelVisibleSystemNotice, createStoredUserContextCheckpoint, createStoredUserMessage, historyPrefixHash, isRealUserMessage, isReplayHistoryMessage, isToolResultMessage, isValidActiveContextCached, isTaskReplyCandidate, messageHasMetadata, taskReplyFromHistory, type TaskReply, rememberValidatedActiveContext, rewindActiveContextToHistoryCount, rewindValidatedActiveContextToHistoryCount, topUnpinnedOrder, bottomPinnedOrder, summarizeConversation, type StoredUserContextCheckpoint, validatedActiveContextCompactionHistoryCount } from "./messages";
+import { CONTEXT_COMPACTION_FINISHED_KIND, SUBAGENTS_FOLDER_NAME, isQueuedObligation, DEFAULT_MODEL_BY_PROVIDER, DEFAULT_PROVIDER_ID, cachedValidatedHistoryPrefixHashBeforeMessage, createConversation, countConversationMessages, createMessageMetadata, createModelVisibleSystemNotice, createStoredUserContextCheckpoint, createStoredUserMessage, historyPrefixHash, isRealUserMessage, isReplayHistoryMessage, isToolResultMessage, isValidActiveContextCached, taskReplyIndex, messageHasMetadata, taskReplyFromHistory, type TaskReply, rememberValidatedActiveContext, rewindActiveContextToHistoryCount, rewindValidatedActiveContextToHistoryCount, topUnpinnedOrder, bottomPinnedOrder, summarizeConversation, type StoredUserContextCheckpoint, validatedActiveContextCompactionHistoryCount } from "./messages";
 import type { ImageAttachment } from "@exocortex/shared/messages";
 import { applyGoalStatus } from "@exocortex/shared/goals";
 import type { MoveSidebarItemsOptions, SidebarItemOrderUpdate, TrimMode, ToolOutputInfo, TurnCatchupEvent, UnwindConversationCommand } from "./protocol";
@@ -1042,8 +1042,11 @@ const inMemory = {
   },
   completedTaskReply(id: string, startedAt: number, notificationId?: string): TaskReply | null | undefined {
     const messages = conversations.get(id)?.messages;
-    const index = messages?.findLastIndex(message => isTaskReplyCandidate(message, startedAt, notificationId)) ?? -1;
+    const index = messages ? taskReplyIndex(messages, startedAt, notificationId) : -1;
     if (!messages || index < 0 || isArchivedMessage(messages[index])) return undefined;
+    // A time match in the loaded tail cannot rule out an earlier marked answer.
+    if (notificationId !== undefined && messages[index].metadata?.subagentTaskResult !== notificationId
+        && archiveWindow(messages)?.sparse) return undefined;
     return taskReplyFromHistory(messages, index, notificationId);
   },
 };

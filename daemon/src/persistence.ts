@@ -6,7 +6,7 @@
  * like-for-like performance baselines.
  */
 
-import { isTaskReplyCandidate, messageHasMetadata, taskReplyFromHistory, type TaskReply, summarizeConversation, type Conversation, type ConversationSummary, type MetadataSearch, type PersistedConversationSummary, type PersistedFolderSummary, type StoredMessage } from "./messages";
+import { taskReplyIndex, messageHasMetadata, taskReplyFromHistory, type TaskReply, summarizeConversation, type Conversation, type ConversationSummary, type MetadataSearch, type PersistedConversationSummary, type PersistedFolderSummary, type StoredMessage } from "./messages";
 import type { LeftLoadStart } from "./load-start";
 import { log } from "./log";
 import type { ToolOutputInfo } from "./protocol";
@@ -202,7 +202,7 @@ export function completedTaskText(id: string, startedAt: number, notificationId?
 export function completedTaskReply(id: string, startedAt: number, notificationId?: string): TaskReply | null {
   if (backend === "sqlite") return store().completedTaskReply(id, startedAt, notificationId);
   const messages = jsonPersistence.load(id)?.messages;
-  const index = messages?.findLastIndex(message => isTaskReplyCandidate(message, startedAt, notificationId)) ?? -1;
+  const index = messages ? taskReplyIndex(messages, startedAt, notificationId) : -1;
   return messages && index >= 0 ? taskReplyFromHistory(messages, index, notificationId) : null;
 }
 

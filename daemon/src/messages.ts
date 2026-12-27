@@ -969,10 +969,20 @@ export function isRealUserMessage(msg: StoredMessage): boolean {
   return msg.role === "user" && !isToolResultMessage(msg) && !isModelVisibleSystemNotice(msg);
 }
 
-export function isTaskReplyCandidate(message: StoredMessage, startedAt: number, notificationId?: string): boolean {
-  const metadata = message.metadata;
-  return message.role === "assistant" && metadata?.endedAt != null
-    && (metadata.startedAt === startedAt || (notificationId !== undefined && metadata.subagentTaskResult === notificationId));
+/** A replay can carry a new start time. Only fall back to the old clock
+ * match if the transcript has no answer marked for this notification. */
+export function taskReplyIndex(messages: readonly StoredMessage[], startedAt: number, notificationId?: string): number {
+  let fallback = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const { role, metadata } = messages[i];
+    if (role !== "assistant" || metadata?.endedAt == null) continue;
+    if (notificationId !== undefined && metadata.subagentTaskResult === notificationId) return i;
+    if (fallback === -1 && metadata.startedAt === startedAt) {
+      if (notificationId === undefined) return i;
+      fallback = i;
+    }
+  }
+  return fallback;
 }
 
 export interface TaskReply {

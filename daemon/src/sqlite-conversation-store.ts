@@ -2404,24 +2404,28 @@ export class SqliteConversationStore implements ConversationRepository {
   }
 
   /**
-   * The newest prompt (isRealUserMessage) for which `match` holds, or null. A delivery is
+   * The first prompt (isRealUserMessage) for which `match` holds, or null. A delivery is
    * recognized by what is on its prompt, and prompts have an index, so a "no" reads none of a
    * chat's replies and tool output. With `since`, a time before which the prompt cannot have been
    * made, it reads only the prompts from then on: they are stored in the order of their startedAt.
    */
-  private findPrompt(id: string, match: string, params: SQLQueryBindings[], since?: number): number | null {
+  private findPrompt(id: string, match: string, params: SQLQueryBindings[], since?: number, oldestInWindow = false): number | null {
     let older = 0;
+    let found: number | null = null;
     for (const row of this.iterateRows<{ sequence: number; startedAt: unknown; found: number | null }, SQLQueryBindings[]>(`
       SELECT sequence, json_extract(metadata_json, '$.startedAt') AS startedAt, ${match} AS found
       FROM messages m INDEXED BY messages_page_idx
       WHERE conversation_id=? AND is_real_user=1 ORDER BY sequence ${since === undefined ? "ASC" : "DESC"}
     `, ...params, id)) {
-      if (row.found) return row.sequence;
+      if (row.found) {
+        if (!oldestInWindow) return row.sequence;
+        found = row.sequence;
+      }
       // Not at the first: a client may send a prompt late, with the time it was written.
       if (since !== undefined && typeof row.startedAt === "number" && row.startedAt < since - PROMPT_CLOCK_MARGIN_MS
-          && ++older === OLDER_PROMPTS_READ) return null;
+          && ++older === OLDER_PROMPTS_READ) break;
     }
-    return null;
+    return found;
   }
 
   /** Whether a prompt has this metadata; `since` as for findPrompt. With `role`, whether any message of that role has. */
@@ -2518,15 +2522,28 @@ export class SqliteConversationStore implements ConversationRepository {
   }
 
   completedTaskReply(id: string, startedAt: number, notificationId?: string): TaskReply | null {
-    // A task's replies follow the prompt that started it.
-    const prompt = this.findPrompt(id, "json_extract(metadata_json, '$.startedAt')=?", [startedAt], startedAt);
+    const match = "json_extract(metadata_json, '$.startedAt')=?";
+    const prompt = this.findPrompt(id, match, [startedAt], startedAt);
     if (prompt === null) return null;
-    const row = this.db.query<{ sequence: number; content_json: string; metadata_json: string }, [string, number, number, string | null]>(`
+    type Answer = { sequence: number; content_json: string; metadata_json: string };
+    let row = this.db.query<Answer, [string, number, number, string | null]>(`
       SELECT sequence, content_json, metadata_json FROM messages WHERE conversation_id=? AND sequence>? AND role='assistant'
       AND (json_extract(metadata_json, '$.startedAt')=? OR json_extract(metadata_json, '$.subagentTaskResult')=?)
       AND json_extract(metadata_json, '$.endedAt') IS NOT NULL
       ORDER BY sequence DESC LIMIT 1
     `).get(id, prompt, startedAt, notificationId ?? null);
+    if (notificationId !== undefined && (!row || JSON.parse(row.metadata_json)?.subagentTaskResult !== notificationId)) {
+      // The newest same-time prompt could belong to the owner. Only allow
+      // an exact task marker to reach back across that prompt.
+      const earliest = this.findPrompt(id, match, [startedAt], startedAt, true);
+      if (earliest !== null && (row || earliest !== prompt)) {
+        row = this.db.query<Answer, [string, number, string]>(`
+          SELECT sequence, content_json, metadata_json FROM messages WHERE conversation_id=? AND sequence>? AND role='assistant'
+          AND json_extract(metadata_json, '$.subagentTaskResult')=? AND json_extract(metadata_json, '$.endedAt') IS NOT NULL
+          ORDER BY sequence DESC LIMIT 1
+        `).get(id, earliest, notificationId) ?? row;
+      }
+    }
     if (!row) return null;
     const next = this.db.query<{ sequence: number }, [string, number]>(`
       SELECT sequence FROM messages WHERE conversation_id=? AND sequence>? AND is_real_user=1 ORDER BY sequence LIMIT 1
