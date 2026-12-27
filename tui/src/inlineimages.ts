@@ -34,7 +34,8 @@ import { theme, terminalColorLevel } from "./theme";
 import { hexToRgb, rgbToAnsi, type TerminalColorLevel } from "./terminalcolors";
 import { log } from "./log";
 import { termWidth, truncateToWidth } from "./textwidth";
-import { imageIdForBytes, sniffImage } from "@exocortex/shared/image-sniff";
+import { attachmentImageId } from "./image-identity";
+import { sniffImage } from "@exocortex/shared/image-sniff";
 import type { StoredImagePreview } from "./imagecache";
 
 // ── Sources ─────────────────────────────────────────────────────────
@@ -70,19 +71,6 @@ export function sourceFromRef(ref: ImageRef): InlineImageSource {
     ...(ref.name ? { name: ref.name } : {}),
     ...(ref.video ? { video: ref.video } : {}),
   };
-}
-
-const attachmentIds = new WeakMap<ImageAttachment, string | null>();
-
-function attachmentImageId(image: ImageAttachment): string | null {
-  if (image.imageId) return image.imageId;
-  let id = attachmentIds.get(image);
-  if (id === undefined) {
-    // Older history projections carry bytes but no id; recent entries do.
-    id = image.base64 ? imageIdForBytes(Buffer.from(image.base64, "base64")) : null;
-    attachmentIds.set(image, id);
-  }
-  return id;
 }
 
 const attachmentSizes = new WeakMap<ImageAttachment, { width: number; height: number } | null>();

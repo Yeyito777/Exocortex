@@ -1,4 +1,5 @@
 import { log } from "../log";
+import { sameAttachments } from "../image-identity";
 import { theme } from "../theme";
 import { clearPendingAI, clearStreamingTailMessages } from "../state";
 import type { RenderState } from "../state";
@@ -387,7 +388,9 @@ function imagesWithLocalBytes(state: RenderState, event: Extract<Event, { type: 
   if (!images?.some(image => image.base64.length === 0) || !event.queueId) return images;
   const local = state.queuedMessages.find(entry => entry.id === event.queueId)?.images;
   if (local?.length !== images.length || local.some(image => image.base64.length === 0)) return images;
-  return local;
+  // The provider may have taken an earlier revision than the one we
+  // still display. An equal image count cannot prove which photos won.
+  return sameAttachments(local, images) ? local : images;
 }
 
 export function handleUserMessage(event: Extract<Event, { type: "user_message" }>, state: RenderState): void {

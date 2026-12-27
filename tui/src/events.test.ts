@@ -1,4 +1,5 @@
 import { describe, expect, setSystemTime, test } from "bun:test";
+import { imageIdForBytes } from "@exocortex/shared/image-sniff";
 import { browserOpenCommand, handleEvent, type DaemonActions } from "./events";
 import { CONTEXT_COMPACTION_FINISHED_KIND, CONTEXT_COMPACTION_FINISHED_TEXT, createPendingAI, type ConversationSummary, type FolderSummary } from "./messages";
 import { createInitialState, isStreaming, canInterrupt, LOCAL_STOP_HOLD_MS, markStoppedLocally, noteConversationOpenRequest, settleConversationRead, resetDraftConversationState, type RenderState } from "./state";
@@ -1951,11 +1952,23 @@ describe("disk sync of the shown conversation", () => {
 });
 
 describe("user_message images", () => {
+  test("a queue edit or reorder cannot put the wrong photo on a delivered prompt", () => {
+    const state = createInitialState();
+    state.convId = "conv-1";
+    const image = (data: string) => ({ mediaType: "image/png" as const, base64: Buffer.from(data).toString("base64"), sizeBytes: data.length });
+    const first = image("one");
+    const second = image("two");
+    const echoed = { ...second, base64: "", imageId: imageIdForBytes(Buffer.from(second.base64, "base64")) };
+    state.queuedMessages.push({ id: "q", convId: "conv-1", text: "look", timing: "message-end", images: [first, second], source: "daemon", createdAt: 1 });
+    handleEvent({ type: "user_message", convId: "conv-1", text: "look", startedAt: 5000, queueId: "q", images: [echoed, first] }, state, daemon);
+    expect(state.messages.at(-1)).toMatchObject({ role: "user", images: [echoed, first] });
+  });
+
   test("a delivered queued message keeps the bytes this client sent when the echo carries only ids", () => {
     const state = createInitialState();
     state.convId = "conv-1";
     const sent = { mediaType: "image/png" as const, base64: "iVBORw0KGgo=", sizeBytes: 300_000 };
-    const echoed = { mediaType: "image/png" as const, base64: "", sizeBytes: 300_000, imageId: "a".repeat(64), width: 800, height: 600 };
+    const echoed = { mediaType: "image/png" as const, base64: "", sizeBytes: 300_000, imageId: imageIdForBytes(Buffer.from(sent.base64, "base64")), width: 800, height: 600 };
     state.queuedMessages.push({ id: "queue-img", optimistic: true, convId: "conv-1", text: "look", timing: "message-end", images: [sent], source: "daemon", createdAt: 1 });
     handleEvent({ type: "user_message", convId: "conv-1", text: "look", startedAt: 5_000, queueId: "queue-img", images: [echoed] } as Event, state, daemon);
     expect(state.messages.at(-1)).toMatchObject({ role: "user", images: [sent] });
