@@ -783,6 +783,14 @@ export class ClaudeCodeSession {
     return this.closed;
   }
 
+  /** Binding buffered lifecycle frames needs the original queued prompt, including its quote. */
+  get hasQueuedReplay(): boolean {
+    if (this.held) for (const key of this.delivered) {
+      if (key.startsWith("queued:") || key.startsWith("sent:")) return true;
+    }
+    return false;
+  }
+
   /** How long the process has been idle, or null while it is busy (or closed, or kept alive). */
   get idleFor(): number | null {
     return this.idleSince === null || !this.isIdle() ? null : Date.now() - this.idleSince;

@@ -539,6 +539,7 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
     const callbacks = {
       ...buildRecoveryCallbacks(server, convId),
       interruptedLoad: {
+        queuedReplay: adopted?.hasQueuedReplay,
         current: () => convStore.hasConversation(convId) && runningSubagentNotificationId(convId) === pendingNotification?.id,
         defer: () => deferInterruptedLoad(server, convId, pendingNotification),
       },

@@ -13,4 +13,4 @@ test.concurrent("load records, copies and recovery from changed rows",
 const comparison = "loads that begin at different prompts";
 test.concurrent("turns of a chat loaded so are those of the whole chat", cases("short-load-turns.cases.ts", 1, comparison), 115_000);
 test.concurrent("sessions, compaction, unwinds and replies across the load boundary",
-  cases("short-load-turns.cases.ts", 19, `^(?!.*${comparison})`, true), 115_000);
+  cases("short-load-turns.cases.ts", 20, `^(?!.*${comparison})`, true), 115_000);

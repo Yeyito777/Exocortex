@@ -11,7 +11,7 @@ import { archivedUserCount, isRecentPart, storedMessageCount } from "./conversat
 import * as loader from "./conversation-loader";
 import { SHORT_LOAD_MIN_ROWS } from "./load-start";
 import { GOAL_NOTICE_KIND, isRealUserMessage, type ApiMessage, type Conversation, type StoredMessage } from "./messages";
-import { orchestrateCompactConversation, orchestrateGoalCycle, orchestrateSendMessage } from "./orchestrator";
+import { orchestrateCompactConversation, orchestrateGoalCycle, orchestrateReplayConversation, orchestrateSendMessage } from "./orchestrator";
 import { setClaudeAuthProbeForTests } from "./providers/anthropic/auth-cache";
 import { planClaudePrompt } from "./providers/anthropic/prompt";
 import { loadClaudeSdks } from "./providers/anthropic/sdk";
@@ -539,6 +539,31 @@ test("an unavailable older quote keeps its place in provider offers and at a too
     expect(asked.at(-1)!.messages.some(m => m.metadata?.queueEntryId)).toBe(false);
   } finally { reading.mockRestore(); }
 }, 60_000);
+
+test("restart supplies older queued quotes before Claude replays buffered receipts", async () => {
+  const id = await replyChat("restart");
+  await convStore.pushQueuedMessage(id, "explain", "next-turn", undefined, null, undefined, "quoted", clock++, undefined, "m3");
+  await convStore.pushQueuedMessage(id, "then check", "next-turn", undefined, null, undefined, "following", clock++);
+  const offered: string[][] = [];
+  const reading = spyOn(convStore, "askOffThread").mockRejectedValueOnce(new Error("reader restarting"));
+  const outcome = await orchestrateReplayConversation(server(), null, undefined, id, clock++, {
+    interruptedLoad: { queuedReplay: true, current: () => true, defer: () => { throw new Error("Unexpected deferral"); } },
+    onHeaders() {}, onComplete() {},
+    streamMessageFn: async (_provider, _messages, _model, callbacks, options) => {
+      // A detached process can have the entire answer buffered. It binds
+      // the receipt against the initial pending() synchronously on adoption.
+      const initial = options!.queuedInput!.pending();
+      offered.push(initial.map(entry => entry.text));
+      if (initial.length) await callbacks.onQueuedInput!(initial);
+      return reply(id, "done");
+    },
+  }, { resumesInterruptedRun: true }).finally(() => reading.mockRestore());
+  expect(outcome.ok).toBe(true);
+  expect(offered).toEqual([[expect.stringContaining("prompt 3"), expect.stringContaining("then check")]]);
+  const prompts = cached(id).messages.filter(message => message.metadata?.queueEntryId);
+  expect(prompts.map(message => message.metadata?.queueEntryId)).toEqual(["quoted", "following"]);
+  expect(prompts[0].metadata?.replyTo).toMatchObject({ id: "m3", excerpt: "prompt 3" });
+}, 10_000);
 
 test("a provider receipt honors the original older quote lookup even on a verified miss", async () => {
   const id = await replyChat("miss");

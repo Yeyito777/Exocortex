@@ -175,7 +175,7 @@ export function setUsageLimitRetryFloorForTest(ms: number | null): void {
 
 export interface OrchestrationCallbacks {
   /** Only the original restart admission may retry a transient loader refusal. */
-  interruptedLoad?: { current(): boolean; defer(): void };
+  interruptedLoad?: { current(): boolean; defer(): void; queuedReplay?: boolean };
   /** Called with response headers (for usage/rate-limit parsing). */
   onHeaders(headers: Headers): void;
   /** Called after the message completes (for usage refresh). */
@@ -512,7 +512,7 @@ async function orchestrateAssistantTurn(
   const recovery = ext.interruptedLoad;
   if (recovery) ext = { ...ext, interruptedLoad: undefined };
   const run = async (options: AssistantTurnOptions) => {
-    try { return await orchestrateAdmittedAssistantTurn(server, client, reqId, convId, startedAt, ext, options, ac, recovery?.current); }
+    try { return await orchestrateAdmittedAssistantTurn(server, client, reqId, convId, startedAt, ext, options, ac, recovery); }
     catch (error) {
       // It threw before the part of the turn that ends its job whatever happens.
       if (convStore.getActiveJob(convId) === ac) {
@@ -614,12 +614,12 @@ async function orchestrateAdmittedAssistantTurn(
   ext: OrchestrationCallbacks,
   options: AssistantTurnOptions,
   ac: RetryableStreamAbortController,
-  recoveryCurrent?: () => boolean,
+  restart?: OrchestrationCallbacks["interruptedLoad"],
 ): Promise<AssistantTurnOutcome> {
   using position = options.queueEntryId ? convStore.holdQueuedPosition(options.queueEntryId) : null;
   const acceptedHandoffToken = options.streamChainHandoff === true ? convStore.getStreamHandoffToken(convId) : undefined;
   const handoffLost = () => !acceptedHandoffToken || convStore.getStreamHandoffToken(convId) !== acceptedHandoffToken
-    || recoveryCurrent?.() === false;
+    || restart?.current() === false;
   let queuePreflight: AssistantTurnOutcome["queueRefused"] = options.queueEntryId ? "unchecked" : undefined;
   const buildErrorOutcome = (message: string): AssistantTurnOutcome => ({
     ok: false,
@@ -828,6 +828,20 @@ async function orchestrateAdmittedAssistantTurn(
   // messages, they can be withdrawn while the conversation is loading.
   if (replaying && options.queueEntryId && !convStore.getQueuedMessageById(options.queueEntryId)) {
     return { ...buildErrorOutcome("Queued command was withdrawn before its turn started."), queueWithdrawn: true };
+  }
+  const olderTargets = new Map<string, ChatTarget | null>();
+  // An adopted Claude session matches its receipts and can finish from
+  // buffered frames synchronously. Waiting until pending() to start an
+  // archive read would leave an already answered prompt queued to run again.
+  if (restart?.queuedReplay && isRecentPart(conv.messages) && qualifiesForOwnerChat(convId, conv)) {
+    for (const entry of convStore.getQueuedMessages(convId, { forDelivery: true })) {
+      const id = entry.replyTo;
+      if (!id || entry.automation || convStore.waitsForTurnEnd(entry) || olderTargets.has(id)) continue;
+      const target = await findOlderChatTarget(conv, id);
+      if (handoffLost()) return refuse("Turn handoff cancelled.");
+      if (target === undefined) return { ...refuse("Could not load a quoted message for replay."), retryableAdmission: true };
+      olderTargets.set(id, target);
+    }
   }
   const shutdownAfterPreflight = replaying && shutdownRefusal();
   if (shutdownAfterPreflight) return shutdownAfterPreflight;
@@ -1167,8 +1181,6 @@ async function orchestrateAdmittedAssistantTurn(
     entry.timing === "steer" && conv.provider === "openai" && !entry.automation ? "steer" : "next-turn";
   /** Entries as last offered, to commit one taken before it changed or left the queue. */
   const offeredQueueEntries = new Map<string, QueuedMessage>();
-  /** What queued replies name from before the messages in memory. An entry is offered once that is looked up. */
-  const olderTargets = new Map<string, ChatTarget | null>();
   const ownerChat = qualifiesForOwnerChat(convId, conv);
   const lookingUp = new Map<string, Promise<ChatTarget | null | undefined>>();
   const inputListeners = new Set<() => void>();
