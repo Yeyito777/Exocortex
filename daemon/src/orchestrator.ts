@@ -69,7 +69,7 @@ import {
   acknowledgeSubagentNotification, getSubagentNotificationRuntime, runningSubagentNotificationId,
   settlePendingSubagentNotifications, stampQueuedSubagentQuestion, subagentQuestionNumber,
 } from "./subagent-notifications";
-import { noteRequestedRestartTurnEnded } from "./requested-restart";
+import { noteRequestedRestartTurnEnded } from "./requested-restart-turn";
 import { getDaemonShutdownMode } from "./daemon-lifecycle";
 import { notifyAssistantTurnEnded, notifyLiveTurnRebased } from "./conversation-lifecycle";
 import { appTurnWorkingDirectory } from "./app-workspaces";

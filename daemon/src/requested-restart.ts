@@ -25,6 +25,8 @@ import { pidPath, repoRoot, runtimeDir, worktreeName } from "@exocortex/shared/p
 import * as convStore from "./conversations";
 import { log } from "./log";
 import { hasFreshStopRequest, readInterruptedTurns, writeInterruptedTurns } from "./restart-markers";
+import { forgetRestartTurn, watchRestartTurn } from "./requested-restart-turn";
+export { noteRequestedRestartTurnEnded } from "./requested-restart-turn";
 
 const FILE_VERSION = 1;
 /** A fresh daemon refuses restart requests; also bounds any replay loop. */
@@ -294,9 +296,6 @@ export interface RestartRequestResult {
   target: RestartTarget;
 }
 
-/** The token this daemon is waiting to see the calling turn of. In-memory fast path for the turn finalizer. */
-let pendingCaller: { convId: string; token: string } | null = null;
-
 export function requestDaemonRestart(convId: string, rawReason: string, options: RestartRequestOptions = {}): RestartRequestResult {
   const now = options.now ?? Date.now();
   const startedAt = options.startedAt ?? daemonStartedAt();
@@ -344,19 +343,13 @@ export function requestDaemonRestart(convId: string, rawReason: string, options:
     throw err;
   }
   writeRequestedRestart(record);
-  pendingCaller = { convId, token };
+  watchRestartTurn(convId, (aborted, endedAt) => finishRequestingTurn(convId, token, aborted, endedAt));
   log("info", `requested-restart: ${convId} requested a daemon restart (token=${token}, target=${target}, job=${record.job}, reason=${JSON.stringify(reason)})`);
   return { token, reason, job: record.job, target };
 }
 
-/**
- * Turn finalizer hook. A normally finished calling turn releases the executor;
- * a turn the user/watchdog aborted cancels the request instead.
- */
-export function noteRequestedRestartTurnEnded(convId: string, aborted: boolean, now = Date.now()): void {
-  if (pendingCaller?.convId !== convId) return;
-  const { token } = pendingCaller;
-  pendingCaller = null;
+/** Release the scheduled executor or cancel it if its caller was aborted. */
+function finishRequestingTurn(convId: string, token: string, aborted: boolean, now: number): void {
   const record = readRequestedRestart();
   if (!record || record.token !== token || record.state !== "scheduled") return;
   if (aborted) {
@@ -553,7 +546,7 @@ export async function finishRequestedRestartBoot(
 
 /** A service stop cancels both the executor and the deferred boot notice. */
 export function cancelRequestedRestartForStop(): void {
-  pendingCaller = null;
+  forgetRestartTurn();
   clearRequestedRestart();
 }
 

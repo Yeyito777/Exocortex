@@ -219,3 +219,19 @@ test("the worker import check follows existing and newly discovered sibling work
   expect(selected("other.ts")).toEqual([]);
   expect(selected("nested/other-worker.ts")).toEqual([]);
 });
+
+test("a standalone turn does not reach the daemon CLI through the restart finalizer", () => {
+  const files: Record<string, string> = {};
+  for (const file of ["daemon/src/orchestrator.ts", "daemon/src/requested-restart.ts", "daemon/src/requested-restart-turn.ts",
+    "daemon/src/main.ts", "daemon/src/handler.ts", "daemon/src/exocortex-tool-runtime.ts"]) {
+    files[file] = readFileSync(join(import.meta.dir, "../..", file), "utf8");
+  }
+  files["daemon/src/turn.test.ts"] = 'import "./orchestrator";';
+  files["daemon/src/runtime.test.ts"] = 'import "./exocortex-tool-runtime";';
+  const tree: Tree = { files: Object.keys(files), read: file => files[file] ?? "" };
+  const affected = (path: string) => select([{ path: `daemon/src/${path}.ts`, status: "M" }], tree).suites.daemon;
+  for (const file of ["main", "handler", "requested-restart"]) {
+    expect(affected(file)).toEqual(["src/runtime.test.ts"]);
+  }
+  expect(affected("requested-restart-turn")).toEqual(["src/runtime.test.ts", "src/turn.test.ts"]);
+});
