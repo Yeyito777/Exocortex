@@ -36,13 +36,28 @@ function hashText(text: string): string {
 
 /** Digest rows given as id → JSON.stringify(summary). */
 export function computeSidebarDigest(rows: Iterable<[string, string]>, foldersJson: string): SidebarDigest {
-  const buckets: Array<Array<[string, string]>> = Array.from({ length: SIDEBAR_DIGEST_BUCKETS }, () => []);
-  for (const row of rows) buckets[sidebarBucket(row[0])]!.push(row);
+  return digestRows(rows, foldersJson, row => row[0], row => row[1]);
+}
+
+/** Group references first. The daemon can then serialize one bucket at
+ * a time without retaining a JSON copy of the whole sidebar. */
+function digestRows<T>(rows: Iterable<T>, foldersJson: string, id: (row: T) => string, json: (row: T) => string): SidebarDigest {
+  const buckets: T[][] = Array.from({ length: SIDEBAR_DIGEST_BUCKETS }, () => []);
+  for (const row of rows) buckets[sidebarBucket(id(row))]!.push(row);
   return {
-    buckets: buckets.map(bucket => hashText(bucket
-      .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
-      .map(([id, json]) => `${id}\n${json}`)
-      .join("\n"))),
+    buckets: buckets.map(bucket => {
+      bucket.sort((a, b) => {
+        const left = id(a), right = id(b);
+        return left < right ? -1 : left > right ? 1 : 0;
+      });
+      const fields = new Array<string>(2 * bucket.length);
+      for (let i = 0; i < bucket.length; i++) {
+        const row = bucket[i]!;
+        fields[2 * i] = id(row);
+        fields[2 * i + 1] = json(row);
+      }
+      return hashText(fields.join("\n"));
+    }),
     folders: hashText(foldersJson),
   };
 }
@@ -66,13 +81,12 @@ export function sidebarListDelta<C extends { id: string }, F>(
   folders: F[],
   digest: SidebarDigest,
 ): { conversations: C[]; folders?: F[]; sidebarBuckets: number[] } | null {
-  const rows = conversations.map(conversation => [conversation.id, JSON.stringify(conversation)] as [string, string]);
-  const current = computeSidebarDigest(rows, JSON.stringify(folders));
+  const current = digestRows(conversations, JSON.stringify(folders), row => row.id, row => JSON.stringify(row));
   const changed = new Set<number>();
   current.buckets.forEach((hash, bucket) => { if (hash !== digest.buckets[bucket]) changed.add(bucket); });
   if (changed.size === SIDEBAR_DIGEST_BUCKETS) return null;
   return {
-    conversations: conversations.filter(conversation => changed.has(sidebarBucket(conversation.id))),
+    conversations: changed.size ? conversations.filter(conversation => changed.has(sidebarBucket(conversation.id))) : [],
     ...(current.folders === digest.folders ? {} : { folders }),
     sidebarBuckets: [...changed].sort((a, b) => a - b),
   };

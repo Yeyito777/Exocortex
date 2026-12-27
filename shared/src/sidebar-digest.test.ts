@@ -7,6 +7,16 @@ const digestOf = (list: typeof conversations, folderList = folders) =>
   computeSidebarDigest(list.map(c => [c.id, JSON.stringify(c)] as [string, string]), JSON.stringify(folderList));
 
 describe("sidebar digest", () => {
+  test("a reconnect with an existing digest omits every unchanged row", () => {
+    // Previously sent by a client with these rows, including non-ASCII titles.
+    const digest = digestOf(conversations);
+    expect(digest.buckets.slice(0, 4)).toEqual(["a00286a1ae35e82e", "cd713bec172f9928", "e3b0c44298fc1c14", "3d3d33a3b6771bd5"]);
+    expect(digest.folders).toBe("7afe1edf70b96a2d");
+    const reversed = [...conversations].reverse();
+    expect(sidebarListDelta(reversed, folders, digest)).toEqual({ conversations: [], sidebarBuckets: [] });
+    expect(reversed[0]).toBe(conversations.at(-1)!);
+  });
+
   test("buckets are stable and in range", () => {
     expect(sidebarBucket("conv-1")).toBe(sidebarBucket("conv-1"));
     for (const conversation of conversations) {
