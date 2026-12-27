@@ -494,13 +494,9 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
     })) broadcastConversationUpdated(server, record.parentConvId);
   }
 
-  // Keep only unresolved checks in this file. The reserved replays below
-  // go into the live journal until they start or lose admission.
-  writeInterruptedTurns(deferred);
-  unconsumedRecovery = deferred.size > 0;
-
   const scheduled: string[] = [];
   const replays: string[] = [];
+  let committed = false;
   for (const convId of convIds) {
     if (!convStore.hasConversation(convId)) {
       log("warn", `restart-recovery: interrupted conversation ${convId} no longer exists; skipping`);
@@ -580,7 +576,7 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
       void trackReplay(convId, turn, adopted, pendingNotification.id).then((outcome) => {
         // The running record may still be the only copy of the task prompt.
         // Settling it as failed would leave an empty conversation to replay.
-        if (outcome.shutdownRefused || outcome.retryableAdmission || !canFinishSubagentAdmission(convId, pendingNotification.id)) return;
+        if (!committed || outcome.shutdownRefused || outcome.retryableAdmission || !canFinishSubagentAdmission(convId, pendingNotification.id)) return;
         getSubagentNotificationRuntime(server)?.complete(convId, outcome);
         if (outcome.ok) {
           log("info", `restart-recovery: subagent replay completed for ${convId}`);
@@ -590,7 +586,7 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
       }).catch((err) => {
         const message = err instanceof Error ? err.message : String(err);
         log("error", `restart-recovery: subagent replay failed for ${convId}: ${message}`);
-        if (!canFinishSubagentAdmission(convId, pendingNotification.id)) return;
+        if (!committed || !canFinishSubagentAdmission(convId, pendingNotification.id)) return;
         getSubagentNotificationRuntime(server)?.complete(convId, {
           ok: false,
           blocks: [],
@@ -626,10 +622,27 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
     });
   }
 
-  journalReplayHandoffs(replays);
-  // The old marker is gone. Publish this one batch before opening the
-  // startup gate, even if the daemon dies before the next disk-queue tick.
-  if (replays.length) flushDiskSync(liveTurnsPath());
+  // Keep the old marker through the whole scheduling loop and the live
+  // journal rename. A crash with both files present is safe: boot merges
+  // them by conversation. Don't let journalLiveTurns retire it early.
+  unconsumedRecovery = false;
+  try {
+    journalReplayHandoffs(replays);
+    if (replays.length) flushDiskSync(liveTurnsPath(), { throwOnError: true });
+    writeInterruptedTurns(deferred);
+    committed = true;
+    unconsumedRecovery = deferred.size > 0;
+  } catch (error) {
+    // No async admission has started a provider yet. Leave the old marker
+    // and running child records intact for the next readable boot.
+    for (const id of scheduled) {
+      const pending = notReplayedYet.get(id);
+      if (pending?.handoff && pending.handoff === convStore.getStreamHandoffToken(id)) convStore.clearStreamHandoff(id);
+      notReplayedYet.delete(id);
+    }
+    unconsumedRecovery = true;
+    throw error;
+  }
   if (scheduled.length > 0) {
     log("info", `restart-recovery: scheduled ${scheduled.length} interrupted conversation replay(s): ${scheduled.join(", ")}`);
   }

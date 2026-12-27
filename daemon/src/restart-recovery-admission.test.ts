@@ -275,15 +275,61 @@ test.each(["readFileSync", "unlinkSync"] as const)("Stop released by the startup
   }
 });
 
+test("a refused live journal leaves the whole startup batch for another boot", async () => {
+  const child = crypto.randomUUID(), parent = crypto.randomUUID();
+  const server = { broadcast() {}, sendToSubscribers() {} } as never;
+  const send = spyOn(orchestrator, "orchestrateSendMessage");
+  const replay = spyOn(orchestrator, "orchestrateReplayConversation");
+  try {
+    for (const id of [parent, child]) convStore.create(id, "openai", "gpt-5.5");
+    beginPendingSubagentNotification({ convId: parent }, child, "new task", 1000, 1);
+    registerSubagentNotificationRuntime(server, {
+      begin: beginPendingSubagentNotification, complete: settlePendingSubagentNotifications, deliverReady() {},
+    });
+    writeInterruptedTurns(new Map([[parent, { turnId: "in progress" }]]));
+    setRestartRecoverableJobsListener(journalLiveTurns);
+    const rename = fs.renameSync;
+    const fault = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (to === liveTurnsPath()) throw new Error("journal refused");
+      rename(from, to);
+    });
+    try {
+      expect(() => recoverInterruptedStreams(server)).toThrow("journal refused");
+    } finally { fault.mockRestore(); }
+    for (const id of [parent, child]) expect(convStore.isStreaming(id)).toBe(false);
+    await Promise.all([send.mock.results[0].value, replay.mock.results[0].value]);
+    expect(readInterruptedTurns().get(parent)?.turnId).toBe("in progress");
+    expect(reloadPendingSubagentNotifications()[0]?.state).toBe("running");
+  } finally {
+    setRestartRecoverableJobsListener(null);
+    send.mockRestore();
+    replay.mockRestore();
+    clearInterruptedStreamIds();
+    resetPendingSubagentNotificationsForTest();
+    for (const id of [child, parent]) {
+      convStore.clearStreamHandoff(id);
+      convStore.remove(id);
+    }
+  }
+});
+
 test("a crash while replay is loading preserves the original turn but not cancelled or new admissions", async () => {
   const cold = crypto.randomUUID(), stopped = crypto.randomUUID(), fresh = crypto.randomUUID(), active = crypto.randomUUID();
   const server = { broadcast() {}, sendToSubscribers() {} } as never;
-  const replay = spyOn(orchestrator, "orchestrateReplayConversation");
+  const run = orchestrator.orchestrateReplayConversation;
+  let duringScheduling: string[] = [];
+  const replay = spyOn(orchestrator, "orchestrateReplayConversation").mockImplementationOnce((...args) => {
+    // A kill midway through the batch must still find both turns.
+    duringScheduling = readInterruptedStreamIds();
+    return run(...args);
+  });
   try {
     for (const id of [cold, stopped, fresh, active]) convStore.create(id, "openai", "gpt-5.5");
     writeInterruptedTurns(new Map([[cold, { turnId: "accepted" }], [stopped, { turnId: "cancelled" }]]));
     setRestartRecoverableJobsListener(journalLiveTurns);
     expect(recoverInterruptedStreams(server)).toEqual([cold, stopped]);
+    expect(duringScheduling).toEqual([cold, stopped]);
+    expect(readInterruptedStreamIds()).toEqual([]);
     // A second SIGKILL can land before disk-queue runs a single microtask.
     // Read the actual journal: takeLiveTurnsLeftByUncleanExit flushes it first.
     expect(JSON.parse(fs.readFileSync(liveTurnsPath(), "utf-8")).convIds).toEqual([cold, stopped]);
