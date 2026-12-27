@@ -279,8 +279,9 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
     for (let id = parentOf(callerId); id && !callerAncestors.has(id); id = parentOf(id)) callerAncestors.add(id);
     const depthLimit = maxSubagentDepth();
     const newDepth = subagentDepth(newParent) + 1;
-    const ready = listPendingSubagentNotifications({ state: "ready" });
+    const notices = listPendingSubagentNotifications();
     const receipts: string[] = [];
+    let movedBefore = false;
     const plans: { id: string; from: string; below: string[][] }[] = [];
     for (const id of targets) {
       const target = convStore.getPolicyMetadata(id);
@@ -291,17 +292,19 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
       if (!from) throw new Error(`${id} is not a subagent; only subagents can be reparented.`);
       if (caller.subagentPolicy && from !== callerId) throw new Error("Subagents can only reparent their own direct children.");
       if (from === toId) throw new Error(`${id} is already a child of ${toId}.`);
-      // A notice already in delivery stays with the old parent. For any
-      // other edited notice, neither discard the edit nor forward it.
-      for (const record of ready) {
-        if (record.childConvId !== id || record.parentConvId !== from) continue;
+      if (target.subagentPolicy?.reparented) movedBefore = true;
+      // A failed acknowledgement can still have a receipt on either side
+      // of a prior move. Check before changing the set of parents we read.
+      for (const record of notices) {
+        if (record.childConvId !== id) continue;
+        if ((record.parentConvId === from || record.followsParent) && mayHaveBeenDelivered(record.id)) receipts.push(record.id);
+        // An in-flight notice stays with its recipient. Otherwise a
+        // queued edit must neither be discarded nor forwarded.
+        if (record.parentConvId !== from || record.state !== "ready") continue;
         if ((record.textFromQueue || hasEditedSubagentNotice(from, record.id, record.text)) && !convStore.isSubagentNotificationInFlight(from, record.id)) {
           if (record.textFromQueue) throw new Error(`Cannot reparent ${id}. The original queued notice cannot be verified. Deliver or withdraw it in ${from} first.`);
           throw new Error(`Cannot reparent ${id}. Deliver or withdraw its edited queued notice in ${from} first.`);
         }
-        // A failed acknowledgement may have left a receipt in the old
-        // parent's transcript. Check it before changing which parent we read.
-        if (mayHaveBeenDelivered(record.id)) receipts.push(record.id);
       }
       const below = levelsBelow(id);
       if (toId === id || below.some(level => level.includes(toId))) {
@@ -319,7 +322,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
     }
 
     const required = [toId, ...plans.flatMap(({ id, below }) => [id, ...below.flat()])];
-    return { toId, plans, newDepth, depthLimit, required, receipts };
+    return { toId, plans, newDepth, depthLimit, required, receipts, movedBefore };
   };
 
   const reparent = async (callerId: string, ids: string[], newParentId: string, signal?: AbortSignal) => {
@@ -330,14 +333,22 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
     const releases = plan.required.map(id => convStore.pinConversationCache(id));
     try {
       const cold = plan.required.filter(convStore.needsAsyncLoad);
-      if (cold.length || plan.receipts.length) {
+      if (cold.length || plan.receipts.length || plan.movedBefore) {
         await Promise.all([...cold.map(id => convStore.getAsync(id)), resolveUncertainNotifications(plan.receipts)]);
+        // After A → B → C a file still naming A could no longer find B's
+        // receipt. Save B's assignment or acknowledgement before leaving B.
+        if (plan.movedBefore) {
+          try { await pendingSubagentNotificationsStored(); }
+          catch { throw new Error("Cannot reparent until notices from the previous move are saved. Retry after storage recovers."); }
+        }
         // The turn may have stopped during the off-thread loads. Once
         // applyReparent starts the tree and notifications must move together.
         if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
         const pinned = new Set(plan.required);
+        const previous = plan.plans;
         plan = planReparent(callerId, ids, newParentId);
-        if (plan.receipts.length || plan.required.some(id => !pinned.has(id) || convStore.needsAsyncLoad(id))) {
+        if (plan.plans.some((item, i) => item.from !== previous[i]!.from) || plan.receipts.length
+          || plan.required.some(id => !pinned.has(id) || convStore.needsAsyncLoad(id))) {
           throw new Error("Subagent tree changed while loading. Retry the move.");
         }
       }

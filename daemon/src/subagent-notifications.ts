@@ -40,6 +40,10 @@ export interface PendingSubagentNotification {
   subagentMaxDepth: number | null;
   /** Whether this detached turn is a child subagent task owned by the parent. */
   trackAsSubagent: boolean;
+  /** The target was the child's policy parent. A separate CLI recipient must not follow a policy change. */
+  followsParent?: true;
+  /** After a crash during reparent, check the earlier recipient too until both receipts are known. */
+  previousParentConvId?: string;
   /** What woke a subagent whose task already reported (a follow-up turn), for the notice. */
   trigger?: string;
   /**
@@ -174,6 +178,8 @@ function normalizeRecord(raw: unknown): PendingSubagentNotification | null {
     // Version-1 records predate cross-conversation classification and were all
     // projected as subagent activity, so retain that behavior when reloading.
     trackAsSubagent: record.trackAsSubagent !== false,
+    ...(record.followsParent === true ? { followsParent: true as const } : {}),
+    ...(typeof record.previousParentConvId === "string" && record.previousParentConvId ? { previousParentConvId: record.previousParentConvId } : {}),
     ...(typeof record.trigger === "string" && record.trigger ? { trigger: record.trigger } : {}),
     ...(record.asked === true ? { asked: true } : {}),
     ...(record.contract === 2 ? { contract: 2 as const } : {}),
@@ -291,6 +297,8 @@ export function beginPendingSubagentNotification(
     childStartedAt,
     subagentMaxDepth,
     trackAsSubagent,
+    ...(trackAsSubagent && convStore.getPolicyMetadata(childConvId)?.subagentPolicy?.parentConversationId === parent.convId
+      ? { followsParent: true as const } : {}),
     ...(trigger ? { trigger } : {}),
     ...(asked ? { asked: true } : {}),
     ...(contract === 2 ? {
@@ -732,7 +740,7 @@ export type SubagentProgress = ReadonlyMap<string, TaskProgress>;
 
 /** A matching queued notice proves that a formerly running or held turn
  * has already reported. Its queue also records the recipient after a move. */
-function restoreQueuedNotices(): void {
+function restoreNoticeRecipients(): void {
   if (!uncertain.size) return;
   let changed = false;
   for (const entry of convStore.listInternalQueuedMessages()) {
@@ -746,6 +754,20 @@ function restoreQueuedNotices(): void {
     });
     changed = true;
   }
+  // The policy commits before the notice file. A queued copy or a
+  // delivery already in progress owns its destination. Unsent work follows
+  // the saved assignment, but a receipt at either parent still retires it.
+  for (const [id, record] of notifications) {
+    if (!uncertain.has(id) || !record.followsParent || record.state === "ready") continue;
+    const child = convStore.getPolicyMetadata(record.childConvId);
+    const policy = child?.subagentPolicy;
+    if (!child || !policy?.reparented || !policy.parentConversationId || policy.parentConversationId === record.parentConvId) continue;
+    notifications.set(id, {
+      ...record, previousParentConvId: record.parentConvId, parentConvId: policy.parentConversationId,
+      subagentMaxDepth: child.subagentMaxDepth, updatedAt: Date.now(),
+    });
+    changed = true;
+  }
   if (changed) save();
 }
 
@@ -756,7 +778,7 @@ export async function readSubagentProgress(): Promise<SubagentProgress> {
   const records = listPendingSubagentNotifications({ state: "running" });
   const restored = new Set(records.filter(record => uncertain.has(record.id)).map(record => record.id));
   const remaining = records.values();
-  restoreQueuedNotices();
+  restoreNoticeRecipients();
   const progress = new Map<string, TaskProgress>();
   // A failed receipt read leaves that notice uncertain. Delivery will retry
   // it. Handle the failure now, while the other workers check running tasks.
@@ -797,10 +819,19 @@ export async function resolveUncertainNotifications(ids: Iterable<string> = unce
     // A send already in flight can still have reached the former parent.
     const policy = record.trackAsSubagent ? convStore.getPolicyMetadata(record.childConvId)?.subagentPolicy : null;
     const movedTo = policy?.reparented && policy.parentConversationId;
-    const delivered = await received(record.parentConvId)
+    const delivered = (record.previousParentConvId && await received(record.previousParentConvId))
+      || await received(record.parentConvId)
       || (movedTo && movedTo !== record.parentConvId && await received(movedTo));
     if (uncertain.get(id) !== attempt) return;
     if (delivered) acknowledgeSubagentNotification(id);
+    else if (record.previousParentConvId) {
+      const current = notifications.get(id);
+      if (current?.previousParentConvId === record.previousParentConvId) {
+        // Preserve the running question's identity for a report saving now.
+        delete current.previousParentConvId;
+        save();
+      }
+    }
     uncertain.delete(id);
   }));
   // One failed read cannot let recovery run ahead of another parent's receipt.
