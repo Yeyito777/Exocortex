@@ -615,22 +615,32 @@ function mayContainDisplayMath(text: string): boolean {
  */
 export function extractDisplayMath(text: string, keepInline: (line: string) => boolean = () => false): ExtractedDisplayMath | null {
   if (!mayContainDisplayMath(text) || /[]/.test(text)) return null;
+  // The table veto depends on the opening line. Share it across every
+  // expression there, even when the last one closes several lines later.
+  let checkedThrough = -1;
+  let inline = false;
   const fragments = findMathFragments(text).filter(fragment => {
     if (!fragment.display) return false;
-    const lineStart = text.lastIndexOf("\n", fragment.start - 1) + 1;
-    const lineEnd = text.indexOf("\n", lineStart);
-    return !keepInline(text.slice(lineStart, lineEnd < 0 ? text.length : lineEnd));
+    if (fragment.start > checkedThrough) {
+      const lineStart = text.lastIndexOf("\n", fragment.start - 1) + 1;
+      const lineEnd = text.indexOf("\n", fragment.start);
+      checkedThrough = lineEnd < 0 ? text.length : lineEnd;
+      inline = keepInline(text.slice(lineStart, checkedThrough));
+    }
+    return !inline;
   });
   if (fragments.length === 0) return null;
 
   const blocks: ExtractedDisplayMath["blocks"] = [];
-  let out = "";
+  // Checking the last piece avoids flattening all output so far to see
+  // whether adjacent expressions need a newline between them.
+  const parts: string[] = [];
   let cursor = 0;
   let prefix = "";
   /** The cursor is in the middle of the line a display fragment closed on. */
   let afterFragment = false;
   const newline = () => {
-    if (out !== "" && !out.endsWith("\n")) out += "\n";
+    if (parts.length && !parts.at(-1)!.endsWith("\n")) parts.push("\n");
   };
   /** Copy source text, starting any rest-of-line after a fragment on its own line. */
   const emit = (lead: string, quote: string) => {
@@ -640,39 +650,43 @@ export function extractDisplayMath(text: string, keepInline: (line: string) => b
       const sameLine = lineBreak < 0 ? rest : rest.slice(0, lineBreak);
       if (sameLine.trim()) {
         newline();
-        out += prefix + sameLine.trim();
+        parts.push(prefix + sameLine.trim());
       }
       if (lineBreak < 0) return;
       rest = rest.slice(lineBreak);
     }
     const lastBreak = rest.lastIndexOf("\n");
-    out += rest.slice(0, lastBreak + 1);
+    if (lastBreak >= 0) parts.push(rest.slice(0, lastBreak + 1));
     const sameLine = rest.slice(lastBreak + 1);
-    if (sameLine.trim() && sameLine.trim() !== quote.trim()) out += sameLine.trimEnd();
+    if (sameLine.trim() && sameLine.trim() !== quote.trim()) parts.push(sameLine.trimEnd());
   };
+  // On the same closing line the next fragment keeps its predecessor's
+  // prefix. Only a new line needs another indentation and quote check.
+  let lineEnd = -1;
   fragments.forEach((fragment, index) => {
-    const lineStart = text.lastIndexOf("\n", fragment.start - 1) + 1;
-    // The line the fragment closes on (it may span several lines).
-    const lineEndIndex = text.indexOf("\n", fragment.end);
-    const lineEnd = lineEndIndex < 0 ? text.length : lineEndIndex;
-    const lineLead = text.slice(lineStart, fragment.start);
-    const quote = lineLead.match(QUOTE_PREFIX)?.[0] ?? "";
-    if (!afterFragment || cursor < lineStart) {
+    if (fragment.start > lineEnd) {
+      const lineStart = text.lastIndexOf("\n", fragment.start - 1) + 1;
+      const lineLead = text.slice(lineStart, fragment.start);
+      const quote = lineLead.match(QUOTE_PREFIX)?.[0] ?? "";
       emit(text.slice(cursor, fragment.start), quote);
       prefix = quote.includes(">") ? quote : lineLead.match(/^[ \t]*/)?.[0] ?? "";
     } else {
-      emit(text.slice(cursor, fragment.start), quote);
+      emit(text.slice(cursor, fragment.start), "");
+    }
+    if (fragment.end > lineEnd) {
+      const lineEndIndex = text.indexOf("\n", fragment.end);
+      lineEnd = lineEndIndex < 0 ? text.length : lineEndIndex;
     }
     newline();
-    out += `${prefix}\uE0F0${blocks.length}\uE0F1`;
+    parts.push(`${prefix}\uE0F0${blocks.length}\uE0F1`);
 
     const nextOnLine = fragments[index + 1] !== undefined && fragments[index + 1].start < lineEnd;
-    const after = text.slice(fragment.end, lineEnd);
+    const after = nextOnLine ? "" : text.slice(fragment.end, lineEnd);
     const trailing = !nextOnLine && DISPLAY_TRAILING.test(after) ? after.trim() : "";
     blocks.push({ tex: fragment.tex, source: blockSource(text.slice(fragment.start, fragment.end), prefix), prefix, trailing });
     afterFragment = nextOnLine || after.trim() !== "" && !trailing;
     cursor = afterFragment ? fragment.end : lineEnd;
   });
   emit(text.slice(cursor), "");
-  return { text: out, blocks };
+  return { text: parts.join(""), blocks };
 }

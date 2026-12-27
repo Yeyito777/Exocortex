@@ -345,6 +345,26 @@ c &= d
     expect(result?.text).toContain("\nsentence\nB\n");
   });
 
+  test("checks each line once when many display fragments share it, preserving quotes and table rows", () => {
+    const lines = [
+      "> A \\[x", "> y\\] and \\[z\\].",
+      "plain " + "\\[a\\] ".repeat(300) + "done",
+      "| \\[a\\] or \\[b\\] |",
+    ];
+    const visits: string[] = [];
+    const result = extractDisplayMath(lines.join("\n"), line => {
+      visits.push(line);
+      return line.startsWith("|");
+    });
+    expect(result?.text.replace(/\uE0F0(\d+)\uE0F1/g, "<$1>")).toBe([
+      "> A", "> <0>", "> and", "> <1>", "plain",
+      ...Array.from({ length: 300 }, (_, i) => "<" + (i + 2) + ">"),
+      "done", lines[3],
+    ].join("\n"));
+    expect(visits).toHaveLength(lines.length);
+    expect(visits).toEqual(lines);
+  });
+
   test("moves display fragments onto their own placeholder lines", () => {
     const extracted = extractDisplayMath("Therefore \\[ b = 8.4 \\] so.\n\nThe answer is $$x=1$$.");
     expect(extracted?.text.replace(/\uE0F0(\d+)\uE0F1/g, "<$1>")).toBe("Therefore\n<0>\nso.\n\nThe answer is\n<1>");
