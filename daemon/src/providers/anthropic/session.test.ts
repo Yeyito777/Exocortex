@@ -655,6 +655,68 @@ describe("Claude Code processes outliving a turn", () => {
     expect(runtime().prompts.map(prompt => String(prompt.uuid))).toEqual(["p1", "p2"]);
   });
 
+  test.each(["before", "after"])("an interrupt rejection can only close the process until its result arrives (%s)", async when => {
+    const { session, runtime } = open();
+    const interrupt = Promise.withResolvers<never>();
+    runtime().interrupt = () => interrupt.promise;
+    const controller = new AbortController();
+    const turn = session.run(createClaudeStreamState(callbacks(), "/work", "p1"), "first", undefined, controller.signal);
+    controller.abort();
+    await expect(turn).rejects.toMatchObject({ name: "AbortError" });
+
+    const next = session.run(createClaudeStreamState(callbacks(), "/work", "p2"), "follow up", undefined, undefined);
+    if (when === "after") {
+      runtime().emit(result("p1"), init);
+      await runtime().flush();
+    }
+    interrupt.reject(new Error("interrupt failed"));
+    if (when === "before") {
+      await expect(next).rejects.toThrow("interrupt failed");
+      expect(session.isClosed).toBe(true);
+    } else {
+      runtime().emit(text("a2", "OK."), result("p2"));
+      expect((await next).text).toBe("OK.");
+      expect(session.isClosed).toBe(false);
+    }
+  });
+
+  test.each(["ended", "still pending"])("a second stop replaces the first interrupt deadline (%s)", async status => {
+    jest.useFakeTimers({ now: Date.now() });
+    try {
+      const { session, runtime } = open();
+      const first = Promise.withResolvers<never>();
+      const interrupt = runtime().interrupt.bind(runtime());
+      runtime().interrupt = () => first.promise;
+      for (const prompt of ["p1", "p2"]) {
+        const controller = new AbortController();
+        const turn = session.run(createClaudeStreamState(callbacks(), "/work", prompt), prompt, undefined, controller.signal);
+        controller.abort();
+        await expect(turn).rejects.toMatchObject({ name: "AbortError" });
+        runtime().interrupt = interrupt;
+        jest.advanceTimersByTime(10_000);
+      }
+      first.reject(new Error("late rejection"));
+      await first.promise.catch(() => {});
+      expect(session.isClosed).toBe(false);
+      runtime().emit(result("p1"));
+      if (status === "ended") runtime().emit(result("p2"));
+      await runtime().flush();
+      const next = session.run(createClaudeStreamState(callbacks(), "/work", "p3"), "continue", undefined, undefined);
+      jest.advanceTimersByTime(10_001);
+      expect(session.isClosed).toBe(false);
+      jest.advanceTimersByTime(10_000);
+      if (status === "still pending") {
+        await expect(next).rejects.toThrow("exited before finishing");
+        expect(session.isClosed).toBe(true);
+        return;
+      }
+      runtime().emit(init, text("a3", "OK."), result("p3"));
+      expect((await next).text).toBe("OK.");
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   test("a failed turn ends the process and its tasks", async () => {
     const { convId, session, runtime } = open();
     await startBackgroundTask(session, runtime);

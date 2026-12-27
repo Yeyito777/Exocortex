@@ -1408,10 +1408,16 @@ export class ClaudeCodeSession {
       const promptUuid = turn.state.inputUuids.at(-1) ?? turn.state.promptUuid;
       // Everything read so far is saved; the relay drops the rest of the turn.
       this.relay?.commit(this.lastSeenUuid, null, { promptUuid });
+      // A follow-up can itself be stopped before the first result arrives.
+      // Only the current interrupt may time out or fail this process.
+      if (this.discard) clearTimeout(this.discard.deadline);
       const deadline = setTimeout(() => this.close("its interrupted turn did not end"), INTERRUPT_GRACE_MS);
       deadline.unref?.();
-      this.discard = { promptUuid, deadline, closeAfter: this.adopted };
-      this.runtime.interrupt(untaken.length > 0 ? { cancelQueued: true } : undefined).catch((error) => this.fail(error));
+      const discard = { promptUuid, deadline, closeAfter: this.adopted };
+      this.discard = discard;
+      this.runtime.interrupt(untaken.length > 0 ? { cancelQueued: true } : undefined).catch((error) => {
+        if (this.discard === discard) this.fail(error);
+      });
     }
     this.drainBacklog(turn);
   }
