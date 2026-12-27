@@ -317,8 +317,8 @@ export function promptDisplayRows(buffer: string, maxWidth: number): PromptRow[]
   return wrapPromptRows(buffer, maxWidth, 0, []);
 }
 
-function wrapPromptRows(buffer: string, maxWidth: number, lineStart: number, rows: PromptRow[]): PromptRow[] {
-  for (const line of buffer.slice(lineStart).split("\n")) {
+function wrapPromptRows(buffer: string, maxWidth: number, lineStart: number, rows: PromptRow[], limit = buffer.length): PromptRow[] {
+  for (const line of buffer.slice(lineStart, limit).split("\n")) {
     let rel = 0;
     do {
       const [chunkEnd] = sliceByWidthFrom(line, rel, maxWidth);
@@ -336,23 +336,52 @@ function wrapPromptRows(buffer: string, maxWidth: number, lineStart: number, row
 // latest one per composer. Cursor position and scroll never change these rows.
 const promptWraps = new WeakMap<object, { buffer: string; maxWidth: number; rows: PromptRow[] }>();
 
+/** Last row starting at or before the offset. A soft wrap belongs to the continuation. */
+function promptRowAt(rows: PromptRow[], offset: number): number {
+  let low = 0, high = rows.length;
+  while (low + 1 < high) {
+    const middle = (low + high) >>> 1;
+    if (rows[middle].start <= offset) low = middle;
+    else high = middle;
+  }
+  return low;
+}
+
 function promptRowsForCursor(buffer: string, maxWidth: number, cursor: number, owner?: object): PromptRow[] {
   if (!owner) return promptDisplayRows(buffer, maxWidth);
   const cached = promptWraps.get(owner);
   let start = 0;
+  let limit = buffer.length;
   let rows: PromptRow[] = [];
   if (cached?.maxWidth === maxWidth) {
     if (cached.buffer === buffer) return cached.rows;
-    // Typing below a paste usually leaves its preceding lines intact. Verify
-    // that prefix even for undo, draft replacement or a moved cursor. A hard
-    // newline is a safe restart point even if a grapheme changed at the edit.
-    const lineStart = cursor > 0 ? buffer.lastIndexOf("\n", cursor - 1) + 1 : 0;
-    if (lineStart && cached.buffer.startsWith(buffer.slice(0, lineStart))) {
-      start = lineStart;
-      rows = cached.rows.slice(0, cached.rows.findLastIndex(row => row.start === start));
+    // A new glyph can join the one before it or change which row it fits
+    // on. Start two whole rows inside a verified prefix. At width one a
+    // wide glyph overflows and uses the grapheme fallback, so restart at a newline.
+    const inserted = Math.max(0, buffer.length - cached.buffer.length);
+    const near = promptRowAt(cached.rows, cursor - inserted);
+    if (maxWidth >= 2 && near > 2 && buffer.startsWith(cached.buffer.slice(0, cached.rows[near].start))) {
+      start = cached.rows[near - 2].start;
+      rows = cached.rows.slice(0, near - 2);
+    } else {
+      const lineStart = cursor > 0 ? buffer.lastIndexOf("\n", cursor - 1) + 1 : 0;
+      if (lineStart && cached.buffer.startsWith(buffer.slice(0, lineStart))) {
+        start = lineStart;
+        rows = cached.rows.slice(0, promptRowAt(cached.rows, start));
+      }
+    }
+    // A matching suffix starting with a newline wraps independently of the edit.
+    const newline = buffer.indexOf("\n", cursor);
+    if (newline >= 0 && cached.buffer.endsWith(buffer.slice(newline))) limit = newline;
+  }
+  wrapPromptRows(buffer, maxWidth, start, rows, limit);
+  if (cached && limit < buffer.length) {
+    const shift = buffer.length - cached.buffer.length;
+    for (let i = promptRowAt(cached.rows, limit + 1 - shift); i < cached.rows.length; i++) {
+      const row = cached.rows[i];
+      rows.push(shift ? { start: row.start + shift, end: row.end + shift } : row);
     }
   }
-  wrapPromptRows(buffer, maxWidth, start, rows);
   promptWraps.set(owner, { buffer, maxWidth, rows });
   return rows;
 }
@@ -363,10 +392,7 @@ function promptRowsForCursor(buffer: string, maxWidth: number, cursor: number, o
  * cursor just past a full-width line reports a column of `maxWidth`.
  */
 function promptCursorCell(buffer: string, rows: PromptRow[], pos: number): { row: number; col: number } {
-  let row = 0;
-  for (let i = 0; i < rows.length && rows[i].start <= pos; i++) {
-    if (pos <= rows[i].end) row = i;
-  }
+  const row = pos > buffer.length ? 0 : promptRowAt(rows, pos);
   return { row, col: termWidth(buffer.slice(rows[row].start, Math.max(rows[row].start, pos))) };
 }
 

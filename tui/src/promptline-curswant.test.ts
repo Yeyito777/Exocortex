@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import * as textwidth from "./textwidth";
 import { handleFocusedKey } from "./focus";
 import { getInputLines, handlePromptKey } from "./promptline";
 import { createInitialState } from "./state";
@@ -78,6 +79,35 @@ describe("prompt curswant", () => {
 });
 
 describe("prompt wrap reuse", () => {
+  test("editing between a long paragraph and a paste wraps only the rows at the edit", () => {
+    const owner = {};
+    const paragraph = "éabcdef".repeat(500);
+    const paste = "\n" + "試しに入力\n".repeat(500);
+    getInputLines(paragraph + paste, paragraph.length, 32, 5, 0, owner);
+    const edited = paragraph + "👩‍💻";
+    const expected = getInputLines(edited + paste, edited.length, 32, 5);
+    const wrap = spyOn(textwidth, "sliceByWidthFrom");
+    try {
+      expect(getInputLines(edited + paste, edited.length, 32, 5, 0, owner)).toEqual(expected);
+      expect(wrap.mock.calls.length).toBeLessThan(10);
+    } finally {
+      wrap.mockRestore();
+    }
+  });
+
+  test("wrap boundaries follow changes to flags, combining marks and hard lines", () => {
+    const owner = {};
+    const prefix = "abcd".repeat(12);
+    const suffix = "\n\nsome more text\n";
+    for (const width of [1, 2, 5, 10]) {
+      for (const edit of ["🇨", "🇨🇦", "🇨🇦!", "e", "é", "é\n", "\n", "", "a".repeat(100)]) {
+        const buffer = prefix + edit + suffix;
+        const cursor = prefix.length + edit.length;
+        expect(getInputLines(buffer, cursor, width, 200, 0, owner)).toEqual(getInputLines(buffer, cursor, width, 200));
+      }
+    }
+  });
+
   test("the cursor's extra row never becomes a navigation row", () => {
     const state = createInitialState();
     state.sidebar.open = false;
