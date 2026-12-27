@@ -203,6 +203,35 @@ describe("view cache session", () => {
     }
   });
 
+  test.each(["evicted", "other fold", "newer open", "late error"])("a sidebar prefetch keeps the usable copy after a watched open (%s)", reason => {
+    jest.useFakeTimers();
+    const { cache, sent, send, store } = session();
+    try {
+      cache.connected(send);
+      cache.receive({ type: "history_revisions", revs: {} });
+      send({ ...open("target", "old"), viewport: { rows: 40, cols: 100, folded: reason === "evicted" } });
+      cache.receive(loaded("target", "old", "e.1", [entry("old")], { copySeq: 1 }));
+      if (reason === "evicted") store.remove("target");
+      cache.selected("target");
+      jest.advanceTimersByTime(100);
+      const peek = sent.filter(command => command.type === "load_conversation").find(command => command.peek);
+      expect(peek).toMatchObject({ convId: "target", viewport: { folded: true } });
+      const opened = reason === "newer open" || reason === "late error";
+      if (opened) {
+        send(open("target", "opened"));
+        cache.receive(loaded("target", "opened", "e.3", [entry("opened")], { copySeq: 2 }));
+      }
+      if (reason === "late error") cache.receive({ type: "error", reqId: peek!.reqId!, message: "Conversation not found" });
+      else cache.receive(loaded("target", peek!.reqId!, "e.2", [entry("peek")]));
+      expect(cache.view("target", true)?.loaded.entries).toEqual([entry(opened ? "opened" : "peek")]);
+      expect(cache.isCurrent(cache.view("target", true)!)).toBe(true);
+      expect(cache.prepare(open("target", "next")).baseCopy).toBe(opened ? 2 : undefined);
+    } finally {
+      cache.disconnected();
+      jest.useRealTimers();
+    }
+  });
+
   test("reconnect resumes a settled sidebar selection whose prefetch was interrupted", async () => {
     const { cache, sent, send } = session({ prefetchDwellMs: 1 });
     const connect = () => {

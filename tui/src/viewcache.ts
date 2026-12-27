@@ -424,6 +424,8 @@ interface TrackedLoad {
   backfillReqId: string | null;
   /** The copy its baseCopy or liveBase described: the answer is rebuilt from it. */
   copy: CachedView | null;
+  /** An older watched copy this sidebar peek could not use (evicted or a different fold). */
+  replacesWatch: number | undefined;
   /** The command, for asking again without a liveBase when its answer cannot be rebuilt. */
   command: LoadCommand;
 }
@@ -673,6 +675,7 @@ export class ViewCache {
       peek: command.peek === true,
       backfillReqId: command.initialBackfill?.reqId ?? null,
       copy,
+      replacesWatch: command.peek && !command.watch && command.baseCopy === undefined ? this.copySeqs.get(command.convId) : undefined,
       command,
     });
   }
@@ -764,7 +767,7 @@ export class ViewCache {
         const load = event.reqId ? this.loads.get(event.reqId) : undefined;
         if (load) {
           this.loads.delete(event.reqId!);
-          if (/not found/i.test(event.message)) this.store.remove(load.convId);
+          if (/not found/i.test(event.message) && !this.supersededPeek(load)) this.store.remove(load.convId);
           if (load.peek) {
             this.peekDone(load.convId);
             return true;
@@ -803,7 +806,7 @@ export class ViewCache {
             return true;
           }
         }
-        if (event.historyRev) {
+        if (event.historyRev && !this.supersededPeek(load)) {
           this.supported = true;
           this.latest.set(event.convId, event.historyRev);
         }
@@ -915,10 +918,17 @@ export class ViewCache {
     }
   }
 
+  /** A click that beats its prefetch takes precedence, including its revision.
+   * An old watch without a usable copy when we asked can be replaced. */
+  private supersededPeek(load: TrackedLoad | undefined): boolean {
+    if (!load?.peek || load.command.watch) return false;
+    const watched = this.copySeqs.get(load.convId);
+    return watched !== undefined && watched !== load.replacesWatch;
+  }
+
   private keep(view: CachedView, load: TrackedLoad | undefined, copySeq: number | undefined): void {
+    if (this.supersededPeek(load)) return;
     const onScreen = load?.peek === true && this.peeks.get(view.convId)?.onScreen === true;
-    // The click beat its prefetch: the open's answer, kept since, is newer and watched.
-    if (load?.peek && (onScreen || this.prefetching === view.convId) && this.copySeqs.has(view.convId)) return;
     // A refresh is not a use: it must not keep a conversation nobody opens.
     // A prefetch is about to be one: kept as used, or a full cache would drop it at once.
     const usedAt = !load?.peek || this.prefetching === view.convId ? Date.now() : onScreen ? Date.now() - ON_SCREEN_AGE_MS : 0;
