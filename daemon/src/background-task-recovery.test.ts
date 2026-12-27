@@ -206,6 +206,38 @@ describe("background task restart recovery", () => {
     }
   });
 
+  test("uses the exit recorded while recovery was checking a running task", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "exocortex-background-race-"));
+    const taskId = "bash:123:exiting";
+    const path = backgroundTaskRecordPath(taskId, directory);
+    const task: PersistedBackgroundTask = {
+      version: 1, state: "running", taskId, ownerConversationId: "exit-owner",
+      toolName: "bash", title: "build", startedAt: 100, backgroundedAt: 110,
+      originDaemonPid: process.pid + 1, runnerPid: 0, pid: 0, outputPath: join(directory, "output"), cwd: directory,
+    };
+    writeBackgroundTaskRecord(path, task);
+    const completion = { endedAt: Date.now(), exitCode: 7, signal: null, byteTruncated: false };
+    let finished = false;
+    const recovery = new BackgroundTaskRecovery({ onConversationChanged() {}, onComplete() {} }, {
+      directory,
+      hasConversation: () => {
+        // The runner publishes its final state and exits between recovery's
+        // initial read and the process identity checks.
+        if (!finished) writeBackgroundTaskRecord(path, { ...task, state: "completed", completion });
+        finished = true;
+        return true;
+      },
+    });
+    try {
+      recovery.scan();
+      expect(readBackgroundTaskRecord(path)?.completion).toEqual(completion);
+      expect(await waitForConversationTask(taskId)).toMatchObject({ status: "completed", exitCode: 7, outputPath: task.outputPath });
+    } finally {
+      recovery.stop();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   test("retains a recovered completion through a refused save and retries it", async () => {
     const directory = mkdtempSync(join(tmpdir(), "exocortex-background-retry-"));
     const taskId = "bash:123:retry";

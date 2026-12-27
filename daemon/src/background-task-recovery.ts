@@ -190,23 +190,30 @@ export class BackgroundTaskRecovery {
             continue;
           }
 
-          if (commandAlive) killProcessGroup(record.pid);
-          record = {
-            ...record,
-            state: "completed",
-            completion: {
-              endedAt: Date.now(),
-              exitCode: null,
-              signal: null,
-              byteTruncated: false,
-              failure: runnerAlive
-                ? "background command disappeared while its runner was still active"
-                : "background runner exited before recording command completion",
-            },
-          };
-          try { writeBackgroundTaskRecord(recordPath, record); }
-          catch (err) {
-            log("warn", `background-task-recovery: could not persist failed task ${record.taskId}: ${err instanceof Error ? err.message : String(err)}`);
+          // The runner publishes its exit atomically before it dies. It may
+          // have done so since we first read the running record.
+          const latest = readBackgroundTaskRecord(recordPath);
+          if (!latest) continue;
+          if (latest.state === "completed") record = latest;
+          else {
+            if (commandAlive) killProcessGroup(record.pid);
+            record = {
+              ...record,
+              state: "completed",
+              completion: {
+                endedAt: Date.now(),
+                exitCode: null,
+                signal: null,
+                byteTruncated: false,
+                failure: runnerAlive
+                  ? "background command disappeared while its runner was still active"
+                  : "background runner exited before recording command completion",
+              },
+            };
+            try { writeBackgroundTaskRecord(recordPath, record); }
+            catch (err) {
+              log("warn", `background-task-recovery: could not persist failed task ${record.taskId}: ${err instanceof Error ? err.message : String(err)}`);
+            }
           }
         }
 
