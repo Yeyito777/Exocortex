@@ -167,6 +167,16 @@ describe("idle Claude Code processes", () => {
     expect(working.isClosed).toBe(false);
   });
 
+  test("a memory check pending under the default policy cannot delay the next test policy", async () => {
+    setClaudeIdlePolicyForTest(null);
+    const previous = await idleProcess();
+    previous.session.close("test cleanup");
+    let reads = 0;
+    setClaudeIdlePolicyForTest({ maxRssBytes: 1e15 }, async () => { reads++; return new Map(); });
+    await idleProcess();
+    await until(() => reads === 1);
+  });
+
   test("processes going idle together have their memory read once, and not at all while none is idle", async () => {
     let reads = 0;
     setClaudeIdlePolicyForTest({ keepMs: 60_000, maxIdle: 10, maxRssBytes: 1000 }, async () => { reads++; return new Map(); });

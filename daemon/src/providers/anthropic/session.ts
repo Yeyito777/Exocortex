@@ -125,6 +125,10 @@ let readMemory = processTreesMemory;
 let memoryCheckMs = 5_000;
 
 export function setClaudeIdlePolicyForTest(policy: Partial<ClaudeIdlePolicy> | null, memory?: typeof processTreesMemory): void {
+  // A previous suite can have closed its sessions while their five-second
+  // memory check is still pending. It would suppress this policy's check.
+  if (memoryCheck) clearTimeout(memoryCheck);
+  memoryCheck = null;
   idlePolicy = policy ? { ...DEFAULT_IDLE_POLICY, ...policy } : DEFAULT_IDLE_POLICY;
   readMemory = memory ?? processTreesMemory;
   memoryCheckMs = policy ? 5 : 5_000;
