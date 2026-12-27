@@ -6,7 +6,7 @@ import type { SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { isDetachedTurnError } from "../../abort";
 import { getConversationTasks, stopBackgroundTask } from "../../conversation-activity";
 import type { ApiMessage } from "../../messages";
-import type { ProviderRound, QueuedInput, QueuedInputSource, StreamCallbacks } from "../types";
+import type { ProviderRound, QueuedInput, QueuedInputOffers, QueuedInputSource, StreamCallbacks } from "../types";
 import {
   claudeSessionKey,
   closeAllClaudeCodeSessions,
@@ -156,9 +156,11 @@ class FakeQueue implements QueuedInputSource {
   pending() {
     return this.entries.map(entry => ({ ...entry }));
   }
-  subscribe(listener: () => void) {
+  offers?: QueuedInputOffers;
+  subscribe(listener: () => void, offers?: QueuedInputOffers) {
+    this.offers = offers;
     this.listeners.add(listener);
-    return () => { this.listeners.delete(listener); };
+    return () => { this.listeners.delete(listener); this.offers = undefined; };
   }
   get subscribed() {
     return this.listeners.size > 0;
@@ -1021,6 +1023,63 @@ describe("queued next-turn messages", () => {
     ]);
     expect(events).toEqual(["round:assistant,user", "input:use gcc"]);
   });
+
+  test.each(["withdrew", "cancelled first", "taken", "refused", "failed", "timeout", "stop"])(
+    "an edit can replace an outstanding offer only after withdrawal (%s)", async mode => {
+      const { session, runtime } = open();
+      const queue = new FakeQueue();
+      queue.set({ id: "q1", text: "original" });
+      const events: string[] = [];
+      const controller = new AbortController();
+      const turn = session.run(createClaudeStreamState(takingCallbacks(events), "/work", "p1"),
+        [{ type: "text", text: "build" }], undefined, controller.signal, [], queue);
+      runtime().emit(lifecycle("p1", "started"), init, call("a1", "t1", "make"));
+      for (let i = 0; i < 50 && !sentInput(runtime()).length; i++) await tick();
+      const uuid = String(sentInput(runtime())[0].uuid);
+      const reply = Promise.withResolvers<boolean>();
+      runtime().cancelAsyncMessage = () => {
+        if (mode === "failed") throw new Error("not connected");
+        return reply.promise;
+      };
+      expect(queue.offers?.has("q1")).toBe(true);
+      expect(queue.offers?.has("q2")).toBe(false);
+      const accepted = mode === "withdrew" || mode === "cancelled first";
+      if (mode === "timeout") jest.useFakeTimers({ now: Date.now() });
+      try {
+        const edit = queue.offers!.withdraw!("q1", () => {
+          queue.set({ id: "q1", text: "replacement" });
+          return true;
+        });
+        expect(queue.entries[0].text).toBe("original");
+        if (mode === "timeout") jest.advanceTimersByTime(500);
+        else if (mode === "stop") {
+          controller.abort();
+          await expect(turn).rejects.toThrow();
+        } else if (mode === "cancelled first" || mode === "taken") {
+          runtime().emit(lifecycle(uuid, mode === "taken" ? "started" : "cancelled"));
+        } else reply.resolve(accepted);
+        expect(await edit).toBe(accepted);
+      } finally {
+        if (mode === "timeout") jest.useRealTimers();
+        reply.resolve(true);
+      }
+      await tick();
+      const expected = accepted ? "replacement" : "original";
+      expect(queue.entries[0].text).toBe(expected);
+      if (mode === "stop") {
+        expect(queue.subscribed).toBe(false);
+        return;
+      }
+      const sent = sentInput(runtime());
+      // A late positive cancellation after timeout must reoffer the unedited input.
+      expect(sent).toHaveLength(accepted || mode === "timeout" ? 2 : 1);
+      const current = String(sent.at(-1)!.uuid);
+      runtime().emit(output("u1", "t1", "built"));
+      if (mode !== "taken") runtime().emit(lifecycle(current, "started"));
+      runtime().emit(text("a2", "done"), answered("p1", current));
+      await turn;
+      expect(events.filter(event => event.startsWith("input:"))).toEqual([`input:${expected}`]);
+    });
 
   test("one Claude Code took in before it could be withdrawn still joins the turn as it was sent", async () => {
     const { session, runtime } = open();

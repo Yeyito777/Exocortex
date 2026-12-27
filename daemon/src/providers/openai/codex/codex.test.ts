@@ -12,7 +12,7 @@ import { runAgentLoop, type ToolExecutor } from "../../../agent";
 import type { ActiveContext, ApiMessage } from "../../../messages";
 import { assertBoundedContextReplay, lostSessionInput, compactContextMessages, estimateContextTokens, isActiveContextCompatible, isContextWindowError, needsPortableCheckpoint, shouldAutoCompact } from "../../../context-compaction";
 import { AuthError, ContextWindowProviderError, NonRetryableProviderError, classifyNetworkFailure } from "../../errors";
-import type { ProviderRound, QueuedInput, StreamCallbacks } from "../../types";
+import type { ProviderRound, QueuedInput, QueuedInputOffers, StreamCallbacks } from "../../types";
 import "../../catalog";
 import { getMaxContext } from "../../registry";
 import { codexHandlesRequest, streamCodexMessage } from "./api";
@@ -909,17 +909,31 @@ describe("Codex turns on the app-server", () => {
     const taken: QueuedInput[][] = [];
     const order: string[] = [];
     const rounds: ProviderRound[] = [];
+    let offers: QueuedInputOffers | undefined;
+    const protectedDuring: boolean[] = [];
     const result = await runCodexTurn("conv-3", [{ role: "user", content: "go" }], "gpt-6.2-astra", turnCallbacks(rounds, {
       onToolCall: () => {
         queue.push({ id: "q1", text: "also say BANANA", timing: "next-turn" });
         for (const listener of listeners) listener();
+        protectedDuring.push(!!offers?.has("q1"));
       },
-      onProviderRound: round => { rounds.push(round); order.push("round"); },
+      onProviderRound: round => {
+        // The provider has taken it but the transcript is still waiting on the tool.
+        protectedDuring.push(!!offers?.has("q1"));
+        rounds.push(round);
+        order.push("round");
+      },
       onQueuedInput: async inputs => { taken.push(inputs); order.push("queued"); return inputs.map(input => ({ role: "user", content: input.text })); },
     }), {
       tools: toolDefs, workingDirectory: cwd, toolExecutor: executor,
-      queuedInput: { pending: () => queue, subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener); } },
+      queuedInput: { pending: () => queue, subscribe: (listener, guard) => {
+        offers = guard;
+        listeners.add(listener);
+        return () => { listeners.delete(listener); offers = undefined; };
+      } },
     }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+    expect(protectedDuring).toEqual([true, true]);
+    expect(offers).toBeUndefined();
     expect(requests().find(r => r.method === "turn/steer")?.params).toMatchObject({ clientUserMessageId: "q1", input: [{ type: "text", text: "also say BANANA" }] });
     expect(taken).toEqual([queue]);
     expect(order).toEqual(["round", "queued"]);
@@ -933,6 +947,7 @@ describe("Codex turns on the app-server", () => {
       if (scenario !== "early-tool") queue.push({ id: "direct", text: "go", timing: "steer" });
       const order: string[] = [];
       let changed = () => {};
+      let offers: QueuedInputOffers | undefined;
       await runCodexTurn("conv-timing", [{ role: "user", content: "go" }], "gpt-6.2-astra", turnCallbacks([], {
         onProviderRound: () => {
           order.push("round");
@@ -946,10 +961,11 @@ describe("Codex turns on the app-server", () => {
         },
       }), {
         tools: toolDefs, workingDirectory: cwd, toolExecutor: executor,
-        queuedInput: { pending: () => queue, subscribe: listener => { changed = listener; return () => {}; } },
+        queuedInput: { pending: () => queue, subscribe: (listener, guard) => { changed = listener; offers = guard; return () => {}; } },
       }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
       const sent = requests().filter(r => r.method === "turn/steer").map(r => r.params.clientUserMessageId);
       if (scenario === "rejected-steer") {
+        expect(offers?.has("direct")).toBe(false);
         expect(sent).toEqual(["direct"]);
         expect(order).toEqual([]);
       } else {

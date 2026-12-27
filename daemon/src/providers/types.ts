@@ -187,7 +187,17 @@ export interface QueuedInputSource {
   /** Messages waiting to join the turn, oldest first. */
   pending(): QueuedInput[];
   /** Calls `listener` whenever pending() may have changed. Returns a function that unsubscribes. */
-  subscribe(listener: () => void): () => void;
+  subscribe(listener: () => void, offers?: QueuedInputOffers): () => void;
+}
+
+/**
+ * An input sent to the provider can be irrevocable before its receipt reaches
+ * the transcript. Apply an edit or strict pullback only on confirmed withdrawal,
+ * before the provider can offer the original again. False leaves it untouched.
+ */
+export interface QueuedInputOffers {
+  has(id: string): boolean;
+  withdraw?(id: string, change: () => boolean): Promise<boolean>;
 }
 
 /**

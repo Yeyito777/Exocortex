@@ -574,7 +574,11 @@ async function runTurn(
   }, watch.tickMs);
   ticker.unref?.();
 
-  const unsubscribe = options.queuedInput?.subscribe(() => steerPending());
+  // Codex has no withdrawal after turn/steer. A rejected request or a
+  // turn ending without a receipt leaves the original queued and editable.
+  const unsubscribe = options.queuedInput?.subscribe(() => steerPending(), {
+    has: id => steered.has(id) || deferredTaken.some(input => input.id === id),
+  });
   try {
     const params: Json = { threadId, input, model, summary: "auto" };
     const effort = codexEffort(options.effort, model);

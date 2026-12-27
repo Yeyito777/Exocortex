@@ -367,6 +367,7 @@ class TurnInput {
   /** Sent and neither taken in nor dropped yet, by uuid. */
   private readonly sent = new Map<string, QueuedInput>();
   private readonly withdrawing = new Set<string>();
+  private readonly edits = new Map<string, (cancelled: boolean) => void>();
   /** Commands Claude Code acknowledged. A prompt still in PromptQueue may never reach it. */
   private readonly acknowledged = new Map<string, QueuedInput>();
   /**
@@ -388,10 +389,38 @@ class TurnInput {
     private readonly replayStarted: (message: SdkRecord) => void,
     replayOnly: boolean,
   ) {
-    this.unsubscribe = source.subscribe(() => this.scheduleSync());
+    this.unsubscribe = source.subscribe(() => this.scheduleSync(), {
+      has: id => this.taken.has(id) || [...this.sent.values()].some(input => input.id === id),
+      withdraw: (id, change) => this.withdrawForEdit(id, change),
+    });
     // At EOF bind only known UUIDs. No fresh sends, withdrawals or retries.
     if (replayOnly) this.end();
     this.sync();
+  }
+
+  /** Only a positive cancellation reply or lifecycle event makes it safe to edit. */
+  private async withdrawForEdit(id: string, change: () => boolean): Promise<boolean> {
+    const uuid = [...this.sent].find(([, input]) => input.id === id)?.[0];
+    if (!uuid || this.ended || this.withdrawing.has(uuid)) return false;
+    this.withdrawing.add(uuid);
+    const edit = Promise.withResolvers<boolean>();
+    const timer = setTimeout(() => this.edits.get(uuid)?.(false), RELAY_RECEIPT_GRACE_MS);
+    this.edits.set(uuid, cancelled => {
+      this.edits.delete(uuid);
+      clearTimeout(timer);
+      try { edit.resolve(cancelled && change()); }
+      catch (error) { edit.reject(error); }
+    });
+    // A late cancellation after timeout still reoffers the original. Never
+    // apply a change after telling the client we could not confirm it.
+    void this.withdraw(uuid).then(cancelled => {
+      if (cancelled) this.drop(uuid);
+      else {
+        this.withdrawing.delete(uuid);
+        this.edits.get(uuid)?.(false);
+      }
+    });
+    return edit.promise;
   }
 
   /** Claude Code has messages of this turn it has not taken in yet. */
@@ -437,6 +466,7 @@ class TurnInput {
     const input = this.sent.get(uuid) ?? null;
     if (input) {
       this.taken.add(input.id);
+      this.edits.get(uuid)?.(false);
       this.acknowledged.set(uuid, input);
       if (this.restored?.has(uuid)) this.scheduleSync();
       this.forget(uuid);
@@ -452,6 +482,7 @@ class TurnInput {
   drop(uuid: string): void {
     const withdrawing = this.withdrawing.has(uuid) || this.restored?.has(uuid);
     if (!this.forget(uuid) || this.ended) return;
+    this.edits.get(uuid)?.(true);
     this.acknowledged.delete(uuid);
     // Either the cancelled frame or the withdrawal reply can arrive first.
     // Send an edit once, before dropping the old version can end the turn.
@@ -462,6 +493,7 @@ class TurnInput {
   end(): void {
     if (this.ended) return;
     this.ended = true;
+    for (const finish of this.edits.values()) finish(false);
     this.unsubscribe();
   }
 
@@ -1320,12 +1352,12 @@ export class ClaudeCodeSession {
     );
   }
 
-  private withdrawInput(uuid: string): Promise<boolean> {
-    const withdrawn = this.runtime.cancelAsyncMessage?.(uuid) ?? Promise.resolve(false);
-    return withdrawn.catch((error) => {
+  private async withdrawInput(uuid: string): Promise<boolean> {
+    try { return await this.runtime.cancelAsyncMessage?.(uuid) ?? false; }
+    catch (error) {
       log("warn", `anthropic: withdrawing a queued message from Claude Code failed: ${error instanceof Error ? error.message : error}`);
       return false;
-    });
+    }
   }
 
   /**
