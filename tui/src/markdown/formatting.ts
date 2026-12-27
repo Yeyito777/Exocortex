@@ -5,6 +5,12 @@ import { hardBreak } from "../textwidth";
 
 export { hardBreak, sliceByWidth, termWidth, visibleLength } from "../textwidth";
 
+/** A slice kept for the next frame can pin a whole superseded reply.
+ * Join makes a separate backing string in Bun. Concatenation can stay a rope. */
+export function independentText(text: string): string {
+  return ["\n", text].join("").slice(1);
+}
+
 /** Push complete rows directly, leaving the last chunk open for the next word. */
 export function wrapLongWord(word: string, width: number, firstJoin: string, lines: string[], joins: string[]) {
   const before = lines.length;

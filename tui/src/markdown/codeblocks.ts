@@ -1,5 +1,5 @@
 import { highlightLine, isLanguageSupported, FG_WHITE } from "./highlight";
-import { termWidth, hardBreak } from "./formatting";
+import { termWidth, hardBreak, independentText } from "./formatting";
 import type { WrapCopyLine } from "../textwrap";
 import { hexToAnsi } from "../theme";
 
@@ -16,6 +16,10 @@ export interface CodeBlockRenderResult {
 /** The open fence from the preceding frame, at the same width. */
 export interface StreamingFence {
   language: string;
+  width: number;
+  source: string[];
+  /** First wrapped row for each source line, then the end of the fence. */
+  starts: number[];
   lines: string[];
   copy: WrapCopyLine[];
 }
@@ -83,13 +87,15 @@ export function renderCodeBlockWrapped(
   language: string,
   maxWidth: number,
   previous?: StreamingFence,
+  onStreamingFence?: (fence: StreamingFence) => void,
 ): CodeBlockRenderResult {
   const lines: string[] = [];
   const cont: boolean[] = [];
   const join: string[] = [];
   const copy: WrapCopyLine[] = [];
   const hasLang = language && isLanguageSupported(language);
-  const prior = previous?.language === language ? previous : undefined;
+  const prior = previous?.language === language && previous.width === maxWidth ? previous : undefined;
+  const starts = onStreamingFence ? [] as number[] : undefined;
   const displayLang = language || "";
   const gutterPrefix = FG_SYN_GUTTER + CODE_GUTTER + " ";
   const codeWidth = Math.max(1, maxWidth - 2);
@@ -107,29 +113,53 @@ export function renderCodeBlockWrapped(
   }
 
   // Code content lines
-  for (const line of codeLines) {
+  for (let index = 0; index < codeLines.length; index++) {
+    starts?.push(lines.length);
+    const line = codeLines[index];
     if (line === "") {
       push(gutterPrefix, false, { text: "", displayStart: 2 });
       continue;
     }
 
-    const chunks = breakCodeLine(line, codeWidth);
+    // Reuse whole rows before measuring. An append can join the last
+    // grapheme or change whether it fit on the preceding row, so measure
+    // the final two rows of a growing line again.
+    let offset = 0;
+    const old = prior?.source[index];
+    if (prior && old && line.startsWith(old)) {
+      const complete = line.length === old.length;
+      const first = prior.starts[index];
+      const end = prior.starts[index + 1] - (complete ? 0 : 2);
+      for (let row = first; row < end; row++) {
+        push(prior.lines[row], row > first, prior.copy[row]);
+        offset += prior.copy[row].text.length;
+      }
+      if (complete) continue;
+    }
+    const chunks = breakCodeLine(line.slice(offset), codeWidth);
     for (let i = 0; i < chunks.length; i++) {
       const chunk = chunks[i];
       // Highlighting is local to one wrapped chunk. Its continuation
       // status can change even when its text and colors stay the same.
       const row = lines.length;
+      const continuation = offset > 0 || i > 0;
       if (prior?.copy[row]?.text === chunk) {
-        push(prior.lines[row], i > 0, prior.copy[row]);
+        push(prior.lines[row], continuation, prior.copy[row]);
         continue;
       }
+      // Wrapped chunks of a growing single line also outlive their source.
+      const text = onStreamingFence && chunk.length < line.length ? independentText(chunk) : chunk;
       const rendered = hasLang
-        ? gutterPrefix + highlightLine(chunk, language)
-        : gutterPrefix + FG_WHITE + chunk;
-      push(rendered, i > 0, { text: chunk, displayStart: 2 });
+        ? gutterPrefix + highlightLine(text, language)
+        : gutterPrefix + FG_WHITE + text;
+      push(rendered, continuation, { text, displayStart: 2 });
     }
   }
 
+  if (onStreamingFence && starts) {
+    starts.push(lines.length);
+    onStreamingFence({ language, width: maxWidth, source: codeLines, starts, lines, copy });
+  }
   return { lines, cont, join, copy };
 }
 

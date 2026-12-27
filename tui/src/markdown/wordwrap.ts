@@ -1,6 +1,6 @@
 import type { ChatTitles } from "../chatrefs";
 import { theme } from "../theme";
-import { formatMarkdownChunks, stripMarkdown, termWidth, wrapLongWord, isHorizontalRule } from "./formatting";
+import { formatMarkdownChunks, independentText, stripMarkdown, termWidth, wrapLongWord, isHorizontalRule } from "./formatting";
 import { FENCE_OPEN_RE, isFenceClose, renderCodeBlockWrapped, stripFenceIndent, type StreamingFence } from "./codeblocks";
 import { isTableLine, renderTableBlock, type StreamingTable } from "./tables";
 import { DISPLAY_PLACEHOLDER, extractDisplayMath, mathFenceTex, renderDisplayMath, renderInlineMathLines, type ExtractedDisplayMath, type StreamingInlineMath } from "./math";
@@ -130,13 +130,12 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
   if (options.onStreamingLines && inputLines.length > 1) {
     // Bun can keep a split line as a slice of the entire input. Reusing
     // paragraphs, code chunks or table cells from many frames then pins
-    // every intermediate reply. Join makes a separate backing string for
-    // each changed line (a simple concatenation can stay a rope).
+    // every intermediate reply. Only changed lines need a new copy.
     for (let i = 0; i < inputLines.length; i++) {
       const line = inputLines[i];
       if (!line) continue;
       const old = options.previousLines?.[i];
-      inputLines[i] = old === line ? old : ["\n", line].join("").slice(1);
+      inputLines[i] = old === line ? old : independentText(line);
     }
   }
   const result: string[] = [];
@@ -218,17 +217,16 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
         settle();
         continue;
       }
-      const rendered = renderCodeBlockWrapped(codeLines, language, width, options.previousFence);
+      // Until a newline follows the closing ticks they could become code again.
+      const stable = closed && i < inputLines.length;
+      const rendered = renderCodeBlockWrapped(codeLines, language, width, options.previousFence, stable ? undefined : options.onStreamingFence);
       for (let row = 0; row < rendered.lines.length; row++) {
         result.push(rendered.lines[row]);
         cont.push(rendered.cont[row]);
         join.push(rendered.join[row]);
         copy.push(rendered.copy[row]);
       }
-      // Until a newline follows the closing ticks they could become code again.
-      if (!closed || i === inputLines.length) {
-        options.onStreamingFence?.({ language, lines: rendered.lines, copy: rendered.copy });
-      } else settle();
+      if (stable) settle();
       continue;
     }
 

@@ -105,6 +105,7 @@ describe("rehydrated block render caching", () => {
   for (const [kind, head, append] of [
     ["paragraph", "", (i: number) => `Paragraph ${i} ${"plain text ".repeat(10)}ends.\n\n`],
     ["fence", "```js\n", (i: number) => `const value${i} = "${"abc".repeat(35)}";\n`],
+    ["single wrapped code line", "```txt\n", (i: number) => `value=${i} ${"abc".repeat(38)}; `],
     ["table", "| Key | Value |\n|---|---|\n", (i: number) => `| ${i} | ${"value ".repeat(17)} |\n`],
   ] as const) {
     test(`streaming ${kind} rows release old copies of the growing block`, () => {
@@ -337,6 +338,26 @@ describe("rehydrated block render caching", () => {
     update(lead.replace("ts", "py") + "  # Changed language");
     update(block.text.replace("value9", "different"), 14);
     update(block.text + " and width", 14);
+  });
+
+  test("a growing fence measures just the new tail, including a grapheme straddling a wrap", () => {
+    const block: Block = { type: "text", text: "" };
+    paint(block, 34);
+    const body = Array.from({ length: 70 }, (_, i) => "  " + i + " 界".repeat(48)).join("\n");
+    block.text = "  ```txt\n" + body + "\n  " + "a".repeat(1023) + "👩";
+    paint(block, 34);
+    block.text += "\u200d💻 next";
+    const expected = renderBlockCached({ ...block }, 34, [], [], false);
+    const widths = spyOn(textwidth, "termWidth");
+    try {
+      expect(paint(block, 34)).toEqual(expected);
+      expect(widths.mock.calls.length).toBeLessThan(5);
+      expect(widths.mock.calls.every(([text]) => text.length < 100)).toBe(true);
+    } finally {
+      widths.mockRestore();
+    }
+    block.text = block.text.replace(" 界", " longer, now").replace("👩\u200d💻", "☑️") + "\n  ```\n";
+    expect(paint(block, 34)).toEqual(renderBlockCached({ ...block }, 34, [], [], false));
   });
 
   test("a streaming table measures only new rows and rewraps when columns change", () => {
