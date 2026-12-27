@@ -1999,6 +1999,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       validate: noArgumentQueuedCommand("/replay"),
       execute: async (entry) => {
         const pending = listPendingSubagentNotifications({ childConvId: entry.convId, state: "running" })[0];
+        // The pump has selected this head. A delegated replay can yield before
+        // it reaches the orchestrator's own position guard.
+        using position = pending ? convStore.holdQueuedPosition(entry.id) : null;
         const outcome = pending && !await convStore.askOffThread("hasUserTask", pending.childConvId, pending.childStartedAt, pending.task)
           ? await orchestrateSendMessage(
               server,

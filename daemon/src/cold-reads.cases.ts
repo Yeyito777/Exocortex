@@ -9,6 +9,7 @@ import { cancelChronoSchedule, chronoInternalsForTest, createChronoSchedule, sta
 import { createHandler } from "./handler";
 import * as convStore from "./conversations";
 import * as loader from "./conversation-loader";
+import * as orchestrator from "./orchestrator";
 import {
   enqueueExternalNotificationSoftWake, listPendingExternalNotificationSoftWakes,
   resetExternalNotificationSoftWakesForTest, startExternalNotificationSoftWakeService,
@@ -121,6 +122,42 @@ test("at the start, how far the subagents had come is read in the workers", asyn
   expect(recoverInterruptedStreams(server, [], progress)).toEqual([]);
   for (const read of onMainThread) expect(read).not.toHaveBeenCalled();
   convStore.clearStreamHandoff(working);
+});
+
+test("an idle entry cannot move ahead of a replay already reading its child's task", async () => {
+  const id = cold(prompt("task", LONG_AGO)), parent = cold(prompt("parent", LONG_AGO));
+  beginPendingSubagentNotification({ convId: parent }, id, "task", LONG_AGO, 0);
+  const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const order: string[] = [];
+  const invoke = async (key: string) => {
+    order.push(key);
+    convStore.removeQueuedMessageById(key);
+    return { ok: true, blocks: [], tokens: 0, durationMs: 1, endedAt: LONG_AGO + 1, notificationsSettled: true };
+  };
+  const replay = crypto.randomUUID(), next = crypto.randomUUID();
+  const call = spyOn(orchestrator, "orchestrateReplayConversation").mockImplementation(() => invoke(replay));
+  const send = spyOn(orchestrator, "orchestrateSendMessage").mockImplementation(() => invoke(next));
+  convStore.suspendQueuedMessageDelivery(id);
+  try {
+    const waitTarget = { type: "conversation" as const, convId: id, label: "child" };
+    await convStore.pushGlobalIdleQueuedMessage(id, "/replay", undefined, { id: replay, waitTarget, command: { name: "/replay" } });
+    await convStore.pushGlobalIdleQueuedMessage(id, "next", undefined, { id: next, waitTarget });
+    whileRead.set(id, () => { entered.resolve(); return resume.promise; });
+    convStore.resumeQueuedMessageDelivery(id);
+    await entered.promise;
+    const error = await handle(client, { type: "move_queued_message", queueId: next, direction: "up", reqId: "ahead" })
+      .then(() => null, error => error.message);
+    resume.resolve();
+    await until(() => order.length === 2);
+    expect(order).toEqual([replay, next]);
+    expect(error).toBe("This message is being delivered.");
+  } finally {
+    resume.resolve();
+    convStore.resumeQueuedMessageDelivery(id);
+    convStore.clearQueuedMessages(id);
+    call.mockRestore();
+    send.mockRestore();
+  }
 });
 
 test("a replay after restart matches its direct send, never another client at the same time", async () => {
