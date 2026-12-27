@@ -9,7 +9,8 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { join } from "node:path";
 import { conversationWorkspaceDir, conversationsDir, dataDir, trashedConversationWorkspaceDir, trashDir } from "@exocortex/shared/paths";
 import { CLAUDE_CODE_TRIM_NOTE } from "./conversation-trim";
-import { HistoryUnwindRefreshRequiredError, appendExternalInboxNotification, appendMessages, clearUnread, clone, conversationCacheInternalsForTest, create, createFolder, createWithInitialUserMessage, currentFolderAgents, deleteFolder, ensureTopLevelFolder, findTopLevelFolderByName, flush, flushAll, get, getDisplayData, getEffectiveFolderInstructions, getEffectiveSystemInstructions, getFolderInstructions, getPendingStreamSnapshot, getQueuedMessageById, getRenderSnapshot, getStoredDisplayPage, getSummary, getToolOutputs, hasConversation, isUnread, listSidebarState, listRunningConversationIds, loadFromDisk, loadQueuedMessagesFromDisk, mark, markDirty, markUnread, unreadCount, moveConversationToFolder, moveSidebarItem, moveSidebarItemWithUpdates, moveSidebarItems, mute, muteFolder, onChunk, pin, pinFolder, pinSidebarItems, pushQueuedMessage, redoDelete, releaseHistoryUnwindLease, remove, removeMany, rename, renameFolder, setFolderInstructions, setMessageQueuePersistenceFailureForTest, setModel, setSystemInstructions, trimConversation, undoDelete, unwindTo } from "./conversations";
+import { HistoryUnwindRefreshRequiredError, appendExternalInboxNotification, appendMessages, clearUnread, clone, conversationCacheInternalsForTest, create, createFolder, createWithInitialUserMessage, currentFolderAgents, deleteFolder, ensureTopLevelFolder, findTopLevelFolderByName, flush, flushAll, get, getDisplayData, getEffectiveFolderInstructions, getEffectiveSystemInstructions, getFolderInstructions, getPendingStreamSnapshot, getQueuedMessageById, getRenderSnapshot, getStoredDisplayPage, getSummary, getToolOutputs, hasConversation, isUnread, listSidebarState, listRunningConversationIds, loadFromDisk, loadQueuedMessagesFromDisk, mark, markDirty, markUnread, unreadCount, moveConversationToFolder, moveSidebarItem, moveSidebarItemWithUpdates, moveSidebarItems, mute, muteFolder, onChunk, pin, pinConversationCache, pinFolder, pinSidebarItems, pushQueuedMessage, redoDelete, releaseHistoryUnwindLease, remove, removeMany, rename, renameFolder, setFolderInstructions, setMessageQueuePersistenceFailureForTest, setModel, setSystemInstructions, trimConversation, undoDelete, unwindTo } from "./conversations";
+import { setBackgroundTaskActive } from "./conversation-activity";
 import { setActiveJob, replaceCurrentStreamingBlocks, setStreamingCommittedBlockCount, setStreamingCommittedMessageCount, clearActiveJob, initStreamingState, isHistoryUnwindPending } from "./streaming";
 import { CONTEXT_COMPACTION_FINISHED_KIND, CONTEXT_COMPACTION_FINISHED_TEXT, LEGACY_CALL_STATUS_KIND, historyPrefixHash } from "./messages";
 import { isSqliteConversationStore, load as loadPersisted, loadUnwindQueueTombstones } from "./persistence";
@@ -88,6 +89,47 @@ describe("canonical conversation cache", () => {
     flush(dirtyId);
     conversationCacheInternalsForTest.evictClean();
     expect(conversationCacheInternalsForTest.snapshot().ids).toEqual([]);
+  });
+
+  test("a burst over the cache limit shrinks as each owner finishes, without another load", async () => {
+    const cache = conversationCacheInternalsForTest;
+    const nextTurn = () => new Promise<void>(resolve => setImmediate(resolve));
+    cache.evictClean();
+    const job = mkId("over-job"), task = mkId("over-task"), pinned = mkId("over-pin"), edited = mkId("over-edit");
+    for (const id of [job, task, pinned, edited]) create(id, "openai", "gpt-5.4", "held");
+    persistenceModule.settleSaves();
+    setActiveJob(job, new AbortController(), Date.now());
+    setBackgroundTaskActive(task, task, true);
+    const release = pinConversationCache(pinned), last = pinConversationCache(pinned);
+    markDirty(edited);
+    try {
+      cache.setLimits({ maxEntries: 0, maxFileBytes: 0 });
+      await nextTurn();
+      expect(cache.snapshot().ids).toEqual([job, task, pinned, edited]);
+      clearActiveJob(job);
+      streamingModule.beginStreamHandoff(job);
+      release();
+      release();
+      await nextTurn();
+      expect(cache.snapshot().ids).toEqual([job, task, pinned, edited]);
+      streamingModule.clearStreamHandoff(job);
+      expect(cache.snapshot().ids).toContain(job); // still inside the finalizer
+      await nextTurn();
+      expect(cache.snapshot().ids).toEqual([task, pinned, edited]);
+      setBackgroundTaskActive(task, task, false);
+      await nextTurn();
+      expect(cache.snapshot().ids).toEqual([pinned, edited]);
+      last();
+      await nextTurn();
+      expect(cache.snapshot().ids).toEqual([edited]);
+    } finally {
+      cache.resetLimits();
+      release(); last();
+      streamingModule.clearStreamHandoff(job);
+      clearActiveJob(job);
+      setBackgroundTaskActive(task, task, false);
+      flush(edited);
+    }
   });
 });
 

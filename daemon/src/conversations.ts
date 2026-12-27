@@ -18,7 +18,7 @@ import { buildDisplayData, countDisplayEntries, collectToolOutputs, type Convers
 import { summarizeTool } from "./tools/registry";
 import * as persistence from "./persistence";
 import type { WholeDisplayHead } from "./sqlite-conversation-store";
-import { getConversationActivityCounts, getConversationTasks, stopBackgroundTasksForConversation } from "./conversation-activity";
+import { getConversationActivityCounts, getConversationTasks, onConversationTaskEnded, stopBackgroundTasksForConversation } from "./conversation-activity";
 import { scratchpadSummaryFields } from "./scratchpad";
 import { ConversationWorkspaceRestoreError, assertConversationWorkspaceRestorable, clearConversationWorkspace, reconcileConversationWorkspaces, restoreConversationWorkspace, trashConversationWorkspace } from "./workspace-service";
 import * as streaming from "./streaming";
@@ -92,7 +92,10 @@ export function pinConversationCache(id: string): () => void {
     released = true;
     const count = (cachePins.get(id) ?? 1) - 1;
     if (count > 0) cachePins.set(id, count);
-    else cachePins.delete(id);
+    else {
+      cachePins.delete(id);
+      scheduleCachePrune();
+    }
   };
 }
 let asyncLoadingRequired = false;
@@ -276,6 +279,17 @@ function pruneConversationCache(protectedId?: string): void {
     evictCachedConversation(id);
   }
 }
+
+// A burst of active chats can exceed the budget until their last owners
+// finish. Prune after the current finalizers and reads, rechecking every
+// guard then: another turn may have taken over in the meantime.
+let pruneSoon: ReturnType<typeof setImmediate> | undefined;
+function scheduleCachePrune(): void {
+  if (cacheIsOverLimit()) pruneSoon ??= setImmediate(() => { pruneSoon = undefined; pruneConversationCache(); });
+}
+onConversationTaskEnded((_id, _task, kind) => {
+  if (kind === "background" || kind === "subagent") scheduleCachePrune();
+});
 
 /** `isNew`: nothing of it is stored, so its size is not looked up: that would wait for the disk. */
 function retainConversation(conv: Conversation, isNew = false): void {
@@ -1942,6 +1956,7 @@ streaming.setStreamingIdleListener((id) => {
   if (pendingModelSelections.has(id) && getDaemonShutdownMode() !== "restart") applyPendingModel(id);
   // After the finalizer that cleared the job has published its stop.
   if (pendingSystemInstructions.has(id)) queueMicrotask(() => void applyPendingSystemInstructions(id));
+  scheduleCachePrune();
 });
 
 function storedSystemInstructions(conv: Conversation): string | null {
@@ -2871,14 +2886,11 @@ let saveRefusedListener: ((id: string, reason: string) => void) | null = null;
 /** Told once when a conversation starts to fail to save. */
 export function setSaveRefusedListener(listener: ((id: string, reason: string) => void) | null): void { saveRefusedListener = listener; }
 
-let pruneSoon: ReturnType<typeof setImmediate> | undefined;
-
 /** What the store says of each save it was handed. */
 export const saveEvents: persistence.SaveEvents = {
   saved(id) {
     if (conversations.has(id)) setCachedFileSize(id, cachedFileSize(id));
-    // It could not be evicted until now. Not here: this may run inside a read, with its caller holding a conversation.
-    if (cacheIsOverLimit()) pruneSoon ??= setImmediate(() => { pruneSoon = undefined; pruneConversationCache(); });
+    scheduleCachePrune();
     if (dirty.has(id) || !refusedSaves.has(id)) return;
     clearTimeout(refusedSaves.get(id)!.timer);
     refusedSaves.delete(id);
