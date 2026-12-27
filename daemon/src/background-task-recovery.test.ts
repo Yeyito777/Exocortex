@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { spawn } from "child_process";
@@ -205,6 +205,37 @@ describe("background task restart recovery", () => {
       rmSync(directory, { recursive: true, force: true });
     }
   });
+
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0).each(["record", "directory"])(
+    "a temporary %s read error keeps the runner and its recovery record", target => {
+      const directory = mkdtempSync(join(tmpdir(), "exocortex-background-read-"));
+      const taskId = "bash:123:running";
+      const path = backgroundTaskRecordPath(taskId, directory);
+      const startTime = readProcessStartTime(process.pid);
+      writeBackgroundTaskRecord(path, {
+        version: 1, state: "running", taskId, ownerConversationId: "read-owner",
+        toolName: "bash", title: "build", startedAt: 100, backgroundedAt: 110,
+        originDaemonPid: process.pid + 1, runnerPid: process.pid, runnerStartTime: startTime,
+        pid: process.pid, processStartTime: startTime, outputPath: join(directory, "output"), cwd: directory,
+      });
+      const recovery = new BackgroundTaskRecovery({ onConversationChanged() {}, onComplete() {} }, {
+        directory, hasConversation: () => true,
+      });
+      try {
+        recovery.scan();
+        expect(listActiveConversationTasks("read-owner")).toHaveLength(1);
+        chmodSync(target === "record" ? path : directory, 0o300);
+        recovery.scan();
+        expect(existsSync(path)).toBe(true);
+        expect(listActiveConversationTasks("read-owner")).toHaveLength(1);
+      } finally {
+        chmodSync(directory, 0o700);
+        rmSync(directory, { recursive: true, force: true });
+        recovery.scan();
+        recovery.stop();
+      }
+    },
+  );
 
   test("uses the exit recorded while recovery was checking a running task", async () => {
     const directory = mkdtempSync(join(tmpdir(), "exocortex-background-race-"));

@@ -130,8 +130,9 @@ export class BackgroundTaskRecovery {
     this.looking = true;
     try {
       const paths = await listBackgroundTaskRecordPathsAsync(this.directory);
+      if (!paths) return;
       const records = await Promise.all(paths.map(readBackgroundTaskRecordAsync));
-      const settled = paths.every((path, i) => records[i] && this.nothingToDo(path, records[i]))
+      const settled = paths.every((path, i) => records[i] === undefined || (records[i] && this.nothingToDo(path, records[i])))
         && [...this.adopted.keys()].every(path => paths.includes(path));
       if (this.timer && !settled) job("background task scan", () => this.scan());
     } finally {
@@ -160,10 +161,13 @@ export class BackgroundTaskRecovery {
     this.scanning = true;
     try {
       const present = new Set<string>();
-      for (const recordPath of listBackgroundTaskRecordPaths(this.directory)) {
+      const paths = listBackgroundTaskRecordPaths(this.directory);
+      if (!paths) return;
+      for (const recordPath of paths) {
         present.add(recordPath);
         let record = readBackgroundTaskRecord(recordPath);
-        if (!record) {
+        if (record === undefined) continue;
+        if (record === null) {
           log("warn", `background-task-recovery: removing malformed task record ${recordPath}`);
           removeBackgroundTaskRecord(recordPath);
           continue;

@@ -114,28 +114,40 @@ function isRecord(value: unknown): value is PersistedBackgroundTask {
 }
 
 function parseRecord(text: string): PersistedBackgroundTask | null {
-  const parsed = JSON.parse(text) as unknown;
-  return isRecord(parsed) ? parsed : null;
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    return isRecord(parsed) ? parsed : null;
+  } catch { return null; }
 }
 
-export function readBackgroundTaskRecord(recordPath: string): PersistedBackgroundTask | null {
-  try { return parseRecord(readFileSync(recordPath, "utf8")); } catch { return null; }
+// Only a successful read can establish that a record is malformed (null).
+// On I/O errors (undefined) recovery leaves it alone until the next poll.
+export function readBackgroundTaskRecord(recordPath: string): PersistedBackgroundTask | null | undefined {
+  try { return parseRecord(readFileSync(recordPath, "utf8")); } catch { return undefined; }
 }
 
-export async function readBackgroundTaskRecordAsync(recordPath: string): Promise<PersistedBackgroundTask | null> {
-  try { return parseRecord(await readFile(recordPath, "utf8")); } catch { return null; }
+export async function readBackgroundTaskRecordAsync(recordPath: string): Promise<PersistedBackgroundTask | null | undefined> {
+  try { return parseRecord(await readFile(recordPath, "utf8")); } catch { return undefined; }
 }
 
 function recordPathsAmong(directory: string, entries: Dirent[]): string[] {
   return entries.filter(entry => entry.isFile() && entry.name.endsWith(".json")).map(entry => join(directory, entry.name));
 }
 
-export function listBackgroundTaskRecordPaths(directory = backgroundTasksDir()): string[] {
-  try { return recordPathsAmong(directory, readdirSync(directory, { withFileTypes: true })); } catch { return []; }
+// A missing directory is empty. A failed listing tells us nothing about
+// whether previously adopted tasks still exist.
+function listingFailed(error: unknown): string[] | undefined {
+  return (error as NodeJS.ErrnoException).code === "ENOENT" ? [] : undefined;
 }
 
-export async function listBackgroundTaskRecordPathsAsync(directory: string): Promise<string[]> {
-  try { return recordPathsAmong(directory, await readdir(directory, { withFileTypes: true })); } catch { return []; }
+export function listBackgroundTaskRecordPaths(directory = backgroundTasksDir()): string[] | undefined {
+  try { return recordPathsAmong(directory, readdirSync(directory, { withFileTypes: true })); }
+  catch (error) { return listingFailed(error); }
+}
+
+export async function listBackgroundTaskRecordPathsAsync(directory: string): Promise<string[] | undefined> {
+  try { return recordPathsAmong(directory, await readdir(directory, { withFileTypes: true })); }
+  catch (error) { return listingFailed(error); }
 }
 
 export function removeBackgroundTaskRecord(recordPath: string): void {
