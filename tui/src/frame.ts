@@ -33,6 +33,14 @@ export interface PinnedSegment {
   body: string;
 }
 
+/** A positioned, opaque write covering the right edge of a row. */
+export interface CardSegment {
+  start: number;
+  end: number;
+  left: number;
+  right: number;
+}
+
 export interface RenderFrame {
   /** A new conversation replaces the old viewport, even when their rows overlap. */
   convId?: string | null;
@@ -45,6 +53,8 @@ export interface RenderFrame {
    * this segment repainted. Nothing else in the row may draw over its columns.
    */
   pinned?: (PinnedSegment | undefined)[];
+  /** A card may be repainted alone if it was the final write in both frames. */
+  cards?: (CardSegment | undefined)[];
   /** Cursor position/shape/visibility payload emitted after row updates. */
   cursor: string;
   /** Optional message-area region eligible for terminal scroll optimization. */
@@ -359,6 +369,17 @@ function writeFrame(payload: string): void {
   else process.stdout.write(payload);
 }
 
+/** No erase is needed when only the final padded card changed. A later
+ * overlay in either frame, or a change to the columns, needs the whole row. */
+function cardOnly(prev: RenderFrame, next: RenderFrame, index: number): string | null {
+  const card = next.cards?.[index];
+  const prior = prev.cards?.[index];
+  if (!card || !prior || card.left !== prior.left || card.right !== prior.right || card.start !== prior.start) return null;
+  const row = next.rows[index], old = prev.rows[index];
+  if (row.length !== card.end || old.length !== prior.end || row.slice(0, card.start) !== old.slice(0, prior.start)) return null;
+  return row.slice(card.start);
+}
+
 /** Flush only the rows/cursor state that changed since the previous frame. */
 export function flushFrame(owner: object, nextFrame: RenderFrame): void {
   const prevFrame = lastRenderedFrames.get(owner);
@@ -436,6 +457,9 @@ export function flushFrame(owner: object, nextFrame: RenderFrame): void {
       if (stationaryBand && i >= stationaryBand.start - 1 && i <= stationaryBand.end - 1
           && pinned && previous && pinned.body !== previous.body && sameContent(i, i)) {
         out.push(nextRow.slice(pinned.start, pinned.end));
+      } else if (regions && !scrollShift && prevFrame && next.cards?.[i]
+          && prevFrame.convId === next.convId && prevFrame.rows.length === next.rows.length) {
+        out.push(cardOnly(prevFrame, next, i) ?? nextRow);
       } else {
         out.push(nextRow);
       }

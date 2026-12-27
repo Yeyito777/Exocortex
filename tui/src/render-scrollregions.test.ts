@@ -194,6 +194,37 @@ describe("message-area region scrolls", () => {
     }
   });
 
+  test("scrolling a task card leaves stationary history and sidebar columns untouched", () => {
+    const state = historyState({ sidebar: true, cols: 140, rows: 30 });
+    state.sidebar.conversations[0].tasks = Array.from({ length: 60 }, (_, i) => ({
+      id: "child-" + i, kind: "subagent" as const, title: "Inspect build " + i,
+      startedAt: Date.now() - 15_000,
+    }));
+    state.taskPanelExpansion = { convId: state.convId!, scroll: 0 };
+    const screen = new TerminalScreen(state.rows, state.cols);
+    screen.feed(capture(state));
+    state.taskPanelExpansion.scroll = 6;
+    const out = capture(state);
+    expect(out).toContain("Inspect build 6");
+    expect(out).not.toContain("history row");
+    expect(out).not.toContain("Conversation ");
+    expect(repaintedRows(out).filter(row => row >= 3 && row <= region(state).end)).toEqual([]);
+    screen.feed(out);
+    expect(screen.plainRows()).toEqual(fullRepaint(state).plainRows());
+
+    // When the chat and the card change together, both must be drawn.
+    state.taskPanelExpansion.scroll++;
+    state.messages.push({ role: "assistant", blocks: [{ type: "text", text: "live addition" }], metadata: null });
+    const live = capture(state);
+    expect(live).toContain("live addition");
+    screen.feed(live);
+    expect(screen.plainRows()).toEqual(fullRepaint(state).plainRows());
+    state.taskPanelExpansion.scroll++;
+    state.scrollOffset += 3;
+    screen.feed(capture(state));
+    expect(screen.plainRows()).toEqual(fullRepaint(state).plainRows());
+  });
+
   test("the task panel beside scrolled history stays correct", () => {
     const state = historyState({ sidebar: true, cols: 140, rows: 30 });
     state.sidebar.conversations[0].tasks = [{
@@ -344,6 +375,38 @@ describe("message-area region scrolls", () => {
 });
 
 describe("flushFrame", () => {
+  test("a changed style, later overlay, resize or chat switch rules out a card-only update", () => {
+    const owner = {};
+    const frame = (title: string, style = 31, left = 10, overlay = "", convId = "a") => {
+      const prefix = `\x1b[1;1H\x1b[2K\x1b[${style}mhistory\x1b[0m`;
+      const row = prefix + `\x1b[1;${left}H${title}`;
+      return {
+        rows: [row + overlay], convId, cursor: "", scrollRegion: null, viewStart: 0,
+        cards: [{ start: prefix.length, end: row.length, left, right: left + title.length - 1 }],
+      };
+    };
+    const write = process.stdout.write;
+    let out = "";
+    process.stdout.write = ((chunk: string) => { out += chunk; return true; }) as typeof process.stdout.write;
+    try {
+      flushFrame(owner, frame("A"));
+      out = "";
+      flushFrame(owner, frame("B"));
+      expect(out).toContain("\x1b[1;10HB");
+      expect(out).not.toContain("history");
+      for (const next of [
+        frame("C", 32), frame("D", 32, 10, "\x1b[1;10Hoverlay"), frame("E", 32),
+        frame("F", 32, 11), frame("GG", 32, 11), frame("HH", 32, 11, "", "b"),
+      ]) {
+        out = "";
+        flushFrame(owner, next);
+        expect(out).toContain(next.rows[0]);
+      }
+    } finally {
+      process.stdout.write = write;
+    }
+  });
+
   test("the pinned segment moves back to its own column without resending the chat row", () => {
     const owner = {};
     const frame = (first: number) => {

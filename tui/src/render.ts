@@ -77,6 +77,7 @@ import {
   clearLine,
   createFrameRows,
   flushFrame,
+  type CardSegment,
   type PinnedSegment,
   type ScrollRegion,
   moveTo,
@@ -1853,12 +1854,18 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   const hoverLines = new Map((taskPanel?.links ?? []).filter(link => link.convId === hovered).map(link => [link.line, link.hoverLine]));
   const hoveredHeader = placedCards.find(placed => hovered === cardHeaderHoverTarget(placed.card));
   state.taskPanelHover = hoverLines.size > 0 || hoveredHeader ? hovered : null;
+  const cards: CardSegment[] = [];
   for (const placed of placedCards) {
     for (let i = 0; i < placed.lines.length; i++) {
       const line = i === 0 && placed === hoveredHeader ? highlightPanelRow(placed.lines[0])
         : placed.card === "tasks" ? hoverLines.get(i)?.() ?? placed.lines[i]
         : placed.lines[i];
-      appendRowWrite(ctx, placed.top + i, placed.col, line);
+      const row = placed.top + i;
+      const start = ctx.frameRows[row - 1]?.length;
+      appendRowWrite(ctx, row, placed.col, line);
+      if (placed.card === "tasks" && start !== undefined) {
+        cards[row - 1] = { start, end: ctx.frameRows[row - 1].length, left: placed.col, right: cols };
+      }
     }
   }
 
@@ -2075,6 +2082,7 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
     afterScroll: smooth ? (regionShift, intact) => smooth.afterFlush(regionShift, smoothRects, intact, imageClips) : undefined,
     rows: ctx.frameRows,
     pinned: ctx.pinnedRows,
+    cards,
     cursor: instructionsOverlay ? instructionsCursorPayload(instructionsOverlay) : buildCursorPayload(
       state,
       promptFocused,
