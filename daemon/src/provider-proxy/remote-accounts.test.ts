@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, jest, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -68,6 +68,9 @@ async function until(predicate: () => boolean, timeoutMs = 2_000): Promise<void>
   }
 }
 
+// The fake SSH endpoint writes replies to a PassThrough in the same turn.
+const flushReplies = () => new Promise<void>(resolve => setImmediate(resolve));
+
 const managers: ProviderProxyManager[] = [];
 const dirs: string[] = [];
 
@@ -93,6 +96,7 @@ function makeManager(spawnProcess: (alias: string) => SshProcess) {
 
 afterEach(() => {
   for (const manager of managers.splice(0)) manager.stop();
+  jest.useRealTimers();
   setActiveProviderProxyManager(null);
   resetProviderProxyRoutesForTest();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
@@ -154,11 +158,14 @@ describe("the remote's Claude pool over /proxy", () => {
       sevenDay: { utilization: 119 },
     });
 
+    jest.useFakeTimers({ now: Date.now() });
     remote.set(pool([
       account("main", { usage: usage(88, 99), activeTurns: 1 }),
       account("max2", { usage: usage(30, 20, now + 4 * HOUR, now + 96 * HOUR) }),
     ]));
-    await until(() => getLastUsage("anthropic")?.fiveHour?.utilization === 118);
+    jest.advanceTimersByTime(250);
+    await flushReplies();
+    expect(getLastUsage("anthropic")?.fiveHour?.utilization).toBe(118);
     expect(accountChanges()).toBeGreaterThan(0);
     expect(manager.remoteAccounts()?.pool.accounts[0].activeTurns).toBe(1);
 
@@ -175,7 +182,8 @@ describe("the remote's Claude pool over /proxy", () => {
     // Identical snapshots are not pushed again.
     const received = accountChanges();
     remote.set(remote.source.snapshot());
-    await Bun.sleep(350);
+    jest.advanceTimersByTime(250);
+    await flushReplies();
     expect(accountChanges()).toBe(received);
   });
 
@@ -233,7 +241,7 @@ describe("the remote's Claude pool over /proxy", () => {
     const { manager } = makeManager(ssh.spawn);
     await manager.set("anthropic", "whale");
     await until(() => ssh.spawned[0].commands.some(command => command.type === "provider_proxy_accounts"));
-    await Bun.sleep(20);
+    await flushReplies();
     expect(manager.remoteAccounts()).toBeNull();
     expect(getLastUsage("anthropic")).toEqual(loggedIn.usage);
     expect(manager.list()[0]).toMatchObject({ state: "connected", remoteLoggedIn: true });
@@ -246,14 +254,15 @@ describe("the remote's Claude pool over /proxy", () => {
     const { manager } = makeManager(ssh.spawn);
     await manager.set("anthropic", "whale");
     await until(() => ssh.spawned[0].commands.some(command => command.type === "provider_proxy_accounts"));
-    await Bun.sleep(20);
+    await flushReplies();
     expect(manager.remoteAccounts()).toBeNull();
     expect(getLastUsage("anthropic")).toEqual(loggedIn.usage);
   });
 });
 
 describe("the remote endpoint's provider_proxy_accounts", () => {
-  test("answers, pushes changes while watched, and stops on unwatch or close", async () => {
+  test("answers, pushes changes while watched, and stops on unwatch or close", () => {
+    jest.useFakeTimers({ now: Date.now() });
     const sent: Array<ProviderProxyLinkEvent | ErrorEvent> = [];
     const remote = fakeSource(pool([account("main")]));
     const endpoint = new ProviderProxyEndpoint({ send: event => { sent.push(event); }, needsDrain: () => false, waitDrain: async () => {} }, { accounts: remote.source });
@@ -261,7 +270,10 @@ describe("the remote endpoint's provider_proxy_accounts", () => {
     expect(sent[0]).toMatchObject({ type: "provider_proxy_accounts_result", reqId: "a", accounts: { accounts: [{ id: "main" }] } });
     remote.set(pool([account("main"), account("max2")]));
     remote.set(pool([account("main"), account("max2", { activeTurns: 1 })]));
-    await until(() => sent.length === 2);
+    jest.advanceTimersByTime(249);
+    expect(sent).toHaveLength(1);
+    jest.advanceTimersByTime(1);
+    expect(sent).toHaveLength(2);
     expect(sent[1]).toMatchObject({ type: "provider_proxy_accounts_update", accounts: { accounts: [{ id: "main" }, { id: "max2", activeTurns: 1 }] } });
 
     endpoint.handle({ type: "provider_proxy_accounts", reqId: "b", provider: "anthropic", watch: false });

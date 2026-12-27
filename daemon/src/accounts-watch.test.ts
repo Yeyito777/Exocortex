@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, jest, test } from "bun:test";
 import { createAccountsWatch } from "./accounts-watch";
 import { proxiedConversationName } from "./provider-proxy/route";
 import { emitClaudeAccountsChanged } from "./providers/anthropic/account-events";
@@ -6,6 +6,9 @@ import { DEFAULT_ROUTING_POLICY } from "./providers/anthropic/routing";
 import type { AccountsEvent, ClaudeAccountInfo, ClaudeAccountsInfo, Event, GeminiAccountInfo, OpenAIAccountInfo } from "./protocol";
 import type { ConnectedClient } from "./server";
 import { LineSplitter } from "./line-splitter";
+
+beforeEach(() => { jest.useFakeTimers({ now: Date.now() }); });
+afterEach(() => { jest.useRealTimers(); });
 
 function account(id: string, extra: Partial<ClaudeAccountInfo> = {}): ClaudeAccountInfo {
   return {
@@ -62,11 +65,13 @@ test("accounts answers with a structured snapshot, enabled with one or more acco
   const openai = setup([], [
     { index: 1, email: "a@example.com", displayName: null, plan: "pro", current: true },
   ]);
-  openai.watch.handle(fakeClient(), { type: "accounts", reqId: "r3", watch: true });
+  const client = fakeClient();
+  openai.watch.handle(client, { type: "accounts", reqId: "r3", watch: true });
   expect(openai.snapshots()[0].snapshot).toMatchObject({ enabled: true, openai: { proxied: false, accounts: [{ index: 1 }] } });
   // An OpenAI pool alone is watched without checking Claude.
   expect(openai.watch.watcherCount()).toBe(1);
   expect(openai.refreshes()).toBe(0);
+  openai.watch.handle(client, { type: "accounts", watch: false });
 });
 
 test("the snapshot carries the Gemini sign-in and plan limits; watching re-reads them and pushes the change", async () => {
@@ -80,22 +85,28 @@ test("the snapshot carries the Gemini sign-in and plan limits; watching re-reads
   expect(none.snapshots()[0].snapshot.gemini).toBeNull();
 
   const t = setup([], [], limits(10));
-  t.watch.handle(fakeClient(), { type: "accounts", reqId: "r1", watch: true });
+  const client = fakeClient();
+  t.watch.handle(client, { type: "accounts", reqId: "r1", watch: true });
   expect(t.snapshots()[0].snapshot.gemini).toMatchObject({ email: "g@example.com", plan: "Google AI Pro", shared: { fiveHour: { utilization: 10 } }, argon: { weekly: { utilization: 0 } } });
   expect(t.snapshots()[0].snapshot.enabled).toBe(true);
   expect(t.geminiRefreshes()).toBe(1);
   t.setGemini(limits(30));
-  for (let i = 0; i < 200 && t.snapshots().length < 2; i++) await Bun.sleep(5);
+  await t.watch.settled();
+  jest.advanceTimersByTime(250);
+  expect(t.snapshots()).toHaveLength(2);
   expect(t.snapshots().at(-1)!.snapshot.gemini!.shared!.fiveHour!.utilization).toBe(30);
+  t.watch.handle(client, { type: "accounts", watch: false });
 
   // An OpenAI pool with Gemini: Gemini is still kept fresh, Claude is not checked.
   const openai = setup([], [
     { index: 1, email: "a@example.com", displayName: null, plan: "pro", current: true },
     { index: 2, email: "b@example.com", displayName: null, plan: "plus", current: false },
   ], limits(10));
-  openai.watch.handle(fakeClient(), { type: "accounts", watch: true });
+  openai.watch.handle(client, { type: "accounts", watch: true });
+  await openai.watch.settled();
   expect(openai.geminiRefreshes()).toBe(1);
   expect(openai.refreshes()).toBe(0);
+  openai.watch.handle(client, { type: "accounts", watch: false });
 });
 
 test("watchers get a push per burst of changes until they stop watching", async () => {
@@ -105,13 +116,19 @@ test("watchers get a push per burst of changes until they stop watching", async 
   expect(t.watch.watcherCount()).toBe(1);
   expect(t.refreshes()).toBe(1);
   await t.watch.settled();
+  // Let the initial refresh push settle, so it cannot mask a missing subscription.
+  jest.advanceTimersByTime(250);
+  const before = t.snapshots().length;
 
   t.setAccounts([account("main", { activeTurns: 1 }), account("max2")]);
   emitClaudeAccountsChanged();
   emitClaudeAccountsChanged();
-  await Bun.sleep(400);
-  const pushed = t.snapshots().filter(event => event.reqId === undefined);
-  expect(pushed.length).toBe(1);
+  jest.advanceTimersByTime(249);
+  expect(t.snapshots()).toHaveLength(before);
+  jest.advanceTimersByTime(1);
+  const pushed = t.snapshots().slice(before);
+  expect(pushed).toHaveLength(1);
+  expect(pushed[0].reqId).toBeUndefined();
   expect(pushed[0].snapshot.claude.accounts[0].activeTurns).toBe(1);
   expect(t.convIds.at(-1)).toBe("conv-1");
 
@@ -119,7 +136,8 @@ test("watchers get a push per burst of changes until they stop watching", async 
   expect(t.watch.watcherCount()).toBe(0);
   const count = t.sent.length;
   emitClaudeAccountsChanged();
-  await Bun.sleep(400);
+  jest.advanceTimersByTime(60_000);
+  expect(t.refreshes()).toBe(1);
   expect(t.sent.length).toBe(count);
 });
 
@@ -136,7 +154,8 @@ test("empty snapshots skip the watch; a single account is watched until the sock
   expect(single.refreshes()).toBe(1);
   (client.socket as { destroyed: boolean }).destroyed = true;
   single.watch.changed();
-  for (let i = 0; i < 200 && single.watch.watcherCount() > 0; i++) await Bun.sleep(5);
+  await single.watch.settled();
+  jest.advanceTimersByTime(250);
   expect(single.watch.watcherCount()).toBe(0);
 });
 
