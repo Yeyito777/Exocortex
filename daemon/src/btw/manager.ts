@@ -492,7 +492,7 @@ export class BtwSessionManager {
       onTextChunk: (text) => {
         if (!isCurrent()) return;
         matchingBlock("text").text += text;
-        turn.text = textFromBtwBlocks(turn.blocks ?? []);
+        turn.text += text;
         syncLatest();
         persistProgress();
         this.emit(convId, { type: "btw_text_chunk", convId, sessionId: session.id, turnId: session.turnId, text }, [...session.requesters.keys()]);

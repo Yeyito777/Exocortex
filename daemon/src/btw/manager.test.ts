@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { runSqliteCases } from "../sqlite-cases-test-helper";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import * as btwBlocks from "./blocks";
 import { EventEmitter } from "node:events";
 import { appendBtwQueryInstructions, BTW_READ_ONLY_TOOLS, BtwSessionManager } from ".";
 import * as convStore from "../conversations";
@@ -656,6 +657,42 @@ describe("conversation-owned BTW sessions", () => {
       manager.dispose();
       convStore.remove(firstId);
       convStore.remove(secondId);
+    }
+  });
+
+  test("text deltas extend the corrected aside without rejoining all earlier blocks", async () => {
+    const convId = crypto.randomUUID();
+    convStore.create(convId, "deepseek", "deepseek-v4-pro", "stream");
+    const client = testClient("btw-stream");
+    const manager = new BtwSessionManager(testServer([client], new Map()), { onHeaders() {}, onComplete() {} }, {
+      runAgentLoop: (_messages, _provider, _model, callbacks, options) => {
+        callbacks.onTextChunk("discard");
+        callbacks.onBlocksUpdate!([{ type: "text", text: "first" }, { type: "thinking", text: "hidden", signature: "" }]);
+        callbacks.onTextChunk(" second");
+        callbacks.onThinkingChunk("also hidden");
+        callbacks.onBlockStart("text");
+        for (let i = 0; i < 64; i++) callbacks.onTextChunk(" 漢");
+        return new Promise((_resolve, reject) => {
+          options?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+        });
+      },
+      hasConfiguredCredentials: () => true,
+      loadConversationBtwState: emptyPersistenceState,
+      saveConversationBtwState() {},
+    });
+    const joins = spyOn(btwBlocks, "textFromBtwBlocks");
+    try {
+      await manager.start(client, { type: "btw_query", sessionId: "stream", convId, query: "query", startedAt: 1 });
+      const snapshot = manager.getSnapshot(convId)!;
+      const text = "first second" + " 漢".repeat(64);
+      expect(snapshot.text).toBe(text);
+      expect(snapshot.turns?.at(-1)?.text).toBe(text);
+      expect(snapshot.blocks?.at(-1)).toEqual({ type: "text", text: " 漢".repeat(64) });
+      expect(joins).toHaveBeenCalledTimes(1); // One authoritative replacement.
+    } finally {
+      joins.mockRestore();
+      await manager.dispose();
+      convStore.remove(convId);
     }
   });
 
