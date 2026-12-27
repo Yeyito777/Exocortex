@@ -53,9 +53,9 @@ function matchScheduleIds(query: string, ids: string[]): { ids?: string[]; error
   if (ids.includes(typed)) return { ids: [typed] };
   const prefix = typed.replace(/^chrono:/, "").toLowerCase();
   const matches = ids.filter(id => id.replace(/^chrono:/, "").toLowerCase().startsWith(prefix));
-  if (matches.length === 1) return { ids: matches };
+  if (matches.length === 1 && prefix) return { ids: matches };
   if (matches.length === 0) return { error: `No Chrono schedule in this conversation matches ${typed}.` };
-  return { error: `${typed} matches ${matches.length} schedules (${matches.map(id => chronoShortId(id)).join(", ")}); type more of the id.` };
+  return { error: `${typed} matches ${matches.length} schedule${matches.length === 1 ? "" : "s"} (${matches.map(id => chronoShortId(id)).join(", ")}); type more of the id.` };
 }
 
 export async function runChronoCommand(cmd: ChronoCommand): Promise<{ event?: ChronoResultEvent; error?: string }> {

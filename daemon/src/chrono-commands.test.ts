@@ -88,6 +88,8 @@ describe("/chrono daemon command", () => {
     expect(cancelled.event?.cancelled).toEqual([{ id: first.id, title: "first" }]);
     expect(cancelled.event?.schedules.map(schedule => schedule.payload)).toEqual(["second"]);
 
+    // The namespace alone is not an ID, even with one schedule left.
+    expect((await run(convId, { action: "cancel", scheduleId: "chrono:" })).error).toContain("type more of the id");
     expect((await run(convId, { action: "cancel", scheduleId: "all" })).event?.cancelled?.map(item => item.title)).toEqual(["second"]);
     expect((await run(convId, { action: "cancel", scheduleId: "all" })).error).toBe("No Chrono schedules to cancel.");
     expect(listChronoSchedules(other).map(schedule => schedule.id)).toEqual([foreign.id]);
