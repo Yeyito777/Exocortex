@@ -164,6 +164,66 @@ describe("Codex turn translation", () => {
     expect(updates).toEqual([[intro]]);
   });
 
+  test("losing adjacent commentary completion and command start keeps the introduction before the command", () => {
+    let omitted = 0;
+    const { rounds, result } = replay("turn-tools.jsonl", {}, (method, params) => {
+      const item = params.item as { type: string; phase?: string } | undefined;
+      if ((omitted === 0 && method === "item/completed" && item?.phase === "commentary")
+          || (omitted === 1 && method === "item/started" && item?.type === "commandExecution")) {
+        omitted++;
+        return true;
+      }
+      return false;
+    });
+    expect(omitted).toBe(2);
+    expect(rounds[0].messages[0].content).toMatchObject([
+      { type: "text", text: "I’ll run the steps in order." },
+      { type: "tool_use", name: "exec_command" },
+    ]);
+    expect(rounds[1].blocks.map(block => block.type)).toEqual(["tool_call", "tool_result"]);
+    expect(result.text).toContain("PEACH-9");
+  });
+
+  test("a gap extending from a commentary completion to the turn summary cannot hide the answer", () => {
+    let gap = false;
+    const { rounds, result } = replay("turn-tools.jsonl", {}, (method, params) => {
+      if (method === "item/completed" && (params.item as { phase?: string })?.phase === "commentary") gap = true;
+      return gap && method !== "turn/completed";
+    });
+    expect(rounds).toHaveLength(0);
+    expect(result.text).toContain("PEACH-9");
+    expect(result.transcriptMessages?.[0].content).toMatchObject([
+      { type: "text", text: "I’ll run the steps in order." }, { type: "text", text: expect.stringContaining("PEACH-9") },
+    ]);
+  });
+
+  test.each([99, 100, undefined])("a late command with no later start (%s) leaves live commentary intact", startedAtMs => {
+    const rounds: ProviderRound[] = [];
+    const state = createCodexStreamState({
+      onText() {}, onThinking() {}, onProviderRound: round => { rounds.push(round); },
+    }, { cwd: "/work", threadId: "late-command", fingerprint: "fp", model: "gpt-6.3-astra", accountKey: null });
+    const intro = { type: "agentMessage", id: "m", phase: "commentary", startedAtMs: 100 };
+    pushCodexNotification(state, "item/started", { item: intro });
+    pushCodexNotification(state, "item/agentMessage/delta", { itemId: intro.id, delta: "Check" });
+    pushCodexNotification(state, "item/completed", { item: {
+      type: "commandExecution", id: "c", command: "build", status: "completed", startedAtMs, exitCode: 0,
+    } });
+    pushCodexNotification(state, "item/completed", { item: { ...intro, text: "Checking." } });
+    expect(rounds[0].blocks.map(block => block.type)).toEqual(["tool_call", "tool_result"]);
+    expect(finishCodexTurn(state).text).toBe("Checking.");
+  });
+
+  test.each(["final_answer", undefined])("a summary for another item cannot displace a live %s reply", phase => {
+    const state = createCodexStreamState({ onText() {}, onThinking() {} },
+      { cwd: "/work", threadId: "conflict", fingerprint: "fp", model: "gpt-6.3-astra", accountKey: null });
+    pushCodexNotification(state, "item/started", { item: { type: "agentMessage", id: "m", phase } });
+    pushCodexNotification(state, "item/agentMessage/delta", { itemId: "m", delta: "Current." });
+    pushCodexNotification(state, "turn/completed", { turn: {
+      status: "completed", items: [{ type: "agentMessage", id: "old", phase: "final_answer", text: "Earlier." }],
+    } });
+    expect(finishCodexTurn(state).text).toBe("Current.");
+  });
+
   test("a missing reasoning summary part is repaired once before the answer", () => {
     const updates: unknown[] = [];
     const state = createCodexStreamState({

@@ -55,7 +55,7 @@ export interface CodexStreamState {
   /** A complete final answer still in pendingText while earlier tools drain. */
   answerBoundary?: { outputTokens: number; contextTokens?: number };
   /** If item/completed goes missing, the turn summary comes after the answer's usage. */
-  textStart?: { id: string; final: boolean; outputTokens: number; contextTokens?: number };
+  textStart?: { id: string; phase?: string; startedAtMs: number; outputTokens: number; contextTokens?: number };
   /** Item the streaming text/thinking block belongs to. */
   textItem: string | null;
   thinkingItem: string | null;
@@ -210,10 +210,18 @@ export function discardUnfinishedText(state: CodexStreamState): ContentBlock[] {
   return kept;
 }
 
-function noteTextStart(state: CodexStreamState, id: string, final = false): void {
-  if (state.textStart?.id !== id && (state.openToolUses.size || state.yieldableTools.size)) {
-    state.textStart = { id, final, outputTokens: state.usage.outputTokens, contextTokens: state.contextTokens };
+function noteTextStart(state: CodexStreamState, id: string, item?: Json): void {
+  if (state.textStart?.id !== id && (state.openToolUses.size || state.yieldableTools.size || item?.phase === "commentary")) {
+    state.textStart = {
+      id, phase: str(item?.phase), startedAtMs: num(item?.startedAtMs),
+      outputTokens: state.usage.outputTokens, contextTokens: state.contextTokens,
+    };
   }
+}
+
+function openCommentary(state: CodexStreamState) {
+  const start = state.textStart;
+  return start?.phase === "commentary" && start.id && start.id === state.textItem ? start : undefined;
 }
 
 function streamText(state: CodexStreamState, itemId: string, text: string): void {
@@ -277,7 +285,7 @@ export function commitRound(state: CodexStreamState): void {
   if (!onProviderRound || state.messages.length === 0) return;
   state.messages[state.messages.length - 1].providerData = resumePoint(state);
   // A late tool can end after the answer's usage but before its confirmation.
-  const boundary = state.answerBoundary ?? (state.textStart?.final ? state.textStart : undefined);
+  const boundary = state.answerBoundary ?? (state.textStart?.phase === "final_answer" ? state.textStart : undefined);
   const outputTokens = boundary?.outputTokens ?? state.usage.outputTokens;
   const inputTokens = boundary ? boundary.contextTokens : state.contextTokens;
   const round: ProviderRound = {
@@ -490,7 +498,7 @@ function handleItemStarted(state: CodexStreamState, item: Json): void {
       if (state.retryItem !== id) return;
       state.streamed.delete(id);
     }
-    if (item.type === "agentMessage") noteTextStart(state, id, item.phase === "final_answer");
+    if (item.type === "agentMessage") noteTextStart(state, id, item);
     noteRequestOutput(state);
     state.callbacks.onActivity?.();
     return;
@@ -559,7 +567,17 @@ function handleItemCompleted(state: CodexStreamState, item: Json): void {
     closeTool(state, completionId, result.output, result.isError, id);
     return;
   }
-  if (!state.toolNames.has(id)) openTool(state, id, call.name, call.input);
+  if (!state.toolNames.has(id)) {
+    // If the commentary's end and tool's start were lost together, the
+    // completion still dates the call. Don't pull a newer commentary into
+    // an older background command's round.
+    const intro = openCommentary(state);
+    if (intro?.startedAtMs && num(item.startedAtMs) > intro.startedAtMs) {
+      retireTextItem(state, intro.id);
+      flushPending(state);
+    }
+    openTool(state, id, call.name, call.input);
+  }
   closeTool(state, id, result.output, result.isError);
 }
 
@@ -634,7 +652,8 @@ export function pushCodexNotification(state: CodexStreamState, method: string, p
       const turn = asRecord(params.turn);
       if (state.cancelling || turn?.status !== "completed" || !Array.isArray(turn.items)) return;
       const answer = turn.items.map(asRecord).findLast(item => item?.type === "agentMessage" && item.phase === "final_answer");
-      if (answer && str(answer.id) && str(answer.text) && (!state.textItem || state.textItem === answer.id)) {
+      if (answer && str(answer.id) && str(answer.text)
+          && (!state.textItem || state.textItem === answer.id || openCommentary(state))) {
         handleItemCompleted(state, answer);
       }
       return;
