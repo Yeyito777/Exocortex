@@ -119,6 +119,16 @@ function reassemble(pages: DisplayHistoryPage[]): DisplayEntry[] {
 }
 
 describe("byte-budgeted pagination", () => {
+  test("counts UTF-8 bytes across prompts, answers and individual tool rounds", () => {
+    const turn = agentTurn(12);
+    if (turn.type !== "ai") throw new Error("missing turn");
+    for (const block of turn.blocks) if (block.type === "thinking") block.text = "界🌱".repeat(500);
+    const entries = [user("¿Cómo?".repeat(400)), ai("文".repeat(1800)), user("次"), turn];
+    const pages = walkPages(entries, 10, 8192);
+    for (const page of pages) expect(Buffer.byteLength(JSON.stringify(page.entries))).toBeLessThan(8500);
+    expect(reassemble(pages)).toEqual(entries);
+  });
+
   test("pages a long agent turn by tool rounds and reassembles it exactly", () => {
     const entries: DisplayEntry[] = [user("u1"), agentTurn(3), user("u2"), agentTurn(200)];
     const pages = walkPages(entries, 5, 32 * 1024);

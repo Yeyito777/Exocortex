@@ -1222,7 +1222,7 @@ export class SqliteConversationStore implements ConversationRepository {
   /** Read one display entry, only as much of a long one as `options` ask for. */
   private readDisplay(id: string, row: ProjectionRow, options: DisplayReadOptions = {}): Omit<HistoryWindowCandidate, "index"> {
     const head = this.verifiedDisplay(row) as DisplayEntry & { parts?: number };
-    if (head.type !== "ai" || head.parts === undefined) return { entry: head, ...(head.type === "ai" ? {} : { bytes: row.payload_json.length }) };
+    if (head.type !== "ai" || head.parts === undefined) return { entry: head, ...(head.type === "ai" ? {} : { bytes: Buffer.byteLength(row.payload_json) }) };
     const { parts: blockCount, ...entry } = head;
     const column = options.folded ? "fold" : "full";
     const broken = (what: string) => new ConversationIntegrityError(`Archive display chunk failed at entry ${row.entry_index}: ${what}`);
@@ -1260,7 +1260,7 @@ export class SqliteConversationStore implements ConversationRepository {
       }
       for (let index = 0; index < read.length; index++) blocks[part.first_block + index] = read[index]!;
       next = part.first_block;
-      bytes += end > endBlock ? JSON.stringify(read.slice(0, endBlock - part.first_block)).length : part.json.length;
+      if (tail) bytes += Buffer.byteLength(end > endBlock ? JSON.stringify(read.slice(0, endBlock - part.first_block)) : part.json);
       // One part past the budget: a window is cut at a round start, told by the block before it.
       if (full) break;
       full = tail !== undefined && bytes > tail.bytes;
@@ -1296,7 +1296,7 @@ export class SqliteConversationStore implements ConversationRepository {
         if (!Array.isArray(read) || part.first_block !== header.first || read.length !== header.length || offset < 0 || offset >= read.length) {
           throw broken("full part does not match folded boundaries");
         }
-        previousBytes = part.json.length;
+        previousBytes = Buffer.byteLength(part.json);
         whole = unpackBlocks(read);
         first = part.first_block;
         return whole[offset]!;
@@ -4059,7 +4059,7 @@ export class SqliteConversationStore implements ConversationRepository {
         const broken = (what: string) => new ConversationIntegrityError(`Archive display chunk failed at entry ${entry}: ${what}`);
         if (!found) throw broken("parts are missing");
         read = this.verifiedPart<Block[]>(entry, found);
-        partBytes = found.json.length;
+        partBytes = Buffer.byteLength(found.json);
         if (!folded) unpackBlocks(read);
         ({ part, first_block: first } = found);
         if ((next && first !== end) || from < first || from >= first + read.length || first + read.length > count) throw broken("parts are not contiguous");

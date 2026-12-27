@@ -297,7 +297,7 @@ export interface HistoryWindow {
   userEntries: number;
 }
 
-const serializedBytes = (value: unknown): number => JSON.stringify(value).length;
+const serializedBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value));
 
 // ── Rendered-row estimates ───────────────────────────────────────────
 // Mirror the TUI's default presentation closely enough to size a window to a

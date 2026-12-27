@@ -301,7 +301,7 @@ function longTurn(id: string, rounds: number): Conversation {
 }
 const blocksOf = (entry: DisplayEntry) => (entry as { blocks: unknown[] }).blocks;
 
-function saveSplitReply(conv: Conversation, rounds: number, size: number) {
+function saveSplitReply(conv: Conversation, rounds: number, size: number, character = "x") {
   conv.messages = [{ role: "user", content: "go", metadata: null }];
   // A long reply followed by calls and a short finish keeps the calls visible.
   for (let i = 0; i < rounds; i++) {
@@ -309,7 +309,7 @@ function saveSplitReply(conv: Conversation, rounds: number, size: number) {
     conv.messages.push(
       { role: "assistant", metadata: null, content: [
         ...(i === 0 ? [{ type: "text" as const, text: "progress ".repeat(40) }] : []),
-        { type: "tool_use", name: "Bash", id, input: { command: "x".repeat(size) } },
+        { type: "tool_use", name: "Bash", id, input: { command: character.repeat(size) } },
       ] },
       { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "done" }], metadata: null },
     );
@@ -384,6 +384,33 @@ test.skipIf(process.platform !== "linux")("block reads hint batches only as a lo
   } finally {
     hint.mockRestore();
     reader.close();
+  }
+});
+
+test("multibyte blocks fit the wire budget and resume at the next absolute block", () => {
+  const conv = createConversation("utf8", "anthropic", "claude-opus-5-5");
+  saveSplitReply(conv, 56, 2048, "界");
+  const entries = expected(conv);
+  const blocks = blocksOf(entries[1]!);
+  for (const maxBytes of [PART_BYTES, 256 * 1024]) {
+    const received: unknown[] = [];
+    while (received.length < blocks.length) {
+      const ranges = [{ entry: 1, start: received.length, end: blocks.length }];
+      const answer = store.readDisplayBlocks(conv.id, { ranges, folded: false, maxBytes })!;
+      expect(Buffer.byteLength(answer.ranges)).toBeLessThanOrEqual(maxBytes + 128 * 1024);
+      const { start, blocks: batch } = JSON.parse(answer.ranges);
+      expect(start).toBe(received.length);
+      expect(batch.length).toBeGreaterThan(0);
+      received.push(...batch);
+      expect(answer.truncated).toBe(received.length < blocks.length);
+    }
+    expect(received).toEqual(blocks);
+  }
+  for (const elideFoldedWork of [false, true]) {
+    const options = { beforeBlockIndex: 73, byteBudget: 64 * 1024, elideFoldedWork };
+    const page = store.loadDisplayPage(conv.id, 5, 1, options)!;
+    expect(Buffer.byteLength(JSON.stringify(page.entries))).toBeLessThan(66 * 1024);
+    expect(page.entries).toEqual(pageDisplayHistory(entries, 5, 1, options).entries);
   }
 });
 

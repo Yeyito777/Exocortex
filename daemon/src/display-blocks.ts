@@ -1,7 +1,7 @@
 /**
  * Answers to load_display_blocks: blocks of display entries, by reference, up
- * to a size. Only what goes out is read, and an answer ends where a stored part
- * does (display-parts.ts), so the request that goes on reads none of it again.
+ * to a size. Unless even one part exceeds the allowance, an answer ends
+ * at a stored part boundary so the next request need not reread it.
  */
 import { PART_BYTES } from "./display-parts";
 import { foldedWorkBlock, type DisplayBlockRange } from "./history-pagination";
@@ -41,9 +41,18 @@ export function answerDisplayBlocks({ ranges, folded, maxBytes }: DisplayBlocksR
       const at = start + blocks.length, read = blocksFrom(entry, at, end, maxBytes - bytes);
       if (!read) break;
       const json = read.slice(0, end - at).map((block, i) => JSON.stringify(folded ? foldedWorkBlock(block, entry, at + i) : block));
-      const size = json.reduce((sum, block) => sum + block.length, 0);
+      let size = json.reduce((sum, block) => sum + Buffer.byteLength(block), 0);
       if (bytes > 0 && bytes + size > most) { full = true; break; }
+      // A single stored part can be larger than the entire allowance,
+      // especially when packed summaries expand into multibyte text.
+      if (bytes === 0 && size > maxBytes + SLACK_BYTES) {
+        while (json.length > 1 && size > maxBytes) {
+          size -= Buffer.byteLength(json.pop()!);
+          full = true;
+        }
+      }
       for (const block of json) blocks.push(block);
+      if (full) break;
       bytes += size;
     }
     if (blocks.length) answered.push(`{"entry":${entry},"start":${start},"blocks":[${blocks.join(",")}]}`);
