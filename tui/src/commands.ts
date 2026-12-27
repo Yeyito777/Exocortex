@@ -1,4 +1,5 @@
 import type { RenderState } from "./state";
+import type { SubmittedPrompt } from "./slashsearch";
 import { ACCOUNT_COMMAND } from "./commands/account";
 import { ACCOUNTS_COMMAND } from "./commands/accounts";
 import { BTW_COMMAND } from "./btw/command";
@@ -136,19 +137,20 @@ function standaloneCommand(text: string): SlashCommand | null {
   return cmd;
 }
 
-export function tryCommand(text: string, state: RenderState): CommandResult | null {
+export function tryCommand(prompt: string | SubmittedPrompt, state: RenderState): CommandResult | null {
+  const text = typeof prompt === "string" ? prompt : prompt.text;
   if (!text.startsWith("/")) return null;
 
   // `/queue` is an inline delivery modifier for messages, but it can also wrap
   // explicitly compatible slash commands. Preview first so invalid command chains
   // cannot partially apply inline effort/fast changes.
-  const preview = previewInlineCommands(text, state);
+  const preview = previewInlineCommands(prompt, state);
   if (preview.error) {
     // A command typed on its own reports the error and clears the prompt;
     // a rejected modifier keeps the message so it can be fixed and resent.
     const standalone = preview.queue ? null : standaloneCommand(text);
     if (standalone) return standalone.handler(text, state);
-    applyInlineCommands(text, state);
+    applyInlineCommands(prompt, state);
     return { type: "handled" };
   }
   if (preview.queue) {
@@ -160,7 +162,7 @@ export function tryCommand(text: string, state: RenderState): CommandResult | nu
       const result = primary.handler(primaryText, state, { queue: preview.queue });
       if (result.type === "handled") return result;
 
-      const applied = applyInlineCommands(text, state);
+      const applied = applyInlineCommands(prompt, state);
       return {
         ...result,
         queue: applied.queue,

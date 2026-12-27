@@ -85,7 +85,7 @@ function findCommandSpans(
     let spanEnd = firstWord.end;
 
     if (baseCmd === "/queue") {
-      spanEnd = firstWord.targetEnd ?? spanEnd;
+      spanEnd = firstWord.queueTarget?.end ?? spanEnd;
       spans.push({ start: firstWord.start, end: spanEnd });
       continue;
     }

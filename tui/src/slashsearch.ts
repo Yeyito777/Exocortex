@@ -12,7 +12,7 @@ import type { RenderState } from "./state";
 import { commandList, getCommandArgs, type CompletionItem } from "./commands";
 import { macroList, getMacroArgs, isBuiltInMacroName, macroEnvironmentForState } from "./macros";
 import { INLINE_COMMANDS, getInlineCommandArgs } from "./inlineeffort";
-import { matchQueueTargetAfterCommand, queueTargetCompletionItems } from "./queuetargets";
+import { matchQueueTargetAfterCommand, queueTargetCompletionItems, type QueueTargetAtMatch } from "./queuetargets";
 
 // ── Types ───────────────────────────────────────────────────────────
 
@@ -469,7 +469,7 @@ export function slashWordFrom(text: string, from: number): WordPosition | null {
 
 export interface SlashRoot extends WordPosition {
   /** A matched /queue target is literal, including any slash words inside it. */
-  targetEnd?: number;
+  queueTarget?: QueueTargetAtMatch | null;
 }
 
 /** Walk the same target boundaries as inline command parsing, before
@@ -478,10 +478,10 @@ export function slashRoots(state: RenderState, text: string, highlight = false):
   const roots: SlashRoot[] = [];
   for (let root = slashWordFrom(text, 0); root;) {
     // Only highlighting needs the target when no other slash follows.
-    const targetEnd = root.word === "/queue" && (highlight || text.includes("/", root.end))
-      ? matchQueueTargetAfterCommand(state, text, root.end)?.end : undefined;
-    roots.push(targetEnd ? { ...root, targetEnd } : root);
-    root = slashWordFrom(text, targetEnd ?? root.end);
+    const queueTarget = root.word === "/queue" && (highlight || text.includes("/", root.end))
+      ? matchQueueTargetAfterCommand(state, text, root.end) : undefined;
+    roots.push(queueTarget === undefined ? root : { ...root, queueTarget });
+    root = slashWordFrom(text, queueTarget?.end ?? root.end);
   }
   return roots;
 }
@@ -557,11 +557,40 @@ export function findSlashShorthands(state: RenderState, text: string, roots?: re
   return shorthands;
 }
 
-/** Expand every slash shorthand in submitted text, e.g. "/model opus" → "/model anthropic claude-opus-5-5". */
-export function resolveSlashShorthands(state: RenderState, text: string): string {
-  let resolved = text;
-  for (const { start, end, replacement } of findSlashShorthands(state, text).reverse()) {
-    resolved = resolved.slice(0, start) + replacement + resolved.slice(end);
+export interface SubmittedPrompt {
+  text: string;
+  /** Original matches keyed by the end of /queue in the expanded text. Null means global. */
+  queueTargets?: ReadonlyMap<number, QueueTargetAtMatch | null>;
+}
+
+/** Bind /queue before expanding later modifiers. For example, expanding
+ * "Ask /effort lo" must not redirect a wait on Ask to a different chat
+ * named "Ask /effort low". Preview and application use the same matches. */
+export function resolveSubmittedPrompt(state: RenderState, text: string): SubmittedPrompt {
+  const roots = slashRoots(state, text);
+  const edits = findSlashShorthands(state, text, roots);
+  if (!edits.length) return { text };
+  let queueTargets: Map<number, QueueTargetAtMatch | null> | undefined;
+  let expanded = "";
+  let through = 0;
+  let next = 0;
+  for (const root of roots) {
+    const edit = edits[next];
+    if (!edit) break;
+    if (edit.start === root.start) {
+      expanded += text.slice(through, edit.start) + edit.replacement;
+      through = edit.end;
+      next++;
+    } else if (root.queueTarget !== undefined) {
+      const shift = expanded.length - through;
+      const match = root.queueTarget;
+      (queueTargets ??= new Map()).set(root.end + shift, match && { target: match.target, end: match.end + shift });
+    }
   }
-  return resolved;
+  return { text: expanded + text.slice(through), queueTargets };
+}
+
+/** Expanded text only. Use resolveSubmittedPrompt when parsing inline commands. */
+export function resolveSlashShorthands(state: RenderState, text: string): string {
+  return resolveSubmittedPrompt(state, text).text;
 }

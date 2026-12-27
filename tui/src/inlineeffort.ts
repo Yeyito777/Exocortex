@@ -1,6 +1,7 @@
 import type { FastMode } from "@exocortex/shared/messages";
 import { DAYBREAK_MODEL_ID, DAYBREAK_RETIRED_MODEL, DAYBREAK_UNAVAILABLE, isDaybreakModelId } from "@exocortex/shared/daybreak";
 import type { RenderState } from "./state";
+import type { SubmittedPrompt } from "./slashsearch";
 import { normalizeEffortForModel, type EffortLevel, type ProviderId, type ModelId } from "./messages";
 import { getModelInfo, isStreaming, pushSystemMessage } from "./state";
 import { availableProviders, effortItems, providerAllowsCustomModels, providerModels, providerSupportsFastMode, supportedEfforts } from "./commands/shared";
@@ -123,7 +124,8 @@ function removeSpanPreservingBoundary(text: string, start: number, end: number):
  * remain ordinary text unless they are submitted through the normal command
  * path at the start of a prompt.
  */
-function parseInlineCommands(text: string, state: RenderState): ParsedInlineCommands {
+function parseInlineCommands(prompt: string | SubmittedPrompt, state: RenderState): ParsedInlineCommands {
+  const text = typeof prompt === "string" ? prompt : prompt.text;
   // Only scalar selection fields are changed during preview. Never persist
   // preferences or mutate RenderState until every modifier has been validated.
   const simulated = { ...state };
@@ -199,7 +201,8 @@ function parseInlineCommands(text: string, state: RenderState): ParsedInlineComm
     }
 
     if (command.word === "/queue") {
-      const target = matchQueueTargetAfterCommand(state, text, command.end);
+      const bound = typeof prompt === "string" ? undefined : prompt.queueTargets?.get(command.end);
+      const target = bound === undefined ? matchQueueTargetAfterCommand(state, text, command.end) : bound;
       queue = target?.target ?? { type: "global" };
       const spanEnd = target?.end ?? command.end;
       spans.push({ start: command.start, end: spanEnd });
@@ -229,12 +232,12 @@ function parseInlineCommands(text: string, state: RenderState): ParsedInlineComm
 }
 
 /** Parse inline commands without changing conversation settings or adding notices. */
-export function previewInlineCommands(text: string, state: RenderState): InlineCommandApplication {
-  return parseInlineCommands(text, state).result;
+export function previewInlineCommands(prompt: string | SubmittedPrompt, state: RenderState): InlineCommandApplication {
+  return parseInlineCommands(prompt, state).result;
 }
 
-export function applyInlineCommands(text: string, state: RenderState): InlineCommandApplication {
-  const parsed = parseInlineCommands(text, state);
+export function applyInlineCommands(prompt: string | SubmittedPrompt, state: RenderState): InlineCommandApplication {
+  const parsed = parseInlineCommands(prompt, state);
   if (parsed.result.error) {
     pushSystemMessage(state, parsed.result.error);
     return parsed.result;

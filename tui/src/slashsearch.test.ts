@@ -6,7 +6,7 @@ import { applyInlineCommands, previewInlineCommands } from "./inlineeffort";
 import { cycleAutocomplete, updateAutocomplete } from "./autocomplete";
 import { expandMacros } from "./macros";
 import { getPromptHighlightRanges } from "./prompthighlight";
-import { commandCompletions, inlineSlashCompletions, resolveSlashShorthands } from "./slashsearch";
+import { commandCompletions, inlineSlashCompletions, resolveSlashShorthands, resolveSubmittedPrompt } from "./slashsearch";
 
 afterEach(clearPreferredProvider);
 
@@ -165,6 +165,27 @@ describe("slash shorthand resolution", () => {
     const parsed = previewInlineCommands(resolveSlashShorthands(state, state.inputBuffer), state);
     expect(parsed.queue).toEqual({ type: "conversation", convId: "review", label: "Review /go" });
     expect(expandMacros(parsed.text)).toBe("please after Go ahead and implement that");
+  });
+
+  test("expanding a real modifier after /queue cannot make it part of a longer target", () => {
+    const state = fixture();
+    state.sidebar.conversations = ["Ask", "Ask /effort low", "/effort low"].map((title, i) => ({
+      id: "ask-" + i, title, provider: "openai", model: "gpt-5.4", effort: "high", fastMode: false,
+      createdAt: i, updatedAt: i, messageCount: 0, marked: false, pinned: false, streaming: false, unread: false, sortOrder: i,
+    }));
+    const submit = (text: string) => resolveSubmittedPrompt(state, text);
+    const target = { type: "conversation", convId: "ask-0", label: "Ask" };
+    expect(previewInlineCommands(submit("please /effort med /queue Ask /effort lo answer"), state)).toMatchObject({
+      text: "please answer", efforts: ["medium", "low"], queue: target,
+    });
+    expect(previewInlineCommands(submit("please /queue /effort lo answer"), state)).toMatchObject({
+      text: "please answer", efforts: ["low"], queue: { type: "global" },
+    });
+    state.convId = "current";
+    state.messages.push({ role: "user", text: "hello", metadata: null });
+    expect(tryCommand(submit("/replay /queue Ask /effort lo"), state)).toMatchObject({
+      queue: target, efforts: ["low"], queuedCommand: { text: "/replay" },
+    });
   });
 
   test("both /queue popups rank only possible matches, including chat IDs", () => {

@@ -57,7 +57,7 @@ import { isMacroCommandText } from "./usermacros/parse";
 import { runUserMacroCommand, saveMacroFromEditor, userMacrosConnectionLost } from "./usermacros/controller";
 import { expandMacros, macroEnvironmentForState } from "./macros";
 import { applyInlineCommands, previewInlineCommands, type InlineCommandApplication } from "./inlineeffort";
-import { resolveSlashShorthands } from "./slashsearch";
+import { resolveSubmittedPrompt } from "./slashsearch";
 import { advanceDeferredHistoryRender, hasDeferredHistoryRenderWork, invalidateHistoryRenderCache } from "./historylayout";
 import { render } from "./render";
 import { getViewStart, preserveViewportAcrossResize } from "./chatscroll";
@@ -1549,11 +1549,12 @@ function handleSubmit(): void {
   }
 
   // Expand slash shorthands such as "/model opus" before command and inline parsing.
-  text = resolveSlashShorthands(state, text);
+  const submittedPrompt = resolveSubmittedPrompt(state, text);
+  text = submittedPrompt.text;
 
   // Slash commands (only when no images attached — pure text commands)
   if (text && !hasImages) {
-    const cmdResult = tryCommand(text, state);
+    const cmdResult = tryCommand(submittedPrompt, state);
     if (cmdResult) {
       if (cmdResult.queue && cmdResult.queuedCommand) {
         syncInlineCommandChanges({
@@ -1714,7 +1715,7 @@ function handleSubmit(): void {
     }
   }
 
-  const inlineCommands = applyInlineCommands(text, state);
+  const inlineCommands = applyInlineCommands(submittedPrompt, state);
   if (inlineCommands.error) {
     scheduleRender();
     return;

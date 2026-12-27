@@ -115,7 +115,7 @@ function extractSlashToken(
     if (atWordBoundary(input, slash)) {
       // A slash inside a matched title belongs to the /queue completion.
       if (slash > 0 && input.lastIndexOf("/queue", slash - 1) >= 0) {
-        const owner = slashRoots(state, input).find(root => root.start < slash && (root.targetEnd ?? 0) > slash);
+        const owner = slashRoots(state, input).find(root => root.start < slash && (root.queueTarget?.end ?? 0) > slash);
         if (owner) slash = owner.start;
       }
       return { token: input.slice(slash, safeCursor), start: slash };
