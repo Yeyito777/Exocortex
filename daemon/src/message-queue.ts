@@ -239,6 +239,9 @@ export function hasEditedSubagentNotice(convId: string, notificationId: string, 
 /** The writer's receipt for an edit whose delivery is still gated. */
 export function queuedMessageEdit(id: string): Promise<void> | undefined { return editing.get(id)?.stored; }
 
+/** Check a queue head without attaching another waiter on every scheduler pass. */
+export function isQueuedMessageChanging(id: string): boolean { return arriving.has(id) || editing.has(id); }
+
 /** For an entry being added or edited: resolves once it is stored or refused. */
 export function queuedMessageSettled(id: string): Promise<void> | undefined {
   return (arriving.get(id) ?? queuedMessageEdit(id))?.catch(() => {});

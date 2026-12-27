@@ -23,6 +23,7 @@ import { createStoredUserMessage, type StoredMessage } from "./messages";
 import * as persistence from "./persistence";
 import type { Command } from "./protocol";
 import { recoverInterruptedStreams } from "./restart-recovery";
+import * as titlegen from "./titlegen";
 import { DaemonServer, type ConnectedClient } from "./server";
 import {
   beginPendingSubagentNotification, listPendingSubagentNotifications, mayHaveBeenDelivered, notificationDeliveryFailed,
@@ -324,12 +325,19 @@ test.each(["pressure", "provider error", "stop", "replacement", "assignment", "r
           expect(listPendingSubagentNotifications({ childConvId: id })).toMatchObject([{ state: "running" }]);
         }
         results.clear();
+        // Give completed children a real destination. An unauthenticated idle
+        // parent schedules a retry that can inspect the next test's receipts.
+        if (pending) convStore.setActiveJob(peer, new AbortController(), Date.now());
         expect(recoverInterruptedStreams(server)).toEqual([id]);
         await until(() => results.has(id));
         expect(results.get(id)?.ok).toBe(true);
         expect(runs).toEqual([id]);
         expect(journal.readInterruptedTurns().has(id)).toBe(false);
-        if (pending) expect(convStore.get(id)!.messages.filter(m => m.content === "assignment")).toHaveLength(1);
+        if (pending) {
+          expect(convStore.get(id)!.messages.filter(m => m.content === "assignment")).toHaveLength(1);
+          await convStore.queuedChangesStored();
+          expect(convStore.listInternalQueuedMessages().some(entry => entry.subagentNotificationId === pending.id)).toBe(true);
+        }
       }
     } finally {
       release.resolve();
@@ -343,12 +351,94 @@ test.each(["pressure", "provider error", "stop", "replacement", "assignment", "r
       clock.mockRestore();
       convStore.clearStreamHandoff(id);
       convStore.clearActiveJob(id);
+      convStore.clearActiveJob(peer);
       convStore.resumeQueuedMessageDelivery(peer);
       journal.clearInterruptedStreamIds();
       journal.clearLiveTurns();
     }
   },
 );
+
+for (const kind of ["ordinary", "draft", "timed draft", "missing target"] as const) {
+  test.each(["stored", "refused"])("the idle pump respects a %s change while timed peers keep moving (" + kind + ")", async mode => {
+    const draft = kind === "draft" || kind === "timed draft";
+    const pull = kind === "missing target";
+    const wait = cold(prompt("dependency", LONG_AGO)), peer = cold(prompt("peer", LONG_AGO));
+    const id = draft ? `${Date.now()}-${crypto.randomUUID().slice(0, 6)}` : cold(prompt("original", LONG_AGO));
+    const key = crypto.randomUUID(), refused = mode === "refused";
+    const waitTarget = { type: "conversation" as const, convId: wait, label: "target" };
+    const writing = Promise.withResolvers<void>(), commit = Promise.withResolvers<void>();
+    const saveQueued = persistence.saveQueuedMessages;
+    const save = spyOn(persistence, "saveQueuedMessages");
+    const titles = spyOn(titlegen, "startTitleGeneration").mockReturnValue(false);
+    const broadcast = spyOn(server, "broadcast");
+    const loaderCall = loader.loadConversationOffThread;
+    let peerRead = false, attempts = 0;
+    const load = spyOn(loader, "loadConversationOffThread").mockImplementation((...args) => {
+      if (args[0] === peer) {
+        peerRead = true;
+        throw new Error("Conversation loader queue is full");
+      }
+      if (args[0] !== id) return loaderCall(...args);
+      attempts++;
+      throw new Error("stored message failed verification");
+    });
+    convStore.setActiveJob(wait, new AbortController(), Date.now());
+    convStore.suspendQueuedMessageDelivery(peer);
+    setQueuePumpDelayForTest(1);
+    try {
+      await convStore.pushGlobalIdleQueuedMessage(peer, "due", undefined, {
+        waitTarget: { type: "delay", delayMs: 1, label: "now" }, createdAt: LONG_AGO,
+      });
+      if (pull) await convStore.pushGlobalIdleQueuedMessage(id, "held", undefined, { id: key, waitTarget });
+      save.mockImplementationOnce(async entries => {
+        writing.resolve();
+        await commit.promise;
+        if (refused) throw new Error("write refused");
+        await saveQueued(entries);
+      });
+      const command: Command = pull ? {
+        type: "unqueue_message", queueId: key, requirePresent: true, reqId: key,
+      } : {
+        type: "queue_message", queueId: key, convId: id, text: "held", timing: "message-end", reqId: key,
+        ...(draft ? {
+          source: "global-idle", target: "new-conversation", provider: "openai", model: "gpt-5.6-sol",
+          waitTarget: kind === "draft" ? waitTarget : { type: "delay", delayMs: 3_600_000, label: "later" },
+        } as const : {}),
+      };
+      const reply = handle(client, command).catch((error: Error) => error.message);
+      expect(await Promise.race([writing.promise.then(() => true), reply.then(() => false)])).toBe(true);
+      if (pull) expect(convStore.remove(wait)).toBe(true);
+      convStore.resumeQueuedMessageDelivery(peer);
+      await until(() => peerRead && !convStore.isStreaming(peer));
+      expect(convStore.getQueuedMessageById(key)?.text).toBe("held");
+      expect(attempts).toBe(0);
+      expect(convStore.hasConversation(id)).toBe(!draft);
+      expect(titles).not.toHaveBeenCalled();
+      commit.resolve();
+      expect(await reply).toBe(refused ? "write refused" : undefined);
+      if (!draft) await until(() => !convStore.getQueuedMessageById(key));
+      await convStore.queuedChangesStored();
+      expect(events.find(event => event.reqId === key && event.type === "ack") !== undefined).toBe(!refused);
+      expect(events.some(event => event.type === "conversation_created" && event.convId === id)).toBe(draft && !refused);
+      expect(convStore.hasConversation(id)).toBe(!draft || !refused);
+      expect(titles).toHaveBeenCalledTimes(draft && !refused ? 1 : 0);
+      expect(attempts).toBe(kind === "ordinary" && !refused ? 1 : 0);
+      const notices = broadcast.mock.calls.map(([event]) => event).filter(event => event.type === "queue_notice" && event.queueId === key);
+      expect(notices).toHaveLength(!draft && (pull ? refused : !refused) ? 1 : 0);
+      expect(persistence.loadQueuedMessages().some(entry => entry.id === key)).toBe(draft && !refused);
+    } finally {
+      commit.resolve();
+      save.mockRestore();
+      load.mockRestore();
+      titles.mockRestore();
+      broadcast.mockRestore();
+      convStore.clearActiveJob(wait);
+      convStore.resumeQueuedMessageDelivery(peer);
+      setQueuePumpDelayForTest(null);
+    }
+  });
+}
 
 test.each(["strict", "refused", "edit", "stored", "image", "timing", "unchanged", "still invalid", "stopped", "legacy"])(
   "a cold refusal cannot consume a pending pullback or replacement (%s)", async mode => {
@@ -426,6 +516,7 @@ test.each(["transient", "verification", "unstarted", "legacy", "saving", "refuse
     const id = cold(prompt(mode === "unstarted" ? "previous" : task, LONG_AGO));
     const parent = cold(prompt("parent", LONG_AGO));
     const pending = beginPendingSubagentNotification({ convId: parent }, id, task, LONG_AGO, 0);
+    convStore.setActiveJob(parent, new AbortController(), Date.now());
     convStore.suspendQueuedMessageDelivery(parent);
     const ready = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
     const loaderCall = loader.loadConversationOffThread;
@@ -471,11 +562,14 @@ test.each(["transient", "verification", "unstarted", "legacy", "saving", "refuse
       expect(listPendingSubagentNotifications({ childConvId: id })).toMatchObject([
         { id: pending.id, state: withdrawn ? "running" : "ready" },
       ]);
+      await convStore.queuedChangesStored();
+      expect(convStore.listInternalQueuedMessages().some(entry => entry.subagentNotificationId === pending.id)).toBe(!withdrawn);
     } finally {
       release.resolve();
       allowSave.resolve();
       load.mockRestore();
       save.mockRestore();
+      convStore.clearActiveJob(parent);
       convStore.resumeQueuedMessageDelivery(parent);
       setQueuePumpDelayForTest(null);
     }

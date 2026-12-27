@@ -2275,6 +2275,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         continue;
       }
       seenConversations.add(entry.convId);
+      // Active providers have their own receipt path. The idle pump must
+      // wait before it can start or discard an entry. A write finishing
+      // (including rollback) schedules a fresh pass.
+      if (convStore.isQueuedMessageChanging(entry.id)) continue;
       if (!convStore.hasConversation(entry.convId)) {
         convStore.removeQueuedMessageById(entry.id);
         server.broadcast({ type: "queue_notice", queueId: entry.id, convId: entry.convId, message: "Dropped queued message because its conversation no longer exists.", level: "error" });
@@ -2323,7 +2327,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     // `/queue` intentionally remains one global FIFO. Its first entry blocks
     // later idle-wait entries until its dependency is ready and its turn ends.
     const idleEntry = queued.find(entry => entry.source === "global-idle" && queueDelayDueAt(entry) === null);
-    if (idleEntry && !globalIdleDispatchInFlight && !dispatchingQueueIds.has(idleEntry.id)) {
+    if (idleEntry && !globalIdleDispatchInFlight && !dispatchingQueueIds.has(idleEntry.id)
+        && !convStore.isQueuedMessageChanging(idleEntry.id)) {
       recoverQueuedDraftConversation(idleEntry);
       pumpIdleWaitEntry(idleEntry);
     }
@@ -2333,7 +2338,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     let earliestDueAt = Number.POSITIVE_INFINITY;
     for (const entry of queued) {
       const dueAt = queueDelayDueAt(entry);
-      if (dueAt === null || dispatchingQueueIds.has(entry.id)) continue;
+      if (dueAt === null || dispatchingQueueIds.has(entry.id) || convStore.isQueuedMessageChanging(entry.id)) continue;
       recoverQueuedDraftConversation(entry);
       if (dueAt > now) earliestDueAt = Math.min(earliestDueAt, dueAt);
       else pumpIdleWaitEntry(entry);
