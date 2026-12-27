@@ -11,6 +11,7 @@ import { pageDisplayHistory, type HistoryWindowOptions } from "./history-paginat
 import { pagedUserFingerprint } from "./message-fingerprint";
 import { createConversation, isRealUserMessage, type Conversation, type StoredMessage } from "./messages";
 import { SqliteConversationStore } from "./sqlite-conversation-store";
+import { openEmptyTestStore } from "./sqlite-store-test-helper";
 import { summarizeTool } from "./tools/registry";
 import { ConversationWriter } from "./conversation-writer";
 import { WriterConversationStore } from "./writer-conversation-store";
@@ -24,7 +25,7 @@ beforeEach(() => {
   // and the long reply still fills more than ten parts.
   calls = 100;
   root = mkdtempSync(join(tmpdir(), "exocortex-display-parts-"));
-  store = new SqliteConversationStore({ path: join(root, "store.sqlite3") });
+  store = openEmptyTestStore({ path: join(root, "store.sqlite3") });
 });
 afterEach(() => {
   store.close();

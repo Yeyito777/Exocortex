@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONTEXT_COMPACTION_FINISHED_KIND, LEGACY_CALL_STATUS_KIND, createConversation, historyPrefixHash, summarizeConversation, type MessageMetadata, type StoredMessage } from "./messages";
 import { SqliteConversationStore, sqliteConversationStoreIsCurrent } from "./sqlite-conversation-store";
+import { openEmptyTestStore } from "./sqlite-store-test-helper";
 import { clonedConversationValue } from "./conversation-clone";
 import { buildConversationApiContext } from "./context-compaction";
 
@@ -88,7 +89,7 @@ test("a queue change preserves the identical prefix and atomically replaces the 
 
 test("Ultrafast survives reopen, summaries, display pages, and direct clone", () => {
   const { path } = pathFor("ultrafast");
-  let store = new SqliteConversationStore({ path });
+  let store = openEmptyTestStore({ path });
   const conv = savedFixture(store, "ultrafast");
   conv.fastMode = "ultrafast";
   store.save(conv);
@@ -109,7 +110,7 @@ test("Ultrafast survives reopen, summaries, display pages, and direct clone", ()
 
 test("a subagent's summary names its parent; a top-level conversation's leaves it out", () => {
   const { path } = pathFor("parent-summary");
-  let store = new SqliteConversationStore({ path });
+  let store = openEmptyTestStore({ path });
   const top = savedFixture(store, "top");
   const child = createConversation("child", "openai", "gpt-5.6-sol", 1, "child");
   child.subagentPolicy = { parentConversationId: "top", allowEdits: false, parentSystemInstructions: "", depth: 1 };
@@ -153,7 +154,7 @@ test("v9 migration preserves existing standard and Fast settings", () => {
 
 test("Daybreak survives reopen, summaries, display pages, export and direct clone", () => {
   const { path } = pathFor("daybreak");
-  let store = new SqliteConversationStore({ path });
+  let store = openEmptyTestStore({ path });
   const conv = savedFixture(store, "daybreak");
   conv.model = "gpt-6-sol-daybreak";
   conv.fastMode = true;
@@ -210,7 +211,7 @@ function logicalState(store: SqliteConversationStore, id: string) {
 describe("SQLite transaction fault boundaries", () => {
   test("retains invalid checkpoints across load/save so replay cannot silently rebuild the archive", () => {
     const { path } = pathFor("invalid-checkpoint");
-    const store = new SqliteConversationStore({path});
+    const store = openEmptyTestStore({ path });
     try {
       const conv = savedFixture(store, "invalid-checkpoint");
       conv.lastContextTokens = 42;
@@ -240,7 +241,7 @@ describe("SQLite transaction fault boundaries", () => {
     const { path } = pathFor("direct-clone");
     const points: string[] = [];
     let throwAt: string | null = null;
-    const store = new SqliteConversationStore({
+    const store = openEmptyTestStore({
       path,
       faultInjection(point) {
         points.push(point);
@@ -384,7 +385,7 @@ describe("SQLite transaction fault boundaries", () => {
 
   test("appends and pops sidebar history without rewriting older rows", () => {
     const { path } = pathFor("targeted-sidebar-history");
-    const store = new SqliteConversationStore({ path });
+    const store = openEmptyTestStore({ path });
     store.pushUndoEntry({ type: "conversation_renamed", convId: "one", title: "before one" });
     store.pushUndoEntry({ type: "conversation_renamed", convId: "two", title: "before two" });
     store.pushRedoEntry({ type: "conversation_marked", convId: "redo", marked: false });
@@ -491,7 +492,7 @@ describe("SQLite transaction fault boundaries", () => {
   test("metadata saves leave message rows untouched and append changes only the suffix", () => {
     const { path } = pathFor("targeted-save");
     const points: string[] = [];
-    const store = new SqliteConversationStore({ path, faultInjection(point) { points.push(point); } });
+    const store = openEmptyTestStore({ path, faultInjection(point) { points.push(point); } });
     const conv = savedFixture(store, "targeted-save");
     const before = store.db.query<Record<string, unknown>, [string]>(`
       SELECT sequence, content_json, metadata_json, provider_data_json,
@@ -527,7 +528,7 @@ describe("SQLite transaction fault boundaries", () => {
 
   test("removing a message right before a prompt or a compaction divider removes it from stored pages", () => {
     const { path } = pathFor("moved-display-boundary");
-    const store = new SqliteConversationStore({ path });
+    const store = openEmptyTestStore({ path });
     const conv = createConversation("moved-boundary", "openai", "gpt-5.6-sol", 0, "Moved boundary");
     const divider = (startedAt: number): StoredMessage => ({ role: "system", content: `compacted ${startedAt}`, metadata: {
       startedAt, endedAt: startedAt, model: conv.model, tokens: 0, kind: CONTEXT_COMPACTION_FINISHED_KIND,
@@ -558,7 +559,7 @@ describe("SQLite transaction fault boundaries", () => {
 
   test("unwind preserves prefix rows and deletes only the canonical suffix", () => {
     const { path } = pathFor("targeted-unwind");
-    const store = new SqliteConversationStore({ path });
+    const store = openEmptyTestStore({ path });
     const conv = createConversation("targeted-unwind", "openai", "gpt-5.6-sol", 0, "targeted");
     conv.messages.push(
       { role: "user", content: "keep", metadata: null },
@@ -657,7 +658,7 @@ describe("SQLite transaction fault boundaries", () => {
 
   test("unwind folds pending retained context attribution into the same transaction", () => {
     const { path } = pathFor("unwind-context-attribution");
-    const store = new SqliteConversationStore({ path });
+    const store = openEmptyTestStore({ path });
     const conv = createConversation("unwind-context-attribution", "openai", "gpt-5.6-sol", 0, "attribution");
     conv.messages.push(
       { role: "user", content: "keep", metadata: null },
@@ -707,7 +708,7 @@ describe("SQLite transaction fault boundaries", () => {
     for (const faultPoint of ["save.after-conversation", "save.after-messages", "save.after-display", "save.before-commit"]) {
       const { path } = pathFor(faultPoint.replaceAll(".", "-"));
       let armed = false;
-      let store = new SqliteConversationStore({ path, faultInjection(point) {
+      let store = openEmptyTestStore({ path, faultInjection(point) {
         if (armed && point === faultPoint) throw new Error(`injected ${faultPoint}`);
       } });
       const conv = savedFixture(store, `fault-${faultPoint}`);
@@ -732,7 +733,7 @@ describe("SQLite transaction fault boundaries", () => {
     for (const faultPoint of ["unwind.after-conversation", "unwind.after-messages", "unwind.before-commit"]) {
       const { path } = pathFor(faultPoint.replaceAll(".", "-"));
       let armed = false;
-      let store = new SqliteConversationStore({ path, faultInjection(point) {
+      let store = openEmptyTestStore({ path, faultInjection(point) {
         if (armed && point === faultPoint) throw new Error(`injected ${faultPoint}`);
       } });
       const conv = savedFixture(store, `fault-${faultPoint}`);
@@ -762,7 +763,7 @@ describe("SQLite transaction fault boundaries", () => {
     for (const faultPoint of ["delete.after-conversations", "delete.before-commit"]) {
       const { path } = pathFor(faultPoint.replaceAll(".", "-"));
       let armed = false;
-      let store = new SqliteConversationStore({ path, faultInjection(point) {
+      let store = openEmptyTestStore({ path, faultInjection(point) {
         if (armed && point === faultPoint) throw new Error(`injected ${faultPoint}`);
       } });
       const conv = savedFixture(store, `fault-${faultPoint}`);
@@ -790,7 +791,7 @@ describe("SQLite transaction fault boundaries", () => {
 
   test("rolls back conversation, message, and display writes together", () => {
     const { path } = pathFor("save-fault");
-    let store = new SqliteConversationStore({ path });
+    let store = openEmptyTestStore({ path });
     savedFixture(store, "save-fault");
     store.close();
 
@@ -813,7 +814,7 @@ describe("SQLite transaction fault boundaries", () => {
 
   test("rolls back delete and undo-stack mutation together", () => {
     const { path } = pathFor("delete-fault");
-    let store = new SqliteConversationStore({ path });
+    let store = openEmptyTestStore({ path });
     savedFixture(store, "delete-fault");
     store.close();
 
@@ -828,7 +829,7 @@ describe("SQLite transaction fault boundaries", () => {
 
   test("rolls back unwind, receipt, and queue tombstone deletion together", () => {
     const { path } = pathFor("unwind-fault");
-    let store = new SqliteConversationStore({ path });
+    let store = openEmptyTestStore({ path });
     const base = savedFixture(store, "unwind-fault");
     base.messages.push({ role: "user", content: "remove", metadata: null });
     store.save(base);
@@ -856,7 +857,7 @@ describe("SQLite transaction fault boundaries", () => {
 describe("SQLite maintenance", () => {
   test("round-trips conversation and folder mute state", () => {
     const { path } = pathFor("muting");
-    const store = new SqliteConversationStore({ path });
+    const store = openEmptyTestStore({ path });
     const conv = createConversation("muting", "openai", "gpt-5.6-sol");
     conv.muted = true;
     store.save(conv);
@@ -876,7 +877,7 @@ describe("SQLite maintenance", () => {
 
   test("retains opaque legacy tool metadata through saves and exports", () => {
     const { path } = pathFor("tool-policy");
-    const store = new SqliteConversationStore({ path });
+    const store = openEmptyTestStore({ path });
     const conv = createConversation("tool-policy", "openai", "gpt-5.6-sol");
     conv.toolPolicy = {
       internal: ["read", "write"],
@@ -962,7 +963,7 @@ describe("SQLite maintenance", () => {
 
   test("separates and reconstructs large tool/image payloads without orphans", () => {
     const { path } = pathFor("blobs");
-    const store = new SqliteConversationStore({ path });
+    const store = openEmptyTestStore({ path });
     const conv = createConversation("blobs", "openai", "gpt-5.6-sol", 0, "blobs");
     const content: StoredMessage["content"] = [
       { type: "text", text: "payloads" },
@@ -994,7 +995,7 @@ describe("SQLite maintenance", () => {
 
   test("re-homes copy-on-write clone blobs when owners are rewritten or deleted", () => {
     const { path } = pathFor("clone-blob-cow");
-    const store = new SqliteConversationStore({ path });
+    const store = openEmptyTestStore({ path });
     const source = createConversation("clone-blob-source", "openai", "gpt-5.6-sol", 0, "source");
     source.messages.push(
       { role: "user", content: "run it", metadata: null },
@@ -1070,7 +1071,7 @@ describe("SQLite maintenance", () => {
 
   test("loads only selected tool-result payloads", () => {
     const { path } = pathFor("selected-tool-outputs");
-    const store = new SqliteConversationStore({ path });
+    const store = openEmptyTestStore({ path });
     const conv = createConversation("selected-tool-outputs", "openai", "gpt-5.6-sol", 0, "Selected outputs");
     conv.messages.push({
       role: "user",
@@ -1095,7 +1096,7 @@ describe("SQLite maintenance", () => {
 
   test("round-trips stored messages from the retired realtime-call feature", () => {
     const { path } = pathFor("legacy-call-messages");
-    let store = new SqliteConversationStore({ path });
+    let store = openEmptyTestStore({ path });
     const conv = createConversation("legacy-call-messages", "openai", "gpt-5.6-sol", 0, "Legacy call");
     // Old rows carry metadata fields the current schema no longer names.
     const legacy = (metadata: Record<string, unknown>) => metadata as unknown as MessageMetadata;
@@ -1133,7 +1134,7 @@ describe("SQLite maintenance", () => {
 
   test("counts replay-history ordinals from an index, not message bodies", () => {
     const { path } = pathFor("replay-index");
-    const store = new SqliteConversationStore({ path });
+    const store = openEmptyTestStore({ path });
     for (const sql of [
       "SELECT COUNT(*) AS n FROM messages WHERE conversation_id=? AND is_replay_history=1 AND sequence<?",
       "SELECT sequence FROM messages WHERE conversation_id=? AND is_replay_history=1 ORDER BY sequence LIMIT 1 OFFSET ?",
@@ -1147,7 +1148,7 @@ describe("SQLite maintenance", () => {
 
   test("reindexes title search only when the title changes", () => {
     const { path } = pathFor("title-fts");
-    const store = new SqliteConversationStore({ path });
+    const store = openEmptyTestStore({ path });
     const conv = savedFixture(store, "title-fts");
     savedFixture(store, "title-fts-later"); // a reinsert can no longer reuse the max rowid
     const ftsRowid = () => store.db.query<{ rowid: number }, [string]>(
@@ -1206,7 +1207,7 @@ describe("SQLite maintenance", () => {
 
   test("uses indexes for scale-critical summary and page queries", () => {
     const { path } = pathFor("query-plan");
-    const store = new SqliteConversationStore({ path });
+    const store = openEmptyTestStore({ path });
     savedFixture(store, "query-plan");
     const summaryPlan = store.explain("SELECT id FROM conversations WHERE deleted_at IS NULL ORDER BY updated_at DESC, id");
     const pagePlan = store.explain("SELECT sequence FROM messages WHERE conversation_id='query-plan' AND is_real_user=1 ORDER BY sequence");

@@ -6,7 +6,8 @@ import { integritySha } from "./checkpoint-tail-integrity";
 import { createConversation } from "./messages";
 import type { DisplayEntry } from "./display";
 import { pageDisplayHistory } from "./history-pagination";
-import { SqliteConversationStore } from "./sqlite-conversation-store";
+import type { SqliteConversationStore } from "./sqlite-conversation-store";
+import { openEmptyTestStore } from "./sqlite-store-test-helper";
 
 let root: string;
 let store: SqliteConversationStore;
@@ -18,7 +19,7 @@ afterEach(() => {
 
 function fixture() {
   root = mkdtempSync(join(tmpdir(), "exocortex-page-seek-"));
-  store = new SqliteConversationStore({ path: join(root, "store.sqlite3") });
+  store = openEmptyTestStore({ path: join(root, "store.sqlite3") });
   const conv = createConversation("page-seek", "openai", "gpt-5.6-sol");
   conv.messages.push({ role: "system_instructions", content: "Pinned instructions", metadata: null });
   for (let i = 0; i < 30; i++) {
@@ -179,7 +180,7 @@ test("empty and assistant-only conversations have no user ordinal", () => {
 
 test("budgeted pages cut one long agent turn between tool rounds and match in-memory paging", () => {
   root = mkdtempSync(join(tmpdir(), "exocortex-page-rounds-"));
-  store = new SqliteConversationStore({ path: join(root, "store.sqlite3") });
+  store = openEmptyTestStore({ path: join(root, "store.sqlite3") });
   const conv = createConversation("page-rounds", "anthropic", "claude-opus-5-5");
   conv.messages.push({ role: "user", content: "Short warm-up", metadata: null });
   conv.messages.push({ role: "assistant", content: "Ready.", metadata: null });
@@ -236,7 +237,7 @@ test("budgeted pages cut one long agent turn between tool rounds and match in-me
 
 test("a viewport-sized stored opening fills two screens past a large recent screenshot", () => {
   root = mkdtempSync(join(tmpdir(), "exocortex-page-viewport-"));
-  store = new SqliteConversationStore({ path: join(root, "store.sqlite3") });
+  store = openEmptyTestStore({ path: join(root, "store.sqlite3") });
   const conv = createConversation("page-viewport", "anthropic", "claude-opus-5-5");
   for (let i = 0; i < 60; i++) {
     conv.messages.push(
@@ -265,7 +266,7 @@ test("a viewport-sized stored opening fills two screens past a large recent scre
 
 test("folded pages elide the stored projection, and its entries are read back by absolute index", () => {
   root = mkdtempSync(join(tmpdir(), "exocortex-page-elide-"));
-  store = new SqliteConversationStore({ path: join(root, "store.sqlite3") });
+  store = openEmptyTestStore({ path: join(root, "store.sqlite3") });
   const conv = createConversation("page-elide", "openai", "gpt-5.6-sol");
   conv.messages.push({ role: "system_instructions", content: "Pinned instructions", metadata: null });
   conv.messages.push({ role: "user", content: "Do the big job.", metadata: null });
