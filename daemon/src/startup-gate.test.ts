@@ -46,3 +46,14 @@ test("a queue entry waiting behind a startup prompt keeps later edits, moves and
   gate.open();
   expect(gate.hold(terminal, cancel)).toBeNull();
 });
+
+test("only a close behind a retained session's follow-up waits for it during startup", () => {
+  const gate = new StartupGate();
+  const pending = gate.hold(terminal, command("btw_followup", "retained"));
+  expect(pending).not.toBeNull();
+  expect(gate.hold(terminal, command("btw_close", "retained"))).toBe(pending);
+  expect(gate.hold(terminal, command("btw_query", "other"))).toBe(pending);
+  expect(gate.hold(terminal, command("btw_close", "other"))).toBeNull();
+  gate.open();
+  expect(gate.hold(terminal, command("btw_close", "retained"))).toBeNull();
+});

@@ -33,6 +33,7 @@ export class StartupGate {
   private readonly recovery = Promise.withResolvers<void>();
   private readonly release = Promise.withResolvers<void>();
   private readonly waiting = new Set<string>();
+  private readonly waitingFollowups = new Set<string>();
   private readonly waitingEntries = new Set<string>();
 
   /** What to wait for before running `cmd`; null when it need not wait. */
@@ -40,6 +41,11 @@ export class StartupGate {
     if (this.recovered) return null;
     if (isAppCommand(client, cmd)) return APP_PASSES.has(cmd.type) ? null : this.recovery.promise;
     const convId = "convId" in cmd && typeof cmd.convId === "string" ? cmd.convId : null;
+    // A targeted close can cancel a not-yet-started session. Once a
+    // follow-up is waiting, compare the close against the question it
+    // targets after the panel has caught up.
+    if (cmd.type === "btw_followup") this.waitingFollowups.add(cmd.convId);
+    if (cmd.type === "btw_close" && this.waitingFollowups.has(cmd.convId)) return this.release.promise;
     // Queue edits, moves and cancellations can name just the entry. Until its
     // enqueue passes this gate, the handler cannot see it even as arriving.
     const queueId = "queueId" in cmd && typeof cmd.queueId === "string" ? cmd.queueId.trim() : "";
@@ -58,6 +64,7 @@ export class StartupGate {
   open(): void {
     this.recovered = true;
     this.waiting.clear();
+    this.waitingFollowups.clear();
     this.waitingEntries.clear();
     this.recovery.resolve();
     this.release.resolve();

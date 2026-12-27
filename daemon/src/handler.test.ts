@@ -3325,13 +3325,13 @@ describe("handler subagent completion delivery", () => {
   });
 });
 
-describe("aside shutdown", () => {
+describe("aside lifecycle", () => {
   afterEach(cleanupIds);
   const client = { subscriptions: new Set<string>() } as ConnectedClient;
   function setup(booting = false) {
-    const sent: unknown[] = [];
+    const sent: import("./protocol").Event[] = [];
     const handle = createHandler({
-      sendTo: (_client: unknown, event: unknown) => sent.push(event),
+      sendTo: (_client: unknown, event: import("./protocol").Event) => sent.push(event),
       broadcast() {}, sendToSubscribers() {}, hasSubscribers: () => false,
     } as never, { holdQueueDeliveryUntilReady: booting });
     return { handle, sent };
@@ -3351,6 +3351,27 @@ describe("aside shutdown", () => {
       notifyConversationRemoved(convId);
       expect(loadConversationBtwState().btws.get(next)?.query).toBe("new");
     } finally { saveConversationBtwState(previous); }
+  });
+
+  test("a close targeting a follow-up cannot overtake it during startup", async () => {
+    const previous = loadConversationBtwState();
+    const convId = mkId("pending-aside");
+    create(convId, "deepseek", "deepseek-v4-pro");
+    const panel = { sessionId: "aside", query: "old", provider: "deepseek" as const, model: "deepseek-v4-pro" as const,
+      startedAt: 10, endedAt: 20, phase: "complete" as const, text: "answer", status: "Complete" };
+    saveConversationBtwState({ btws: new Map([[convId, panel]]), seenSessionIds: new Map([[convId, new Set(["aside"])]]) });
+    const { handle, sent } = setup(true);
+    try {
+      // Empty input is a local usage error and updates the panel without a provider.
+      const pending = handle(client, { type: "btw_followup", reqId: "follow", convId, sessionId: "aside", turnId: "next",
+        expectedTurnId: "aside", query: "", startedAt: 100 });
+      const close = handle(client, { type: "btw_close", reqId: "close", convId, sessionId: "aside", expectedTurnId: "next" });
+      handle.startQueueDelivery();
+      await Promise.all([pending, close]);
+      expect(loadConversationBtwState().btws.has(convId)).toBe(false);
+      expect(sent.filter(e => e.type === "btw_mutation_settled").map(e => [e.reqId, e.refusal]))
+        .toEqual([["follow", undefined], ["close", undefined]]);
+    } finally { await handle.stop(); saveConversationBtwState(previous); }
   });
 
   for (const booting of [true, false]) test(`a question waiting on ${booting ? "recovery" : "history"} stays replayable at shutdown`, async () => {
