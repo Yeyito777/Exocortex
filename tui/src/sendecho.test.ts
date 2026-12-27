@@ -60,6 +60,43 @@ function conversationLoaded(entries: DisplayEntry[]): Event {
 const userTexts = (state: RenderState) => state.messages.filter(message => message.role === "user").map(message => (message as UserMessage).text);
 
 describe("optimistic direct sends", () => {
+  test("separate offline messages sharing a tick all leave after reconnect", () => {
+    const state = openState();
+    const first: UserMessage = { role: "user", text: "one", metadata: createMessageMetadata(1000, MODEL) };
+    const second: UserMessage = { ...first, text: "two" };
+    const third: UserMessage = { ...first, text: "three" };
+    holdOfflineSend(state, CONV, first);
+    holdOfflineSend(state, CONV, second);
+    holdOfflineSend(state, "other", third);
+    const sent: unknown[] = [];
+    flushOfflineSends(state, (convId, text, at) => { sent.push([convId, text, at]); }, 2000);
+    expect(sent).toEqual([[CONV, "one", 2000], [CONV, "two", 2001], ["other", "three", 2002]]);
+  });
+
+  test.each([false, true])("answers for two same-time sends settle their own text, first ack = %s", ackFirst => {
+    const state = openState(), daemon = fakeDaemon();
+    const client = new DaemonClient(event => handleEvent(event, state, daemon));
+    const wire = client as any;
+    const requests: string[] = [];
+    wire.socket = { write(line: string) { requests.push(JSON.parse(line).reqId); } };
+    wire._connected = true;
+    const receive = (frame: object) => wire.onData(JSON.stringify(frame) + "\n");
+    receive({ type: "pong", directSendIds: true });
+    for (const text of ["first", "second"]) {
+      const echo: UserMessage = { role: "user", text, metadata: createMessageMetadata(1000, MODEL) };
+      state.messages.push(echo);
+      const id = client.sendMessage(CONV, text, 1000);
+      trackDirectSend(state, CONV, echo, id);
+    }
+    const ack = () => receive({ type: "ack", convId: CONV, reqId: requests[1] });
+    if (ackFirst) ack();
+    receive({ type: "error", convId: CONV, reqId: requests[0], message: "Already streaming" });
+    expect(daemon.queued.map(c => c.text)).toEqual(["first"]);
+    if (!ackFirst) ack();
+    expect(userTexts(state)).toEqual(["second"]);
+    expect(state.unconfirmedSends).toEqual([]);
+  });
+
   test("a refusal after switching chats returns the send only to its own empty prompt", () => {
     const state = openState();
     const daemon = fakeDaemon();
@@ -123,7 +160,7 @@ describe("optimistic direct sends", () => {
     expect(state.unconfirmedSends).toHaveLength(1);
     handleEvent(historyUpdated([{ type: "user", text: "phone", metadata: { ...createMessageMetadata(1000, MODEL), messageId: "phone" } }]), state, daemon);
     expect(userTexts(state)).toEqual(["phone", "terminal"]);
-    handleEvent({ type: "error", convId: CONV, reqId: turnRequestId(1000, 1), message: "Already streaming" }, state, daemon);
+    handleEvent({ type: "error", convId: CONV, reqId: turnRequestId(1000, 1, "terminal-id"), message: "Already streaming" }, state, daemon);
     expect(daemon.queued.map(q => q.text)).toEqual(["terminal"]);
     expect(userTexts(state)).toEqual(["phone"]);
   });

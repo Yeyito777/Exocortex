@@ -768,7 +768,7 @@ export class DaemonClient {
 
   sendMessage(convId: string, text: string, startedAt: number, images?: ImageAttachment[], replyTo?: string): string | undefined {
     const directSendId = this.socket && this.directSendPeers.has(this.socket) ? crypto.randomUUID() : undefined;
-    this.send({ type: "send_message", ...(directSendId ? { directSendId } : {}), reqId: turnRequestId(startedAt, ++this.nextReqId), convId, text, startedAt, images: images?.length ? images : undefined, ...(replyTo ? { replyTo } : {}), acceptAck: true });
+    this.send({ type: "send_message", ...(directSendId ? { directSendId } : {}), reqId: turnRequestId(startedAt, ++this.nextReqId, directSendId), convId, text, startedAt, images: images?.length ? images : undefined, ...(replyTo ? { replyTo } : {}), acceptAck: true });
     return directSendId;
   }
 

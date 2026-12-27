@@ -194,7 +194,7 @@ export function handleEvent(
       if (rejectedQueueEntry === "chat") break;
       failBtwRequest(state, event.reqId, event.message);
       // A rejected send never stays on screen looking sent.
-      const rejectedSend = settleRejectedDirectSend(state, daemon, event.reqId, event.message);
+      const rejectedSend = settleRejectedDirectSend(state, daemon, event.reqId, event.message, event.convId);
       // Sent from the chat: its bubble stays where he sent it, marked not delivered.
       if (rejectedSend === "queued" || rejectedSend === "chat") break;
       if (rejectedSend === "restored") {

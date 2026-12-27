@@ -27,7 +27,7 @@ import type { Command } from "./protocol";
 import { createPendingAI } from "./messages";
 import type { RenderState } from "./state";
 import { chatViewActive, clearPendingAI } from "./state";
-import { turnRequestStartedAt } from "./request-ids";
+import { turnRequestDirectSendId, turnRequestStartedAt } from "./request-ids";
 import { markScrollIntent } from "./smoothscroll";
 
 export interface UnconfirmedSend {
@@ -64,7 +64,7 @@ export function noteOwnerSend(state: RenderState, convId: string | null): void {
 export function trackDirectSend(state: RenderState, convId: string, message: UserMessage, directSendId?: string): void {
   const startedAt = message.metadata?.startedAt;
   if (typeof startedAt !== "number") return;
-  state.unconfirmedSends = state.unconfirmedSends.filter(send => send.startedAt !== startedAt);
+  state.unconfirmedSends = state.unconfirmedSends.filter(send => send.message !== message);
   if (directSendId && message.metadata) message.metadata.directSendId = directSendId;
   state.unconfirmedSends.push({ convId, startedAt, message, sentAt: Date.now() });
 }
@@ -73,7 +73,7 @@ export function trackDirectSend(state: RenderState, convId: string, message: Use
 export function holdOfflineSend(state: RenderState, convId: string, message: UserMessage, now = Date.now()): void {
   const startedAt = message.metadata?.startedAt;
   if (typeof startedAt !== "number") return;
-  state.unconfirmedSends = state.unconfirmedSends.filter(send => send.startedAt !== startedAt);
+  state.unconfirmedSends = state.unconfirmedSends.filter(send => send.message !== message);
   state.unconfirmedSends.push({ convId, startedAt, message, sentAt: now, offline: true });
 }
 
@@ -93,8 +93,11 @@ export function flushOfflineSends(
   now = Date.now(),
 ): number {
   const held = state.unconfirmedSends.filter(send => send.offline === true);
-  held.forEach((send, index) => {
-    const startedAt = now + index;
+  const used = new Set(state.unconfirmedSends.filter(send => !send.offline).map(send => send.startedAt));
+  let next = now;
+  for (const send of held) {
+    while (used.has(next)) next++;
+    const startedAt = next++;
     send.startedAt = startedAt;
     send.sentAt = now;
     delete send.offline;
@@ -105,7 +108,7 @@ export function flushOfflineSends(
     }
     const id = sendMessage(send.convId, send.message.text, startedAt, send.message.images, send.message.metadata?.replyTo?.id);
     if (id) send.message.metadata.directSendId = id;
-  });
+  }
   return held.length;
 }
 
@@ -113,7 +116,7 @@ export function flushOfflineSends(
 export function confirmDirectSendRequest(state: RenderState, convId: string | undefined, reqId: string | undefined): void {
   const startedAt = turnRequestStartedAt(reqId);
   if (convId && startedAt !== null) {
-    state.unconfirmedSends = state.unconfirmedSends.filter(send => !(send.convId === convId && send.startedAt === startedAt));
+    confirmDirectSend(state, convId, startedAt, turnRequestDirectSendId(reqId));
   }
 }
 
@@ -146,7 +149,8 @@ export function keepUnconfirmedSendsLast(state: RenderState, convId: string): vo
 export function noteResentDirectSends(state: RenderState, commands: readonly Command[], now = Date.now()): void {
   for (const command of commands) {
     if (command.type !== "send_message") continue;
-    const send = state.unconfirmedSends.find(candidate => candidate.convId === command.convId && candidate.startedAt === command.startedAt);
+    const send = state.unconfirmedSends.find(candidate => !candidate.offline && candidate.convId === command.convId
+      && candidate.startedAt === command.startedAt && candidate.message.metadata?.directSendId === command.directSendId);
     if (send) send.sentAt = now;
   }
 }
@@ -213,16 +217,22 @@ export function restoreUnconfirmedSends(
  * The daemon rejected a direct send. Its echo and the pending response it
  * created are withdrawn; returns the send, or null when `reqId` names none.
  */
-export function takeRejectedDirectSend(state: RenderState, reqId: string | undefined): UnconfirmedSend | null {
+export function takeRejectedDirectSend(state: RenderState, reqId: string | undefined, convId?: string): UnconfirmedSend | null {
   const startedAt = turnRequestStartedAt(reqId);
   if (startedAt === null) return null;
-  const send = state.unconfirmedSends.find(candidate => candidate.startedAt === startedAt);
+  const directSendId = turnRequestDirectSendId(reqId);
+  const send = state.unconfirmedSends.find(candidate => !candidate.offline && (!convId || candidate.convId === convId)
+    && candidate.startedAt === startedAt && candidate.message.metadata?.directSendId === directSendId);
   if (!send) return null;
   state.unconfirmedSends = state.unconfirmedSends.filter(candidate => candidate !== send);
   const index = state.messages.indexOf(send.message);
   if (index !== -1) state.messages.splice(index, 1);
   // A turn the daemon started meanwhile may have taken over pendingAI.
-  if (send.convId === state.convId && state.pendingAI?.metadata?.startedAt === startedAt && !state.pendingAI.metadata.streamTurnId && state.pendingAI.blocks.length === 0) clearPendingAI(state);
+  if (send.convId === state.convId && state.pendingAI?.metadata?.startedAt === startedAt
+      && !state.pendingAI.metadata.streamTurnId && state.pendingAI.blocks.length === 0
+      && !state.unconfirmedSends.some(other => other.convId === send.convId && other.startedAt === startedAt && !other.offline)) {
+    clearPendingAI(state);
+  }
   return send;
 }
 
@@ -240,8 +250,9 @@ export function settleRejectedDirectSend(
   daemon: QueueRejectedSendActions,
   reqId: string | undefined,
   message: string,
+  convId?: string,
 ): "queued" | "restored" | "chat" | null {
-  const send = takeRejectedDirectSend(state, reqId);
+  const send = takeRejectedDirectSend(state, reqId, convId);
   if (!send) return null;
   const { text, images } = send.message;
   if (message === ALREADY_STREAMING && daemon.queueMessage) {

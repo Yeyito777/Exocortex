@@ -10,8 +10,13 @@ const QUEUE_PREFIX = "queue_message:";
 const UNQUEUE_PREFIX = "unqueue_message:";
 
 /** Turn-starting commands (send/new/replay/compact) carry their pendingAI start time. */
-export function turnRequestId(startedAt: number, sequence: number): string {
-  return `${TURN_PREFIX}${startedAt}_${sequence}`;
+export function turnRequestId(startedAt: number, sequence: number, directSendId?: string): string {
+  return `${TURN_PREFIX}${startedAt}_${sequence}${directSendId ? "_" + directSendId : ""}`;
+}
+
+/** Modern send receipts distinguish two local prompts made in the same millisecond. */
+export function turnRequestDirectSendId(reqId: string | undefined): string | undefined {
+  return reqId?.startsWith(TURN_PREFIX) ? reqId.split("_")[3] : undefined;
 }
 
 /** The pendingAI start time a turn-starting command was issued for, if `reqId` is one. */
