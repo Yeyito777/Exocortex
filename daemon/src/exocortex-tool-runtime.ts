@@ -295,7 +295,8 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
       // other edited notice, neither discard the edit nor forward it.
       for (const record of ready) {
         if (record.childConvId !== id || record.parentConvId !== from) continue;
-        if (hasEditedSubagentNotice(from, record.id, record.text) && !convStore.isSubagentNotificationInFlight(from, record.id)) {
+        if ((record.textFromQueue || hasEditedSubagentNotice(from, record.id, record.text)) && !convStore.isSubagentNotificationInFlight(from, record.id)) {
+          if (record.textFromQueue) throw new Error(`Cannot reparent ${id}. The original queued notice cannot be verified. Deliver or withdraw it in ${from} first.`);
           throw new Error(`Cannot reparent ${id}. Deliver or withdraw its edited queued notice in ${from} first.`);
         }
         // A failed acknowledgement may have left a receipt in the old

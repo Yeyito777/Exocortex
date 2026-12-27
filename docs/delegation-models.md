@@ -174,13 +174,14 @@ whole daemon at any depth. Finished subagents stop counting.
   in flight and a held notice report to the new parent, and a ready notice
   waiting in the old parent's queue moves to the new one (one already being
   delivered stays). If moving a queued notice would discard an edit to its
-  text, images or timing, the daemon refuses the whole move. Deliver or
-  withdraw that notice first. A child mid-turn gets an `exo_send` note from
-  the caller at its next tool boundary. Each moved child's next turn sees its
-  new parent in the Delegation section and a model-only `subagent_parent` turn
-  notice. The new parent, unless it is the caller, gets a note listing what
-  it adopted and where each stands; an old parent that is not the caller is
-  told its subagents moved.
+  text, images or timing, the daemon refuses the whole move. This also
+  applies if a crash left only the queued copy and the original text cannot
+  be verified. Deliver or withdraw that notice first. A child mid-turn gets
+  an `exo_send` note from the caller at its next tool boundary. Each moved
+  child's next turn sees its new parent in the Delegation section and a
+  model-only `subagent_parent` turn notice. The new parent, unless it is the
+  caller, gets a note listing what it adopted and where each stands. An old
+  parent other than the caller is told its subagents moved.
 - **Abort.** `exo abort` cascades: the target's running subagents at every
   depth are aborted first and listed as `aborted_subagents`. Automated input
   already queued for an aborted conversation (its parent's messages, its own

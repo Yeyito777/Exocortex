@@ -10,7 +10,7 @@
  * once, also when what it waited on ends without waking it, and across a
  * daemon restart.
  */
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { diskSettled } from "./disk-queue";
 import * as persistence from "./persistence";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
@@ -29,7 +29,7 @@ import { invalidateCredentialsCache } from "./auth";
 import { clearProviderAuth, saveProviderAuth } from "./store";
 import {
   acknowledgeSubagentNotification, getSubagentNotificationRuntime, listPendingSubagentNotifications, pendingSubagentNotificationsPath,
-  mayHaveBeenDelivered, notificationDeliveryFailed, markSubagentNotificationsReported, reloadPendingSubagentNotifications, resetPendingSubagentNotificationsForTest, resolveUncertainNotifications, settlePendingSubagentNotifications,
+  mayHaveBeenDelivered, notificationDeliveryFailed, markSubagentNotificationsReported, readSubagentProgress, reloadPendingSubagentNotifications, resetPendingSubagentNotificationsForTest, resolveUncertainNotifications, settlePendingSubagentNotifications,
 } from "./subagent-notifications";
 
 /** Like real orchestration, an accepted turn removes its queue entry and acknowledges the notice it carries. */
@@ -416,6 +416,79 @@ describe("quiet subagent notices", () => {
           runtime.releaseHeld!(child);
           runtime.releaseHeld!(child);
           expect(noticesTo(top)).toHaveLength(1);
+        }
+      } finally {
+        await handle.stop();
+      }
+    },
+  );
+
+  test.each(["queued", "delivered", "held queued", "held delivered", "moved queued", "moved delivered"])(
+    "startup honors a report written ahead of its notice file (%s)", async mode => {
+      const { top, child, grandchild, runtime, server, handle } = family();
+      const store = await import("./conversations");
+      const manager = mkId("new-parent");
+      create(manager, "openai", "gpt-5.4", manager);
+      for (const id of [top, manager]) setActiveJob(id, new AbortController(), Date.now());
+      const path = pendingSubagentNotificationsPath();
+      const moved = mode.startsWith("moved"), held = mode.startsWith("held"), delivered = mode.endsWith("delivered");
+      const parent = moved ? manager : top;
+      try {
+        if (held) setSubagentActive(child, grandchild, true, { title: "lane", startedAt: 2 });
+        if (held || moved) runtime.complete(child, text("Report."));
+        await diskSettled(path);
+        const previous = readFileSync(path);
+        if (held) {
+          setSubagentActive(child, grandchild, false);
+          runtime.releaseHeld!();
+        } else if (moved) {
+          setSubagentPolicy(child, { parentConversationId: manager, allowEdits: true, parentSystemInstructions: "", depth: 1, reparented: true });
+          runtime.retarget!(child, top, manager, 1);
+        } else runtime.complete(child, { ...text("Stopped."), ok: false, aborted: true });
+        if (mode === "queued") {
+          await handle({} as never, { type: "update_queued_message", queueId: getQueuedMessages(parent)[0].id, text: "Owner edit.", timing: "next-turn" });
+        }
+        const [entry] = getQueuedMessages(parent);
+        const id = entry.subagentNotificationId!;
+        if (delivered) {
+          appendMessages(parent, [createStoredUserMessage(entry.text, "gpt-5.4", Date.now(), undefined, {
+            queueEntryId: entry.id, subagentNotificationId: id,
+          })]);
+          removeQueuedMessageById(entry.id);
+          acknowledgeSubagentNotification(id);
+        }
+        store.flushAll();
+        await queuedChangesStored();
+        await diskSettled(path);
+        // The database committed, but the daemon exited before the notice
+        // file was replaced. The new process sees its previous contents.
+        writeFileSync(path, previous);
+        resetConversationActivityForTest();
+        reloadPendingSubagentNotifications();
+        loadQueuedMessagesFromDisk();
+        await store.dropDeliveredQueueEntries();
+        const progress = await readSubagentProgress();
+        expect(recoverInterruptedStreams(server as never, [], progress)).toEqual([]);
+        runtime.releaseHeld!();
+        runtime.deliverReady();
+        await queuedChangesStored();
+        const queued = [...getQueuedMessages(top), ...getQueuedMessages(manager)].filter(item => item.subagentNotificationId === id);
+        expect(queued).toEqual(delivered ? [] : [entry]);
+        const pending = listPendingSubagentNotifications({ childConvId: child });
+        expect(pending).toMatchObject(delivered ? [] : [{ id, parentConvId: parent, state: "ready", text: entry.text }]);
+        expect(getConversationActivityCounts(parent).subagentCount).toBe(0);
+        if (mode === "queued") {
+          // A second boot still cannot tell the edit from the original.
+          await diskSettled(path);
+          reloadPendingSubagentNotifications();
+          await readSubagentProgress();
+          const exo = getExocortexToolRuntime(server as never)!;
+          const move = await exo.execute({ reparent: { conversations: [child], parent: manager } }, top);
+          expect(move.isError).toBe(true);
+          expect(JSON.parse(move.output).error).toContain("original queued notice");
+          expect(JSON.parse(move.output).error).toContain(`Deliver or withdraw it in ${top} first.`);
+          expect(getQueuedMessages(parent)).toEqual([entry]);
+          expect(getQueuedMessages(manager)).toEqual([]);
         }
       } finally {
         await handle.stop();

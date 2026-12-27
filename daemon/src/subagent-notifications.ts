@@ -63,6 +63,8 @@ export interface PendingSubagentNotification {
   state: "running" | "held" | "ready";
   /** Complete model-visible parent prompt. Present when state is held or ready. */
   text?: string;
+  /** Only the queued copy survived. Without its original text we cannot rule out an edit. */
+  textFromQueue?: true;
   createdAt: number;
   updatedAt: number;
 }
@@ -127,7 +129,7 @@ const notifications = new Map<string, PendingSubagentNotification>();
 const runtimeByServer = new WeakMap<object, SubagentNotificationRuntime>();
 let loaded = false;
 /**
- * Ready records that may have been delivered already: those on disk when the
+ * Records that may have been delivered already: those on disk when the
  * daemon started (the last one can have stopped between the delivery and
  * forgetting the record), and those whose delivery failed, maybe after the
  * prompt was stored. Only a lookup of this failure may resolve it. A retry
@@ -179,6 +181,7 @@ function normalizeRecord(raw: unknown): PendingSubagentNotification | null {
     ...(record.contract === 2 && record.reported === true ? { reported: true } : {}),
     state: record.state,
     ...(record.state !== "running" ? { text: record.text! } : {}),
+    ...(record.state === "ready" && record.textFromQueue === true ? { textFromQueue: true as const } : {}),
     createdAt: Number(record.createdAt),
     updatedAt: Number(record.updatedAt),
   };
@@ -201,7 +204,9 @@ export function reloadPendingSubagentNotifications(): PendingSubagentNotificatio
       const record = normalizeRecord(raw);
       if (!record) continue;
       notifications.set(record.id, record);
-      if (record.state === "ready") uncertain.set(record.id, Symbol());
+      // The database can already hold the result of a running or held task
+      // before its corresponding file replacement reaches disk.
+      uncertain.set(record.id, Symbol());
     }
   } catch (err) {
     log("error", `subagent notifications: cannot read ${path}: ${err instanceof Error ? err.message : String(err)}`);
@@ -719,8 +724,29 @@ function outcomeOf(text: string[] | null): SubagentNotificationOutcome | null {
 /** How far each running subagent's task had come when the daemon stopped, by notification ID. */
 export type SubagentProgress = ReadonlyMap<string, { started: boolean; outcome: SubagentNotificationOutcome | null }>;
 
+/** A matching queued notice proves that a formerly running or held turn
+ * has already reported. Its queue also records the recipient after a move. */
+function restoreQueuedNotices(): void {
+  if (!uncertain.size) return;
+  let changed = false;
+  for (const entry of convStore.listInternalQueuedMessages()) {
+    const id = entry.subagentNotificationId;
+    if (!id || !uncertain.has(id)) continue;
+    const record = notifications.get(id);
+    if (!record || (record.state === "ready" && entry.convId === record.parentConvId)) continue;
+    notifications.set(id, {
+      ...record, state: "ready", parentConvId: entry.convId, updatedAt: Date.now(),
+      ...(record.text === undefined ? { text: entry.text, textFromQueue: true } : {}),
+    });
+    changed = true;
+  }
+  if (changed) save();
+}
+
 /** hasSubagentTaskStarted and completedSubagentOutcomeFromHistory of all running records, and what became of the ready ones, read in the loader's workers. */
 export async function readSubagentProgress(): Promise<SubagentProgress> {
+  ensureLoaded();
+  restoreQueuedNotices();
   const progress = new Map<string, { started: boolean; outcome: SubagentNotificationOutcome | null }>();
   const records = listPendingSubagentNotifications({ state: "running" }).values();
   // A failed receipt read leaves that notice uncertain. Delivery will retry
@@ -753,7 +779,14 @@ export async function resolveUncertainNotifications(ids: Iterable<string> = unce
   await Promise.all([...ids].map(async id => {
     const attempt = uncertain.get(id);
     const record = notifications.get(id);
-    const delivered = record && await convStore.askOffThread("hasMessageMetadata", record.parentConvId, { subagentNotificationId: id }, { since: record.childStartedAt });
+    if (!record) { uncertain.delete(id); return; }
+    const received = (parent: string) => convStore.askOffThread("hasMessageMetadata", parent, { subagentNotificationId: id }, { since: record.childStartedAt });
+    // A reparent and the new parent's receipt may both precede the file.
+    // A send already in flight can still have reached the former parent.
+    const policy = record.trackAsSubagent ? convStore.getPolicyMetadata(record.childConvId)?.subagentPolicy : null;
+    const movedTo = policy?.reparented && policy.parentConversationId;
+    const delivered = await received(record.parentConvId)
+      || (movedTo && movedTo !== record.parentConvId && await received(movedTo));
     if (uncertain.get(id) !== attempt) return;
     if (delivered) acknowledgeSubagentNotification(id);
     uncertain.delete(id);
