@@ -2053,6 +2053,22 @@ describe("sidebar Ctrl scrolling", () => {
     expect(press(0)).toEqual({ type: "load_conversation", convId: "conv-3" });
   });
 
+  test("the last sidebar row is reachable when its full viewport starts on the pinned divider", () => {
+    const state = setupSidebarScrollState();
+    // Six slots, so the only full view of the last five chats has
+    // the divider above them. Snapping back hides the final chat.
+    state.sidebar.conversations = Array.from({ length: 12 }, (_, i) =>
+      conversation(`conv-${i + 1}`, i + 1, { pinned: i < 7 }));
+    state.sidebar.scrollOffset = 7;
+    focusConversationById(state.sidebar, "conv-7");
+    handleFocusedKey({ type: "ctrl-e" }, state);
+    renderSidebar(state.sidebar, state.rows, true, state.convId);
+    expect(sidebarHitTest(state.rows, state.rows, state.sidebar)).toEqual({ type: "conversation", id: "conv-12" });
+    expect(state.sidebar.selectedId).toBe("conv-8");
+    handleFocusedKey({ type: "ctrl-y" }, state);
+    expect(state.sidebar.scrollOffset).toBe(7);
+  });
+
   test("Ctrl+Y uses chat-history sticky-cursor scrolling on the sidebar", () => {
     const state = setupSidebarScrollState();
     state.sidebar.scrollOffset = 1;

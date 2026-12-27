@@ -293,7 +293,9 @@ export function snapSidebarViewStartToEntry(
   // are different: when scrolling up into a section, keep that label visible;
   // when scrolling down, don't pull the viewport back and disturb the cursor's
   // screen position just to reveal a label above it.
-  if (direction > 0) return scan(1) ?? scan(-1) ?? clamped;
+  // At the bottom a delimiter may be the last possible viewport start.
+  // Snapping back there prevents the final item from ever scrolling in.
+  if (direction > 0) return scan(1) ?? clamped;
   if (direction < 0) return scan(-1) ?? scan(1) ?? clamped;
   return scan(1) ?? scan(-1) ?? clamped;
 }
