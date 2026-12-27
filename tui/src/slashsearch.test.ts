@@ -128,8 +128,13 @@ describe("slash shorthand resolution", () => {
     for (const completions of [commandCompletions, inlineSlashCompletions]) {
       expect(completions(state, "/queue sk   81").map(item => item.name)).toEqual(["Build task 81"]);
       expect(completions(state, "/queue JOB-24").map(item => item.name)).toEqual(["Build task 24"]);
+      expect(completions(state, "/que sk   81").map(item => item.name)).toEqual(["/queue Build task 81"]);
+      expect(completions(state, "/q JOB-24").map(item => item.name)).toEqual(["/queue Build task 24"]);
+      expect(completions(state, "/q ").some(item => item.name.startsWith("/queue "))).toBe(false);
     }
     expect(reads).toBe(0);
+    // A suffix ending at the root's space can still introduce every target.
+    expect(commandCompletions(state, "/ue ").filter(item => item.name.startsWith("/queue "))).toHaveLength(100);
   });
 
   test("resolved text runs as the full command or inline modifier", () => {

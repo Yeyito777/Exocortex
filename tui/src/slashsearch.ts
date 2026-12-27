@@ -295,19 +295,26 @@ function searchSlashCompletions(raw: string, roots: readonly CompletionItem[], a
   const space = raw.search(/\s/);
   if (space === 1) return [];
   const base = space < 0 ? raw : raw.slice(0, space);
-  if (space >= 0) {
-    const anchored = searchAnchoredArgs(raw, argsFor(base, raw.slice(space)));
+  const typedArgs = space < 0 ? "" : raw.slice(space);
+  if (typedArgs) {
+    const anchored = searchAnchoredArgs(raw, argsFor(base, typedArgs));
     if (anchored) return anchored.map(ranked => ranked.completion);
   }
 
   // An absolute path can be followed by an entire pasted paragraph. Only
   // split it into query words once its first word can actually match a root.
   const rootWord = base.slice(1).toLowerCase();
+  const hasArgWord = /\S/.test(typedArgs);
   const paths: CompletionItem[][] = [];
   for (const root of roots) {
-    if (!segmentForms(root, true)[0].includes(rootWord)) continue;
+    const form = segmentForms(root, true)[0];
+    if (!form.includes(rootWord)) continue;
     paths.push([root]);
-    if (space >= 0) paths.push(...completionPaths(argsFor(root.name), root.name, [root]));
+    // A lone trailing space can reach the next segment only at the
+    // root's end. Otherwise filter /queue targets by the same typed
+    // phrase as an exact root, even for a shorthand such as /que.
+    if (!typedArgs || (!hasArgWord && !form.endsWith(rootWord))) continue;
+    for (const path of completionPaths(argsFor(root.name, typedArgs), root.name, [root])) paths.push(path);
   }
   if (!paths.length) return [];
   const query = space < 0 ? { words: [rootWord], trailingSpace: false } : parseSlashQuery(raw.slice(1));
