@@ -169,6 +169,7 @@ test("a chat whose prompts have no record is short from the second load on", asy
   // The prompt can include an image. Checking a legacy record, then
   // loading the tail it identifies, should read its body just once.
   const parse = spyOn(JSON, "parse");
+  const queries = spyOn(store.db, "query");
   try {
     const read = store.readRuntimeWindow(conv.id, "local", false, false, true);
     let step = read.next();
@@ -179,7 +180,11 @@ test("a chat whose prompts have no record is short from the second load on", asy
       return parse.mock.calls.filter(([text]) => text === stored).length;
     });
     expect(reads).toEqual([1, 1]);
-  } finally { parse.mockRestore(); }
+    // The prompt and the older rows need checks, but the index rules
+    // out payloads in every subsequent batch of messages and title rows.
+    const payloads = queries.mock.calls.filter(([sql]) => sql.includes("FROM resolved_message_blobs"));
+    expect(payloads.length).toBeLessThanOrEqual(2);
+  } finally { parse.mockRestore(); queries.mockRestore(); }
   const second = await adopted(store, conv.id, true);
   expect(second.loadDiagnostics!.loaded).toBe("short");
   expect(second.window!.prefixSequence).toBe(begin);
@@ -248,8 +253,18 @@ test("a damaged older row that is needed keeps the load whole, and the whole loa
 
 test("a copy of a chat keeps records only while its rows are the source's", async () => {
   const { store, conv } = await claudeChat();
+  const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "aGVsbG8=" } } as const;
+  const count = conv.messages.length;
+  conv.messages.push({ role: "user", content: [image], metadata: null });
+  store.appendMessages(conv, count);
   store.cloneConversation(conv.id, { id: "copy", title: "copy", sortOrder: 1, createdAt: 2, updatedAt: 2 });
-  expect((await short(store, "copy")).window!.prefixSequence).toBe((await short(store, conv.id)).window!.prefixSequence);
+  const copied = await short(store, "copy");
+  expect(copied.window!.prefixSequence).toBe((await short(store, conv.id)).window!.prefixSequence);
+  expect(copied.loadDiagnostics!.loaded).toBe("short");
+  expect(copied.conversation.messages.at(-1)!.content).toEqual([image]);
+  // The copy has only an alias. A later snapshot without it must fail.
+  store.db.run("DELETE FROM message_blob_aliases WHERE conversation_id='copy'");
+  await expect(short(store, "copy")).rejects.toThrow(/missing or duplicate message blobs/);
 
   const compacted = fixture();
   compacted.conv.messages.at(-2)!.contextCheckpoint = {

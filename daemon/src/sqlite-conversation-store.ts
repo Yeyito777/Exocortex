@@ -1993,8 +1993,25 @@ export class SqliteConversationStore implements ConversationRepository {
     } finally { this.db.exec("ROLLBACK"); }
   }
 
+  /**
+   * Seeking in a WITHOUT ROWID table can read a whole image just to find
+   * that it belongs to a different sequence. For long reads, use the narrow
+   * indexes to rule out empty batches within this one SQLite snapshot.
+   * Include every alias. If the list is incomplete, check every batch.
+   */
+  private sparseBlobSequences(id: string): ReadonlySet<number> | undefined {
+    const limit = 64;
+    const rows = this.db.query<{ message_sequence: number }, [string, string, number]>(`
+      SELECT message_sequence FROM message_blobs WHERE conversation_id=?
+      UNION ALL SELECT message_sequence FROM message_blob_aliases WHERE conversation_id=?
+      LIMIT ?
+    `).all(id, id, limit + 1);
+    if (rows.length > limit || rows.some(row => !Number.isSafeInteger(row.message_sequence))) return;
+    return new Set(rows.map(row => row.message_sequence));
+  }
+
   /** The messages at these sequences, given in ascending order. */
-  private verifiedMessages(id: string, sequences: readonly number[]): Map<number, StoredMessage> {
+  private verifiedMessages(id: string, sequences: readonly number[], blobSequences?: ReadonlySet<number>): Map<number, StoredMessage> {
     const result = new Map<number,StoredMessage>();
     for (let offset=0;offset<sequences.length;offset+=128) {
       const batch=sequences.slice(offset,offset+128);
@@ -2008,7 +2025,7 @@ export class SqliteConversationStore implements ConversationRepository {
         WHERE m.conversation_id=? AND m.sequence ${within} ORDER BY m.sequence
       `).all(id,...values);
       if (rows.length!==batch.length) throw new ConversationIntegrityError("Requested archive chunk is missing rows");
-      const blobs=this.db.query<MessageBlobRow,string[]>(`
+      const blobs = blobSequences && !rows.some(row => blobSequences.has(row.sequence)) ? [] : this.db.query<MessageBlobRow,string[]>(`
         SELECT * FROM resolved_message_blobs WHERE conversation_id=? AND message_sequence ${within}
         ORDER BY message_sequence,kind,ordinal
       `).all(id,...values);
@@ -2107,6 +2124,7 @@ export class SqliteConversationStore implements ConversationRepository {
       if (covered && covered.anchor.historyCount > historyCount) return "checkpoint of an older kind";
       yield;
       const anchor: CheckpointHashAnchor = { historyCount, hash: transcriptPrefixHash };
+      const blobSequences = this.sparseBlobSequences(id);
       const hash = checkpointTailHasher(anchor), baseHash = hash.copy();
       const hashes = new Map<number, string>([[anchor.historyCount, anchor.hash]]);
       if (covered) {
@@ -2127,7 +2145,7 @@ export class SqliteConversationStore implements ConversationRepository {
       for (let start = begin; start < row.stored_message_count; start += 128) {
         const from = start === begin ? begin + 1 : start, end = Math.min(start + 128, row.stored_message_count);
         this.ahead?.messages(id, from, end, row.stored_message_count);
-        const batch = this.verifiedMessages(id, Array.from({ length: end - from }, (_, index) => from + index));
+        const batch = this.verifiedMessages(id, Array.from({ length: end - from }, (_, index) => from + index), blobSequences);
         for (const message of batch.values()) append(message);
         yield;
       }
@@ -2137,10 +2155,10 @@ export class SqliteConversationStore implements ConversationRepository {
       if (covered && !isValidActiveContextEnvelope(covered.active, count)) throw new ConversationIntegrityError("Checkpoint envelope is invalid");
       // A checkpoint says itself which rows before it still apply.
       const covers = new Set(covered?.summary.instructions), instructions = found.start.instructions.filter((sequence: number) => sequence >= floor);
-      const older = this.verifiedMessages(id, [...covers]);
+      const older = this.verifiedMessages(id, [...covers], blobSequences);
       for (const sequence of instructions) older.set(sequence, found.older.get(sequence)!);
       const notices = new Map([...found.older].filter(([sequence]) => sequence >= floor && found.start.notices.includes(sequence)));
-      const { archivedTitleContext, userCount, archivedBytes } = this.beforeRecentWindow(id, floor, begin, checkpoint);
+      const { archivedTitleContext, userCount, archivedBytes } = this.beforeRecentWindow(id, floor, begin, checkpoint, blobSequences);
       const window = {
         handle, conversationId: id, path: this.path, prefixSequence: begin, prefixHistoryCount: historyCount,
         prefixHash: anchor.hash, archivedBytes, hashAnchor: anchor,
@@ -2163,7 +2181,7 @@ export class SqliteConversationStore implements ConversationRepository {
   }
 
   /** What a recent window needs to know of the rows before it, besides its record. */
-  private beforeRecentWindow(id: string, floor: number, begin: number, checkpoint: CheckpointReceipt | null) {
+  private beforeRecentWindow(id: string, floor: number, begin: number, checkpoint: CheckpointReceipt | null, blobSequences?: ReadonlySet<number>) {
     this.ahead?.countBefore(id, begin, "user");
     const archivedTitleContext: string[] = checkpoint ? JSON.parse(checkpoint.title_context_json) : [];
     let remaining = MAX_TITLE_CONTEXT_CHARS - archivedTitleContext.reduce((sum, text) => sum + text.length, 0);
@@ -2172,7 +2190,7 @@ export class SqliteConversationStore implements ConversationRepository {
         "SELECT sequence FROM messages WHERE conversation_id=? AND is_real_user=1 AND sequence>=? AND sequence<? ORDER BY sequence LIMIT 8",
       ).all(id, from, begin).map(row => row.sequence);
       if (!next.length) break;
-      for (const message of this.verifiedMessages(id, next).values()) {
+      for (const message of this.verifiedMessages(id, next, blobSequences).values()) {
         const text = remaining > 0 ? titleUserText(message.content) : "";
         if (text) { archivedTitleContext.push(text.slice(0, remaining)); remaining -= text.length; }
       }
