@@ -371,9 +371,15 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     }
   };
 
-  // Pinning changes only the selected rows, including their final order.
-  // Keep the full listing lazy for clients without patch support.
-  const pinAndBroadcast = (items: SidebarItemRef[], apply: () => boolean): void => {
+  // Pinning and moving conversations affect only the selected rows. Moving a
+  // folder can also change descendants' inherited instructions and mute state.
+  const changeSidebar = (items: SidebarItemRef[] | "all", apply: () => boolean): boolean => {
+    if (items === "all") {
+      const before = convStore.listSidebarState();
+      if (!apply()) return false;
+      broadcastSidebarStatePatch(before);
+      return true;
+    }
     const conversations = new Set<string>(), folders = new Set<string>();
     for (const item of items) (item.type === "conversation" ? conversations : folders).add(item.id);
     const snapshot = (): SidebarState => ({
@@ -381,7 +387,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       folders: folders.size ? convStore.listFolders(folders) : [],
     });
     const before = snapshot();
-    if (apply()) broadcastSidebarStatePatch(before, snapshot());
+    if (!apply()) return false;
+    broadcastSidebarStatePatch(before, snapshot());
+    return true;
   };
 
   const broadcastSidebarItemOrderUpdates = (updates: SidebarItemOrderUpdate[]): void => {
@@ -4082,7 +4090,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       }
 
       case "pin_conversation": {
-        pinAndBroadcast([{ type: "conversation", id: cmd.convId }], () => convStore.pin(cmd.convId, cmd.pinned));
+        changeSidebar([{ type: "conversation", id: cmd.convId }], () => convStore.pin(cmd.convId, cmd.pinned));
         break;
       }
 
@@ -4182,7 +4190,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       }
 
       case "pin_folder": {
-        pinAndBroadcast([{ type: "folder", id: cmd.folderId }], () => convStore.pinFolder(cmd.folderId, cmd.pinned));
+        changeSidebar([{ type: "folder", id: cmd.folderId }], () => convStore.pinFolder(cmd.folderId, cmd.pinned));
         break;
       }
 
@@ -4195,7 +4203,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       }
 
       case "pin_sidebar_items": {
-        pinAndBroadcast(cmd.pins.map(pin => pin.item), () => convStore.pinSidebarItems(cmd.pins));
+        changeSidebar(cmd.pins.map(pin => pin.item), () => convStore.pinSidebarItems(cmd.pins));
         break;
       }
 
@@ -4212,10 +4220,11 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       }
 
       case "move_sidebar_items": {
-        const previousSidebarState = convStore.listSidebarState();
-        if (convStore.moveSidebarItems(cmd.items, cmd.parentId, cmd.before, { preservePinned: cmd.preservePinned, placement: cmd.placement })) {
-          broadcastSidebarStatePatch(previousSidebarState);
-        } else {
+        const rows = cmd.items.every(item => item.type === "conversation") ? cmd.items : "all";
+        const moved = changeSidebar(rows, () => convStore.moveSidebarItems(cmd.items, cmd.parentId, cmd.before, {
+          preservePinned: cmd.preservePinned, placement: cmd.placement,
+        }));
+        if (!moved) {
           // An optimistic TUI may already have projected this move. Return a
           // complete authoritative sidebar when stale/invalid input prevents the
           // mutation so the initiating client can immediately roll it back.

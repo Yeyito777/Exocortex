@@ -873,7 +873,7 @@ describe("handler sidebar patches", () => {
     expect(server.broadcast).not.toHaveBeenCalledWith(expect.objectContaining({ type: "conversation_moved" }));
   });
 
-  test("pin commands patch the selected rows and defer the full list until a legacy client needs it", async () => {
+  test("pins and conversation moves patch selected rows and defer the full list until a legacy client needs it", async () => {
     const store = await import("./conversations");
     const { sidebarStateChanges } = await import("./sidebar-changes");
     const folder = ensureTopLevelFolder("subagents", { mutedOnCreate: true })!;
@@ -893,6 +893,8 @@ describe("handler sidebar patches", () => {
         create(id, "openai", "gpt-5.4", id, undefined, false, id === second ? folder.id : null);
       }
       expect(store.pin(hidden, true)).toBe(false);
+      store.markUnread(first, 3);
+      expect(isUnread(first)).toBe(true);
       const commands: import("./protocol").Command[] = [
         { type: "pin_conversation", convId: first, pinned: true },
         { type: "pin_folder", folderId: folder.id, pinned: true },
@@ -901,6 +903,10 @@ describe("handler sidebar patches", () => {
           { item: { type: "folder", id: folder.id }, pinned: false },
           { item: { type: "conversation", id: first }, pinned: false },
         ] },
+        { type: "move_sidebar_items", parentId: folder.id, preservePinned: true,
+          items: [first, "missing", second, first].map(id => ({ type: "conversation" as const, id })) },
+        { type: "move_sidebar_items", parentId: null, placement: "bottom",
+          items: [{ type: "conversation", id: first }] },
       ];
       for (const cmd of commands) {
         const before = store.listSidebarState();
@@ -916,7 +922,25 @@ describe("handler sidebar patches", () => {
         expect(patch.mock.calls[0]![1]()).toEqual({ type: "conversation_moved", ...after });
       }
       expect(store.getSummary(hidden)?.pinned).toBe(false);
+      expect(isUnread(first)).toBe(false);
+
+      // Moving a folder changes the mute status of unselected descendants.
+      const nested = store.createFolder("nested", null, [{ type: "conversation", id: first }])!;
+      const moves: import("./protocol").Command[] = [
+        { type: "move_sidebar_items", parentId: folder.id, items: [{ type: "folder", id: nested.id }] },
+        { type: "undo_delete" }, { type: "redo_delete" },
+      ];
+      for (const cmd of moves) {
+        const before = store.listSidebarState();
+        patch.mockClear();
+        await handle({} as never, cmd);
+        const after = store.listSidebarState();
+        expect(patch).toHaveBeenCalledTimes(1);
+        expect(patch.mock.calls[0]![0]).toEqual(sidebarStateChanges(before, after));
+        expect(!!store.getSummary(first)?.notificationsMuted).toBe(cmd.type !== "undo_delete");
+      }
     } finally {
+      await handle.stop();
       purge(hidden);
       removeAppConversationRecord(hidden);
     }
@@ -936,19 +960,21 @@ describe("handler sidebar patches", () => {
     };
     const handle = createHandler(server as never);
 
-    await handle({} as never, {
-      type: "move_sidebar_items",
-      reqId: "stale-move",
-      items: [{ type: "folder", id: "missing-folder" }],
-      parentId: null,
-    });
-
-    expect(sent).toContainEqual(expect.objectContaining({
-      type: "conversations_list",
-      reqId: "stale-move",
-      conversations: expect.any(Array),
-      folders: expect.any(Array),
-    }));
+    for (const type of ["folder", "conversation"] as const) {
+      const reqId = `stale-move-${type}`;
+      await handle({} as never, {
+        type: "move_sidebar_items",
+        reqId,
+        items: [{ type, id: `missing-${type}` }],
+        parentId: null,
+      });
+      expect(sent).toContainEqual(expect.objectContaining({
+        type: "conversations_list",
+        reqId,
+        conversations: expect.any(Array),
+        folders: expect.any(Array),
+      }));
+    }
     expect(server.broadcastSidebarStatePatched).not.toHaveBeenCalled();
   });
 
