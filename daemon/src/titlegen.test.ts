@@ -1,9 +1,10 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { registerAppConversation, removeAppConversationRecord } from "./app-registry";
 import * as convStore from "./conversations";
 import "./providers/catalog";
 import { clearOpenAIApiKey, saveOpenAIApiKey } from "./providers/openai/api-key";
 import type { DaemonServer } from "./server";
-import { PENDING_TITLE, sanitizeGeneratedTitle, startTitleGeneration, titleModelForProvider } from "./titlegen";
+import { PENDING_TITLE, recoverPendingTitles, sanitizeGeneratedTitle, startTitleGeneration, titleModelForProvider } from "./titlegen";
 
 describe("titleModelForProvider", () => {
   test("uses GPT-6 Luna for OpenAI titles, not the unsupported mini model", () => {
@@ -53,5 +54,36 @@ describe("startTitleGeneration", () => {
       while (convStore.get(convId)!.title === PENDING_TITLE && Date.now() < deadline) await Bun.sleep(5);
       expect(convStore.get(convId)!.title).toBe(title);
     });
+  }
+});
+
+test("startup recovers only visible pending titles in sidebar order without building the whole list", async () => {
+  const hidden = "titlegen-hidden";
+  await registerAppConversation({
+    convId: hidden, app: "title-test", lifetime: "ephemeral", createdAt: Date.now(), lastActivityAt: Date.now(),
+    system: { text: "", base: "none" }, builtin: [], appTools: [],
+  });
+  const pinned = "titlegen-pinned", newer = "titlegen-newer", done = "titlegen-done";
+  try {
+    convStore.create(pinned, "openai", "gpt-5.4", "🔥 pending");
+    convStore.pin(pinned, true);
+    convStore.create(newer, "openai", "gpt-5.4", PENDING_TITLE);
+    convStore.create(done, "openai", "gpt-5.4", "review pending");
+    convStore.create(hidden, "openai", "gpt-5.4", PENDING_TITLE);
+    // No messages, so the jobs stop at the title context check.
+    const lookup = spyOn(convStore, "getCached");
+    const list = spyOn(convStore, "listSummaries");
+    try {
+      recoverPendingTitles({} as DaemonServer);
+      expect(lookup.mock.calls.map(([id]) => id)).toEqual([pinned, newer]);
+      expect(list).not.toHaveBeenCalled();
+    } finally {
+      lookup.mockRestore();
+      list.mockRestore();
+    }
+  } finally {
+    convStore.purge(hidden);
+    removeAppConversationRecord(hidden);
+    for (const id of [pinned, newer, done]) convStore.remove(id);
   }
 });

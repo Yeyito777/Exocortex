@@ -2844,6 +2844,15 @@ export function listSummaries(): ConversationSummary[] {
   return [...summaryRows()];
 }
 
+/** Title recovery needs sidebar order, but no live state for the other thousands of chats. */
+export function visibleConversationIdsByTitle(matches: (title: string) => boolean): string[] {
+  const found: PersistedConversationSummary[] = [];
+  for (const summary of summaries.values()) {
+    if (matches(summary.title) && !isHiddenConversation(summary.id)) found.push(summary);
+  }
+  return sortSidebarEntries(found).map(summary => summary.id);
+}
+
 /** The rows of listSummaries(), each made when it is asked for; a chat deleted by then is left out. */
 export function* summaryRows(): Generator<ConversationSummary, void> {
   const ownerChat = ownerChatEnabled();

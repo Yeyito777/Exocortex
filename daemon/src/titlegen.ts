@@ -151,9 +151,7 @@ export function startTitleGeneration(server: DaemonServer, convId: string, optio
 
 /** Retry persisted orphan pending titles after daemon startup. */
 export function recoverPendingTitles(server: DaemonServer): void {
-  for (const summary of convStore.listSummaries()) {
-    if (isPendingTitle(summary.title)) {
-      startTitleGeneration(server, summary.id, { force: true });
-    }
+  for (const id of convStore.visibleConversationIdsByTitle(isPendingTitle)) {
+    startTitleGeneration(server, id, { force: true });
   }
 }
