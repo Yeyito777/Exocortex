@@ -15,7 +15,7 @@
  */
 
 import { log } from "../../log";
-import type { ApiContentBlock, ApiMessage } from "../../messages";
+import type { ApiContentBlock, ApiMessage, ImageRef } from "../../messages";
 import { claudeCodeResultText, exocortexToolName, summarizeClaudeCodeTool } from "../../tools/claude-code";
 import { resolveToolCallPresentationFromCache } from "../../helper-tool-manifest";
 import { chronoCallPresentation } from "../../tools/chrono";
@@ -150,6 +150,8 @@ export interface ClaudeStreamState {
   agentCalls: Map<string, string>;
   /** Tool calls of the current round still waiting for a result. */
   openToolUses: Set<string>;
+  /** Local replies until their SDK tool_result arrives or the turn is interrupted. */
+  hostResults: Map<string, { output: string; isError: boolean; attachments?: ImageRef[] }>;
   /** Output tokens already reported with committed rounds. */
   committedOutputTokens: number;
   now: () => number;
@@ -251,6 +253,7 @@ export function createClaudeStreamState(
     taskTitles: new Map(),
     agentCalls: new Map(),
     openToolUses: new Set(),
+    hostResults: new Map(),
     committedOutputTokens: 0,
     now,
     requestedAt: null,
@@ -431,8 +434,9 @@ function* newMessageBlocks(state: ClaudeStreamState, message: SdkRecord): Genera
 function syncLiveTail(state: ClaudeStreamState): void {
   // A text sync would replace an open tool. Its round commits the canonical
   // blocks directly and restores any subsequent deltas when it closes.
-  if (!state.callbacks.onBlocksUpdate || state.openToolUses.size) return;
-  const tail = state.blocks.filter(block => block.type === "text" || block.type === "thinking");
+  if (!state.callbacks.onBlocksUpdate || state.openToolUses.size
+    || state.blocks.some(block => block.type === "tool_call" || block.type === "tool_result")) return;
+  const tail = [...state.blocks];
   if (state.pendingThinking) tail.push({ type: "thinking", text: state.pendingThinking, signature: "" });
   if (state.pendingText) tail.push({ type: "text", text: state.pendingText });
   state.callbacks.onBlocksUpdate(tail);
@@ -502,7 +506,9 @@ function recoverResultText(state: ClaudeStreamState, message: SdkRecord): void {
   const text = str(message.result);
   if (!text || message.is_error !== false || message.num_turns === 0
     || (message.stop_reason !== "end_turn" && message.stop_reason !== "max_tokens")
-    || state.openToolUses.size || state.blocks.some(block => block.type === "text")) return;
+    || state.openToolUses.size) return;
+  const last = state.messages.at(-1);
+  if (last?.role === "assistant" && Array.isArray(last.content) && last.content.some(block => block.type === "text")) return;
   // A cold follow-up must replay this answer after the previous real point.
   state.lastChainUuid = null;
   const missingDeltas = state.pendingText !== text;
@@ -574,24 +580,27 @@ function noteAgentTitle(state: ClaudeStreamState, toolUseId: string, toolUseResu
   if (agentId && description) state.taskTitles.set(agentId, description);
 }
 
+function recordToolResult(state: ClaudeStreamState, toolUseId: string, raw: string, isError: boolean, images?: ImageRef[]): void {
+  const toolName = state.toolNames.get(toolUseId) ?? "";
+  const output = claudeCodeResultText(toolName, raw);
+  const shown = images?.length ? { images } : {};
+  state.hostResults.delete(toolUseId);
+  state.blocks.push({ type: "tool_result", toolUseId, toolName, output, isError, ...shown });
+  pushMessageContent(state, "user", {
+    type: "tool_result", tool_use_id: toolUseId, content: output, is_error: isError,
+    ...(images?.length ? { attachments: images } : {}),
+  });
+  state.callbacks.onToolResult?.({ type: "tool_result", toolCallId: toolUseId, toolName, output, isError, ...shown });
+}
+
 function handleUserMessage(state: ClaudeStreamState, message: SdkRecord): void {
   let closedToolUse = false;
   for (const block of newMessageBlocks(state, message)) {
     if (block.type !== "tool_result") continue;
     const toolUseId = str(block.tool_use_id) ?? "";
     closedToolUse = state.openToolUses.delete(toolUseId) || closedToolUse;
-    const toolName = state.toolNames.get(toolUseId) ?? "";
     noteAgentTitle(state, toolUseId, message.tool_use_result);
-    const output = claudeCodeResultText(toolName, toolResultText(block.content));
-    const isError = block.is_error === true;
-    const images = takeHostToolAttachments(toolUseId);
-    const shown = images?.length ? { images } : {};
-    state.blocks.push({ type: "tool_result", toolUseId, toolName, output, isError, ...shown });
-    pushMessageContent(state, "user", {
-      type: "tool_result", tool_use_id: toolUseId, content: output, is_error: isError,
-      ...(images?.length ? { attachments: images } : {}),
-    });
-    state.callbacks.onToolResult?.({ type: "tool_result", toolCallId: toolUseId, toolName, output, isError, ...shown });
+    recordToolResult(state, toolUseId, toolResultText(block.content), block.is_error === true, takeHostToolAttachments(toolUseId));
   }
   if (closedToolUse && state.openToolUses.size === 0) commitRound(state);
 }
@@ -610,18 +619,44 @@ export function takeQueuedInput(state: ClaudeStreamState, uuid: string): void {
 
 const INTERRUPTED_TOOL_OUTPUT = "Interrupted before this tool call finished.";
 
+function recordMissingResult(state: ClaudeStreamState, id: string): void {
+  const host = state.hostResults.get(id);
+  if (!host) return recordToolResult(state, id, INTERRUPTED_TOOL_OUTPUT, true);
+  const images = takeHostToolAttachments(id);
+  recordToolResult(state, id, host.output, host.isError, host.attachments ?? images);
+}
+
+/** Recover an executor reply whose SDK echo was lost, without inventing a chain entry. */
+function finishHostResults(state: ClaudeStreamState): void {
+  if (!state.hostResults.size) return;
+  // The answer can already be in the last assistant message. Put the
+  // replies before that suffix in both the display and the saved transcript.
+  const afterTool = state.blocks.findLastIndex(block => block.type === "tool_call" || block.type === "tool_result") + 1;
+  const answer = state.blocks.splice(afterTool);
+  const last = state.messages.at(-1);
+  let content: ApiContentBlock[] = [];
+  if (answer.length && last?.role === "assistant" && Array.isArray(last.content)) {
+    content = last.content.splice(-answer.length);
+    if (!last.content.length) state.messages.pop();
+  } else {
+    state.lastChainUuid = null;
+  }
+  for (const id of state.hostResults.keys()) {
+    state.openToolUses.delete(id);
+    recordMissingResult(state, id);
+  }
+  state.blocks.push(...answer);
+  if (content.length) state.messages.push({ role: "assistant", content });
+}
+
 /**
  * Keep the tool calls of an interrupted turn that were still running (a
  * Bash command, a chrono sleep) instead of dropping them with the stream.
  */
 export function commitInterruptedRound(state: ClaudeStreamState): void {
   if (state.openToolUses.size === 0) return;
-  for (const toolUseId of state.openToolUses) {
-    const toolName = state.toolNames.get(toolUseId) ?? "";
-    state.blocks.push({ type: "tool_result", toolUseId, toolName, output: INTERRUPTED_TOOL_OUTPUT, isError: true });
-    pushMessageContent(state, "user", { type: "tool_result", tool_use_id: toolUseId, content: INTERRUPTED_TOOL_OUTPUT, is_error: true });
-    state.callbacks.onToolResult?.({ type: "tool_result", toolCallId: toolUseId, toolName, output: INTERRUPTED_TOOL_OUTPUT, isError: true });
-  }
+  if (state.hostResults.size === state.openToolUses.size) finishHostResults(state);
+  for (const id of state.openToolUses) recordMissingResult(state, id);
   state.openToolUses.clear();
   commitRound(state, false);
 }
@@ -811,6 +846,7 @@ function pushMessage(state: ClaudeStreamState, message: SdkRecord): void {
       if (message.subtype !== "success" || message.is_error === true) {
         failTurn(state, resultError(message, state));
       }
+      finishHostResults(state);
       recoverResultText(state, message);
       state.done = true;
       state.stopReason = str(message.stop_reason) ?? "end_turn";

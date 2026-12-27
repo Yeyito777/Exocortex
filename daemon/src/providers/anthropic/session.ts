@@ -936,10 +936,26 @@ export class ClaudeCodeSession {
       // MCP runs independently of the SDK reader. Stop outstanding host
       // calls when this turn ends, even if its caller is still alive.
       const hostLifetime = new AbortController();
+      const hostSignal = signal ? AbortSignal.any([signal, hostLifetime.signal]) : hostLifetime.signal;
+      const binding: HostToolBinding | null = execute ? {
+        signal: hostSignal,
+        async execute(calls, abort) {
+          const results = await execute(calls, abort);
+          // The executor and the SDK stream are independent. Keep only
+          // finished replies for matching open calls on this main turn.
+          if (!hostSignal.aborted && !abort?.aborted && !state.done) {
+            for (const { toolCallId: id, toolName, output, isError, attachments, deferred } of results) {
+              if (deferred || !state.openToolUses.has(id) || state.toolNames.get(id) !== toolName) continue;
+              if (calls.some(call => call.id === id && call.name === toolName)) state.hostResults.set(id, { output, isError, attachments });
+            }
+          }
+          return results;
+        },
+      } : null;
       const turn: Turn = {
         state,
         hostLifetime,
-        binding: execute ? { execute, signal: signal ? AbortSignal.any([signal, hostLifetime.signal]) : hostLifetime.signal } : null,
+        binding,
         source: queued ?? null,
         wakeThrough,
         input: null,

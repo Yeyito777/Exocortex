@@ -766,6 +766,84 @@ describe("Claude Code processes outliving a turn", () => {
     expect(controller.signal.aborted).toBe(false);
   });
 
+  test.each(["EOF", "failure", "stop", "delivered"])("an executed host tool keeps its result if the SDK loses the echo (%s)", async end => {
+    const { session, runtime, bind } = open();
+    const rounds: ProviderRound[] = [];
+    const completed: string[] = [];
+    const state = createClaudeStreamState({
+      ...callbacks(rounds), onToolResult: block => { completed.push(block.output); },
+    }, "/work", "p1");
+    const image = { id: "a".repeat(64), mediaType: "image/png" as const, width: 4, height: 5, sizeBytes: 10 };
+    const reply = { toolCallId: "t1", toolName: "attach", output: "Attached.", isError: false, attachments: [image] };
+    const controller = new AbortController();
+    const turn = session.run(state, "go", async () => [reply], controller.signal);
+    const input = { paths: ["fixture.png"] };
+    runtime().emit(init, toolCall("a1", "t1", "mcp__exocortex__attach", input), call("a2", "t2", "pending"));
+    await runtime().flush();
+    const host = await bind();
+    await host.execute([{ id: "t1", name: "attach", input }], host.signal);
+    if (end === "delivered") {
+      runtime().emit(output("u1", "t1", "SDK echo"));
+      await runtime().flush();
+    }
+    if (end === "failure") runtime().emit({ ...result("p1"), is_error: true, errors: ["lost process"] });
+    else if (end === "stop") controller.abort();
+    else runtime().close();
+    await expect(turn).rejects.toThrow();
+    const expected = end === "delivered" ? "SDK echo" : reply.output;
+    expect(completed).toEqual([expected, "Interrupted before this tool call finished."]);
+    expect(rounds).toHaveLength(1);
+    expect(rounds[0].messages[1].content).toMatchObject([
+      { tool_use_id: "t1", content: expected, is_error: false, ...(end === "delivered" ? {} : { attachments: [image] }) },
+      { tool_use_id: "t2", is_error: true },
+    ]);
+    expect(rounds[0].messages[1].providerData).toBeUndefined();
+  });
+
+  test.each([false, true])("a known host reply with a lost SDK echo precedes the final answer (assistant=%s)", async assistant => {
+    const { session, runtime, bind } = open();
+    const rounds: ProviderRound[] = [];
+    const state = createClaudeStreamState(callbacks(rounds), "/work", "p1");
+    const turn = session.run(state, "go", async () => [{ toolCallId: "t", toolName: "exo", output: "Failed.", isError: true }], undefined);
+    runtime().emit(init, text("before", "Checking."), toolCall("a1", "t", "mcp__exocortex__exo", {}));
+    await runtime().flush();
+    const host = await bind();
+    await host.execute([{ id: "t", name: "exo", input: {} }], host.signal);
+    if (assistant) runtime().emit(text("a2", "No luck."));
+    runtime().emit({ ...result("p1"), result: "No luck." });
+    const done = await turn;
+    const messages = [...rounds.flatMap(round => round.messages), ...done.transcriptMessages!];
+    expect(messages).toMatchObject([
+      { role: "assistant", content: [{ type: "text", text: "Checking." }, { type: "tool_use", id: "t" }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "Failed.", is_error: true }] },
+      { role: "assistant", content: [{ type: "text", text: "No luck." }] },
+    ]);
+    expect(messages[1].providerData).toBeUndefined();
+    expect(done.assistantProviderData?.anthropic?.resumeAt).toBe(assistant ? "a2" : undefined);
+    expect([...rounds.flatMap(round => round.blocks), ...done.blocks].map(block => block.type)).toEqual(["text", "tool_call", "tool_result", "text"]);
+    expect(done.text).toEndWith("No luck.");
+  });
+
+  test.each(["cancelled", "different tool", "different call"])("a host reply cannot resolve an unmatched open call (%s)", async kind => {
+    const { session, runtime, bind } = open();
+    const rounds: ProviderRound[] = [];
+    const state = createClaudeStreamState(callbacks(rounds), "/work", "p1");
+    const controller = new AbortController();
+    const turn = session.run(state, "go", async () => {
+      if (kind === "cancelled") controller.abort();
+      return [{ toolCallId: "t", toolName: "exo", output: "Wrong.", isError: false }];
+    }, undefined);
+    runtime().emit(init, toolCall("a1", "t", "mcp__exocortex__exo", {}));
+    await runtime().flush();
+    const host = await bind();
+    await host.execute([{ id: kind === "different call" ? "other" : "t", name: kind === "different tool" ? "attach" : "exo", input: {} }], controller.signal);
+    runtime().close();
+    await expect(turn).rejects.toThrow();
+    expect(rounds[0].messages[1].content).toMatchObject([
+      { tool_use_id: "t", is_error: true, content: "Interrupted before this tool call finished." },
+    ]);
+  });
+
   test("requests from a stopped Claude turn cannot borrow the next turn's executor", async () => {
     const { session, runtime, bind } = open();
     const controller = new AbortController();
