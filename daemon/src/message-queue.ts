@@ -465,7 +465,7 @@ export function removeQueuedMessageById(id: string): boolean {
   return true;
 }
 
-function removeEntries(ids: Iterable<string>, reason: "withdrawal" | "delivery" | "unwind"): number {
+function removeEntries(ids: Iterable<string>, reason: "withdrawal" | "delivery" | "unwind" | "abort"): number {
   const remove = new Set(ids);
   if (remove.size === 0 && reason !== "unwind") return 0;
   const remaining = messages.filter(entry => !remove.has(entry.id));
@@ -474,14 +474,15 @@ function removeEntries(ids: Iterable<string>, reason: "withdrawal" | "delivery" 
   if (reason === "withdrawal") {
     mutateAndCommit(() => { messages = remaining; });
   } else {
-    // History has committed the prompt or the cut. A failed cleanup
-    // cannot put these entries back into circulation.
+    // A committed prompt, a history cut or a parent abort is final. A
+    // failed cleanup cannot put these entries back into circulation.
     messages = remaining;
     try { void saveQueue(); }
     catch (error) {
       pendingSnapshot = null;
       if (reason === "unwind") throw error; // Keep the cut's recovery tombstones.
-      log("warn", `message queue: delivered prompt cleanup will retry: ${error instanceof Error ? error.message : error}`);
+      const what = reason === "abort" ? "aborted input" : "delivered prompt";
+      log("warn", `message queue: ${what} cleanup will retry: ${error instanceof Error ? error.message : error}`);
     } finally {
       if (removed) changed();
     }
@@ -491,6 +492,18 @@ function removeEntries(ids: Iterable<string>, reason: "withdrawal" | "delivery" 
 
 export function removeQueuedMessagesById(ids: Iterable<string>): number {
   return removeEntries(ids, "withdrawal");
+}
+
+/** A parent's abort must still signal the entire tree if a queue save
+ * throws. The caller waits for queuedChangesStored before acknowledging it. */
+export function discardAbortedInputs(convId: string): void {
+  const ids: string[] = [];
+  for (const entry of messages) {
+    if (entry.convId !== convId || entry.source !== "daemon" || !entry.automation) continue;
+    ids.push(entry.id);
+    settledIds.add(entry.id);
+  }
+  if (ids.length) removeEntries(ids, "abort");
 }
 
 /** A committed cut supersedes these exact enqueues. Rewrite even an

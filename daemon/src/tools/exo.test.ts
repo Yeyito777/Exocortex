@@ -713,7 +713,7 @@ describe("minimal native exo", () => {
   });
 
   test("abort survives slow and refused writes", () =>
-    runSqliteCases(join(import.meta.dir, "exo-abort.cases.ts"), 6, { stores: ["writer"] }), 60_000);
+    runSqliteCases(join(import.meta.dir, "exo-abort.cases.ts"), 7, { stores: ["writer"] }), 60_000);
 
   test.each(["spawn", "message", "abort"])("Stop during caller lookup prevents a late %s", async action => {
     const h = harness();

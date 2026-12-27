@@ -25,7 +25,7 @@ function setup() {
   return { parent, child, runtime };
 }
 
-test.each(["slow", "queue refused", "notice refused", "journal refused", "delivery suspended"])(
+test.each(["slow", "inline refusal", "queue refused", "notice refused", "journal refused", "delivery suspended"])(
   "abort is durable before the caller hears success (%s)", async mode => {
     const { parent, child, runtime } = setup();
     const controller = new AbortController();
@@ -53,14 +53,20 @@ test.each(["slow", "queue refused", "notice refused", "journal refused", "delive
       renameSync(blocked, blocked + ".saved");
       mkdirSync(blocked);
     }
-    let restore = blocked ? () => { rmdirSync(blocked); renameSync(blocked + ".saved", blocked); }
+    if (mode === "inline refusal") conversations.setMessageQueuePersistenceFailureForTest(new Error("queue refused"));
+    let restore = mode === "inline refusal" ? () => conversations.setMessageQueuePersistenceFailureForTest(null)
+      : blocked ? () => { rmdirSync(blocked); renameSync(blocked + ".saved", blocked); }
       : mode === "queue refused" ? refuseWrites(path, "DELETE ON queued_messages", "1") : undefined;
     try {
       const aborted = Promise.withResolvers<void>();
       controller.signal.addEventListener("abort", () => aborted.resolve(), { once: true });
       let acknowledged = false;
       const stop = runtime.execute({ abort: child }, parent).then(reply => { acknowledged = true; return reply; });
-      await aborted.promise;
+      await Promise.race([aborted.promise, stop]);
+      expect(controller.signal.aborted).toBe(true);
+      expect(conversations.getQueuedMessageById("auto")).toBeUndefined();
+      expect(conversations.getQueuedMessageById("human")?.text).toBe("typed");
+      expect(conversations.queuedMessageDelivered("auto", undefined)).toBe(true);
       if (disk) {
         await new Promise<void>(resolve => setImmediate(resolve));
         expect(acknowledged).toBe(false);

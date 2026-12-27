@@ -13,7 +13,7 @@ import {
 } from "./subagent-notifications";
 import { agentMessageHeader } from "@exocortex/shared/messages";
 import { isRealUserMessage } from "./messages";
-import { hasEditedSubagentNotice, transferQueuedNotices } from "./message-queue";
+import { discardAbortedInputs, hasEditedSubagentNotice, transferQueuedNotices } from "./message-queue";
 import { describeSubagentPendingWork } from "./subagent-pending-work";
 import { sharesProjectFolder } from "./folder-agents";
 import * as convStore from "./conversations";
@@ -203,10 +203,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
       if (record.state === "held" && record.trackAsSubagent) track(record.parentConvId, convId, false);
     }
     // Delivery can be suspended during an unwind. Those entries still exist on disk.
-    const automated = convStore.listInternalQueuedMessages()
-      .filter(entry => entry.convId === convId && entry.source === "daemon" && entry.automation)
-      .map(entry => entry.id);
-    if (automated.length > 0) convStore.removeQueuedMessagesById(automated);
+    discardAbortedInputs(convId);
     // Results of its own subagents that were ready but not yet delivered.
     for (const record of listPendingSubagentNotifications({ state: "ready" })) {
       if (record.parentConvId === convId) acknowledgeSubagentNotification(record.id);
