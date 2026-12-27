@@ -10,7 +10,7 @@ import { refuseLiveDatabase } from "../live-database";
 import { runCommand, type CommandResult } from "../commands";
 import { isAbsolute, resolve } from "node:path";
 import type { Tool, ToolExecutionContext, ToolResult, ToolSummary } from "./types";
-import { cap, getString, getNumber, safeSlice, summarizeParams } from "./util";
+import { capPrefix, getString, getNumber, MAX_OUTPUT_CHARS, safeSlice, summarizeParams } from "./util";
 import { log } from "../log";
 import { isValidImagePayload } from "../image-validation";
 import { toolTextSource } from "./tool-text";
@@ -228,28 +228,46 @@ async function readTextFile(
     if (!await file.exists()) return { output: `Error: file not found: ${filePath}`, isError: true };
 
     const raw = await file.text();
-    const allLines = raw.split("\n");
-    // Remove trailing empty line from final newline
-    if (allLines.length > 0 && allLines[allLines.length - 1] === "") allLines.pop();
-
-    const totalLines = allLines.length;
     const startIdx = Math.max(0, offset - 1); // offset is 1-based
-    const endIdx = Math.min(totalLines, startIdx + limit);
-    const slice = allLines.slice(startIdx, endIdx);
-
-    // Format cat -n style: right-aligned line numbers + tab + content
-    const maxNumWidth = String(endIdx).length;
-    const formatted = slice.map((line, i) => {
-      const lineNum = String(startIdx + i + 1).padStart(maxNumWidth);
-      const truncated = line.length > MAX_LINE_CHARS ? safeSlice(line, MAX_LINE_CHARS) + "..." : line;
-      return `${lineNum}\t${truncated}`;
-    });
-
-    let content = formatted.join("\n");
-    if (endIdx < totalLines) {
-      content += `\n... (${totalLines - endIdx} lines truncated)`;
+    // Count for padding and the footer, recording just the requested start.
+    // A final newline ends a line without starting another.
+    const first = Math.trunc(startIdx);
+    let totalLines = 0;
+    let at = raw.length;
+    for (let pos = 0; pos < raw.length;) {
+      if (totalLines === first) at = pos;
+      totalLines++;
+      const next = raw.indexOf("\n", pos);
+      if (next < 0) break;
+      pos = next + 1;
     }
-    return { output: cap(content), isError: false };
+    const endIdx = Math.min(totalLines, startIdx + limit);
+    // Preserve Array.slice semantics even for fractional or negative limits.
+    const stop = Math.trunc(endIdx);
+    const until = stop < 0 ? totalLines + stop : stop;
+
+    // Join the visible prefix separately so short results cannot retain the
+    // entire file via substrings. Keep counting for the exact truncation notice.
+    const width = String(endIdx).length;
+    const parts: string[] = [];
+    let chars = 0;
+    for (let i = first; i < until; i++) {
+      const next = raw.indexOf("\n", at);
+      const end = next < 0 ? raw.length : next;
+      const number = String(startIdx + (i - first) + 1).padStart(width);
+      const line = raw.slice(at, end);
+      const text = line.length > MAX_LINE_CHARS ? safeSlice(line, MAX_LINE_CHARS) + "..." : line;
+      const newline = i === first ? "" : "\n";
+      if (chars <= MAX_OUTPUT_CHARS) parts.push(newline, number, "\t", text);
+      chars += newline.length + number.length + 1 + text.length;
+      at = end + 1;
+    }
+    if (endIdx < totalLines) {
+      const suffix = `\n... (${totalLines - endIdx} lines truncated)`;
+      parts.push(suffix);
+      chars += suffix.length;
+    }
+    return { output: capPrefix(parts.join(""), chars), isError: false };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     log("error", `readFile: ${filePath}: ${msg}`);

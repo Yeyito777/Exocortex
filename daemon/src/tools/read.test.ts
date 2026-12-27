@@ -39,6 +39,34 @@ function corruptFirstPngIdatByte(base64: string): Buffer {
   throw new Error("fixture PNG has no IDAT chunk");
 }
 
+describe("read tool text windows", () => {
+  test("counts blank and unterminated lines and retains carriage returns", async () => {
+    const file_path = await tempFile("log.txt", Buffer.from("a\n\n中\r\nlast"));
+    expect((await read.execute({ file_path, offset: 2, limit: 2 })).output)
+      .toBe("2\t\n3\t中\r\n... (1 lines truncated)");
+    expect((await read.execute({ file_path, offset: 4 })).output).toBe("4\tlast");
+    expect((await read.execute({ file_path, offset: 5 })).output).toBe("");
+    expect((await read.execute({ file_path, limit: -1 })).output)
+      .toBe(" 1\ta\n 2\t\n 3\t中\r\n... (5 lines truncated)");
+    expect((await read.execute({ file_path, offset: 2.5, limit: 1 })).output)
+      .toBe("2.5\t\n... (1.5 lines truncated)");
+  });
+
+  test("omits split emoji and counts the full formatted window past the cap", async () => {
+    const rows = Array<string>(14).fill("x".repeat(1996));
+    const last = "y".repeat(1996);
+    const long = "z".repeat(1999);
+    const file_path = await tempFile("big.txt", Buffer.from(
+      [...rows, last + "🚦!", long + "🚦", "end"].join("\n") + "\n",
+    ));
+    const visible = rows.map((row, i) => String(i + 1).padStart(2) + "\t" + row + "\n").join("");
+    expect((await read.execute({ file_path, limit: 16 })).output).toBe(
+      visible + "15\t" + last + "\n... output truncated (showed 30000 of 32032 characters)",
+    );
+    expect((await read.execute({ file_path, offset: 16 })).output).toBe("16\t" + long + "...\n17\tend");
+  });
+});
+
 describe("read tool image validation", () => {
   test("checks each PNG chunk and the combined image stream", () => {
     // The same 1x1 image split across two IDATs, then a damaged zlib stream

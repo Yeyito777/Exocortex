@@ -26,9 +26,14 @@ export function safeSlice(str: string, end: number): string {
 
 /** Truncate output to MAX_OUTPUT_CHARS with a message. */
 export function cap(text: string): string {
-  if (text.length <= MAX_OUTPUT_CHARS) return text;
-  return safeSlice(text, MAX_OUTPUT_CHARS) +
-    `\n... output truncated (showed ${MAX_OUTPUT_CHARS} of ${text.length} characters)`;
+  return capPrefix(text, text.length);
+}
+
+/** Include at least one code unit past the limit when omitting the rest, for safeSlice. */
+export function capPrefix(prefix: string, totalLength: number): string {
+  if (totalLength <= MAX_OUTPUT_CHARS) return prefix;
+  return safeSlice(prefix, MAX_OUTPUT_CHARS) +
+    `\n... output truncated (showed ${MAX_OUTPUT_CHARS} of ${totalLength} characters)`;
 }
 
 // ── Input validation helpers ──────────────────────────────────────
