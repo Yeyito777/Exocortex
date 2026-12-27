@@ -7,6 +7,7 @@ import { repoRoot, storageDir, externalToolsDir, externalToolsTrashDir } from "@
 import { getMacroArgs, getMacroMap, expandMacros, BUILT_IN_MACRO_LIST } from "./macros";
 import { createInitialState } from "./state";
 import { updateAutocomplete } from "./autocomplete";
+import { resolveSlashShorthands } from "./slashsearch";
 import { highlightPromptInput } from "./prompthighlight";
 import { theme } from "./theme";
 import { openQueuePrompt, confirmQueueMessage } from "./queue";
@@ -30,6 +31,24 @@ afterAll(() => {
 });
 
 describe("macro expansion", () => {
+  test("a macro name at the root of a path stays literal through submission", () => {
+    const state = createInitialState();
+    for (const text of ["/go/bin", "/go/bin/tool reads /html.data", "see /plan/other /commit/ /html.sh /tool.log /go.tar.gz"]) {
+      expect(expandMacros(resolveSlashShorthands(state, text))).toBe(text);
+    }
+    expect(expandMacros("Please /go, then /fix!\n/go.")).toBe("Please Go ahead and implement that, then Go ahead and fix it!\nGo ahead and implement that.");
+  });
+
+  test("a long paragraph leaves the longest matching macro and its trailing prose intact", () => {
+    const prose = "more words ".repeat(2000).trimEnd();
+    const map = getMacroMap(null);
+    expect(expandMacros("/plan  other\t" + prose, null)).toBe(map["/plan other"] + " " + prose);
+    expect(expandMacros("/tool install discord " + prose, null)).toBe(map["/tool install discord"] + " " + prose);
+    expect(expandMacros("/tool uninstall sample " + prose, null)).toEndWith(" " + prose);
+    const unknown = "/unknown\t  " + prose;
+    expect(expandMacros(unknown, null)).toBe(unknown);
+  });
+
   test("/xenv is not registered or expanded", () => {
     expect(BUILT_IN_MACRO_LIST.map(macro => macro.name)).not.toContain("/xenv");
     expect(expandMacros("/xenv")).toBe("/xenv");

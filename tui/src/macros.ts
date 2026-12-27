@@ -386,26 +386,31 @@ export function getMacroArgs(baseName?: string, environment?: MacroEnvironment |
  * Only matches at word boundaries (start of line or after whitespace).
  */
 export function expandMacros(text: string, environment?: MacroEnvironment | null): string {
+  if (!text.includes("/")) return text;
   const macroMap = getMacroMap(environment);
+  // Stop at the longest catalog key, including the three words needed
+  // for an unlisted tool. Joining every prefix of a long paste is quadratic.
+  let maxWords = 3;
+  for (const key of Object.keys(macroMap)) maxWords = Math.max(maxWords, key.split(" ").length);
 
-  return text.replace(/(?<=^|\s)(\/[\w-]+(?:[ \t]+[\w-]+)*)/gm, (full) => {
-    const words = full.split(/[ \t]+/);
+  // A slash or file extension after the root makes it a path. Don't
+  // backtrack to a shorter macro name or consume sentence punctuation.
+  return text.replace(/(?<=^|\s)(\/[\w-]+)(?![\w/-]|\.[\w-])(?:[ \t]+[\w-]+)*/gm, (full, root: string) => {
+    if (!Object.hasOwn(macroMap, root)) return full;
+    const normalized = full.replace(/[ \t]+/g, " ");
+    const words = normalized.split(" ", maxWords);
     // Older daemons have no catalog, and a freshly installed tool can precede
     // its refresh event. Preserve an explicit uninstall request without guessing
     // a directory name or silently turning it into the explanatory base macro.
-    if (words[0] === "/tool" && words[1] === "uninstall" && words[2]
-      && !macroMap[words.slice(0, 3).join(" ")]) {
+    const uninstall = root === "/tool" && words[1] === "uninstall" && words[2] ? words.slice(0, 3).join(" ") : null;
+    if (uninstall && !macroMap[uninstall]) {
       const expansion = `Uninstall the ${words[2]} external tool on the connected daemon host. Locate its exact installed directory under that daemon's external-tools directory; verify the tool identity rather than guessing its path. Move it into that daemon's external-tools trash directory (create it if needed and use a timestamp suffix to avoid overwriting). Do not delete it outright. Check its README for extra cleanup steps and walk me through them if needed.`;
-      const remainder = words.slice(3).join(" ");
-      return remainder ? `${expansion} ${remainder}` : expansion;
+      return expansion + normalized.slice(uninstall.length);
     }
     // Try longest prefix first
     for (let len = words.length; len >= 1; len--) {
       const key = words.slice(0, len).join(" ");
-      if (macroMap[key]) {
-        const remainder = words.slice(len).join(" ");
-        return remainder ? macroMap[key] + " " + remainder : macroMap[key];
-      }
+      if (macroMap[key]) return macroMap[key] + normalized.slice(key.length);
     }
     return full;
   });
