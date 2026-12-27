@@ -746,6 +746,18 @@ function maybeRequestOlderHistory(): void {
 /** A switch or exit drops the client's replay queue. Leave the owner's
  * pending prompts on their original route for manual recall only. */
 function keepPendingPrompts(questions: Iterable<{ convId: string; query: string }>): void {
+  // Enter on a correction can still be waiting for removal or rewind.
+  // Its photos and reply belong with the caption on the original daemon.
+  const held = currentPullback()?.submit ?? currentEdit()?.submit;
+  if (held && stillInPrompt(held.prompt) && imagesReady(state.pendingImages)) {
+    const quote = takeReplyTarget(state);
+    const metadata = quote ? { ...createMessageMetadata(Date.now(), state.model), replyTo: quote } : null;
+    const images = state.pendingImages.length ? state.pendingImages : undefined;
+    const convId = state.convId && state.sidebar.optimisticConversations.has(state.convId) ? null : state.convId;
+    state.routeDrafts.set({ role: "user", text: state.inputBuffer, images, metadata }, convId);
+    clearPrompt(state);
+    state.pendingImages = [];
+  }
   voiceInput?.cleanup((submission, text) => { submission.message.text = text; });
   // Also cover completed transcripts still waiting for an edit receipt.
   // Only the old route can recall them. No command goes to the new daemon.
@@ -793,7 +805,6 @@ function resetForDaemonRouteSwitch(newRouteKey: string): void {
   state.pendingLocalInterrupt = null;
   state.locallyStopped.clear();
   state.pendingReads.clear();
-  pullbacks.clear();
   reconnectNavigationTarget = null;
   pendingStartingState = null;
   startingConversationLoad = null;
@@ -803,6 +814,7 @@ function resetForDaemonRouteSwitch(newRouteKey: string): void {
   // Folder ids belong to the old daemon; the folder view preference does not.
   const leaving = captureRouteViewState(state);
   keepPendingPrompts(leavingQuestions.splice(0));
+  pullbacks.clear();
   pendingEdits.clear();
   const reserved = state.sidebar.optimisticConversations;
   for (const id of reserved.keys()) {
@@ -3371,9 +3383,9 @@ function cleanup(): void {
   remoteFileLinks?.cancel();
   daemon?.flushViewCaches();
   state.scratchpads.flushSync();
-  switchedDrafts.observePrompt(promptDrafts, state);
   const previousCount = state.routeDrafts.size;
   keepPendingPrompts(daemon?.unconfirmedBtwQuestions() ?? []);
+  switchedDrafts.observePrompt(promptDrafts, state);
   if (state.routeDrafts.size !== previousCount) switchedDrafts.save();
   promptDrafts.flushSync();
   switchedDrafts.flushSync();

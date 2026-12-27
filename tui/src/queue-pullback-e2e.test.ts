@@ -1,17 +1,21 @@
 import { expect, test } from "bun:test";
+import { join } from "node:path";
+import { RouteDraftStore } from "./routedrafts";
+import { PromptDraftStore } from "./promptdrafts";
 import { useVoiceTui, waitFor } from "./testhelpers/voicee2e";
 
 const launch = useVoiceTui();
 const convId = "waiting";
 const entry = { id: "msg1", convId, text: "original", source: "daemon", timing: "message-end", createdAt: 1 } as const;
-async function recall(before = "") {
-  const { fakeDaemon: remote, screen, proc } = await launch("ssh");
+const photo = { mediaType: "image/png" as const, base64: "YQ==", sizeBytes: 1 };
+async function recall(before = "", withPhoto = false) {
+  const { fakeDaemon: remote, screen, proc, runtime } = await launch("ssh");
   const rows = () => screen.plainRows().join("\n");
   const prompt = () => screen.plainRows().slice(17).join("");
   const sent = () => remote.commands.filter(command => command.type === "send_message" || command.type === "queue_message");
   remote.broadcast({ type: "conversation_created", convId, provider: "openai", model: "gpt-5.5", effort: "high", fastMode: false });
   await waitFor(() => remote.commands.some(c => c.type === "subscribe" && c.convId === convId));
-  remote.broadcast({ type: "queue_updated", messages: [entry] });
+  remote.broadcast({ type: "queue_updated", messages: [withPhoto ? { ...entry, images: [photo], replyTo: "prior" } : entry] });
   await waitFor(() => rows().includes(entry.text));
   proc.stdin.write(before + "\x17");
   await waitFor(() => rows().includes("Edit message:"));
@@ -23,8 +27,35 @@ async function recall(before = "") {
     remote.broadcast({ type: "queue_updated", messages: [], settledQueueIds: [entry.id] });
     await waitFor(() => rows().includes("already delivered"));
   };
-  return { remote, proc, rows, prompt, sent, command, reject };
+  return { remote, proc, rows, prompt, sent, command, reject, runtime };
 }
+
+test.each([false, true])("a submitted correction stays with its photo and daemon until edited again (changed %s)", async changed => {
+  if (process.platform === "win32") return;
+  const { proc, prompt, sent, runtime } = await recall("", true);
+  proc.stdin.write(" edited\r");
+  await waitFor(() => prompt().includes("original edited"));
+  if (changed) {
+    proc.stdin.write(" more");
+    await waitFor(() => prompt().includes("edited more"));
+  }
+  proc.stdin.write("\x03");
+  await proc.exited;
+  const dir = join(runtime, "prompt-drafts");
+  expect(sent()).toEqual([]);
+  const ordinary = new PromptDraftStore(dir).claim();
+  const saved = new RouteDraftStore(join(dir, "unconfirmed"));
+  if (changed) {
+    expect(ordinary?.text).toBe("original edited more");
+    expect(saved.forRoute("ssh:fixture").size).toBe(0);
+    return;
+  }
+  expect(ordinary).toBeNull();
+  expect(saved.forRoute("local").size).toBe(0);
+  expect([...saved.forRoute("ssh:fixture")]).toMatchObject([[
+    { text: "original edited", images: [photo], metadata: { replyTo: { id: "prior" } } }, convId,
+  ]]);
+}, 15_000);
 
 test("a refused Ctrl-W pullback cannot send a duplicate or lose the correction typed while waiting", async () => {
   if (process.platform === "win32") return;
