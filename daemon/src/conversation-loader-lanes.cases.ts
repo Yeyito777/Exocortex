@@ -1,4 +1,5 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import type { ConversationLoadPiece, ConversationLoadRequest, ConversationLoadResponse } from "./conversation-load-protocol";
 import { loadConversationOffThread, loadInstructionsOffThread, loadToolOutputsOffThread, prefetchConversation, prepareArchiveHashes, releaseArchiveWindow, stopConversationLoader } from "./conversation-loader";
 import { openWholeDisplay, stopStoredReads } from "./stored-reads";
 import { storedMessageCount } from "./conversation-window";
@@ -288,6 +289,42 @@ test("instruction reads distinguish missing and empty chats and select the first
   tail.messages.push(tail.messages.shift()!);
   store.save(tail);
   expect((await loadInstructionsOffThread(tail.id, store.path))!.text).toBe("instructions");
+});
+
+test("a burst of completed loads yields in order, lets urgent replies through, and stops promptly", async () => {
+  // Deliver both lanes' replies on this very turn, independent of worker speed.
+  const post = spyOn(Worker.prototype, "postMessage").mockImplementation(function (this: Worker, request: ConversationLoadRequest) {
+    const reply = (data: ConversationLoadPiece | ConversationLoadResponse) => this.onmessage?.(new MessageEvent("message", { data }));
+    if (request.type === "prefetch") return reply({ requestId: request.requestId, warmed: true });
+    if (request.type === "instructions") return reply({ requestId: request.requestId, instructions: null });
+    if (request.type !== "load") return;
+    const { requestId, id } = request;
+    if (id === "fail") return reply({ requestId, error: "read failed" });
+    reply({ requestId, piece: { messages: [{ role: "user", content: id, metadata: null }], hashes: [[1, id]] } });
+    reply({ requestId, result: { conversation: createConversation(id, "openai", "gpt-6.1-sol", 0), generation: 1, hashes: [], receipt: null } });
+  });
+  try {
+    const ids = Array.from({ length: 24 }, (_, index) => String(index));
+    const completed: string[] = [];
+    const burst = () => ids.map(async id => {
+      const loaded = await loadConversationOffThread(id, false, "test");
+      completed.push(loaded!.conversation.id);
+      return [loaded!.conversation.messages[0].content, loaded!.hashes[0][1]];
+    });
+    const all = Promise.all(burst());
+    expect(await prefetchConversation("warm", "test")).toBe(true);
+    expect(await loadInstructionsOffThread("urgent", "test")).toBeNull();
+    await rejects(loadConversationOffThread("fail", false, "test"), /read failed/);
+    expect(completed.length).toBeGreaterThan(0);
+    expect(completed.length).toBeLessThan(ids.length);
+    expect(await all).toEqual(ids.map(id => [id, id]));
+    expect(completed).toEqual(ids);
+
+    const stopping = Promise.allSettled(burst());
+    stopConversationLoader("cancel pending loads");
+    const results = await stopping;
+    expect(results.at(-1)).toMatchObject({ status: "rejected", reason: new Error("cancel pending loads") });
+  } finally { post.mockRestore(); }
 });
 
 test("a reader exiting without an error releases pending and paused reads and permits a fresh worker", async () => {

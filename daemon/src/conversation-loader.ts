@@ -1,6 +1,7 @@
 import { sqliteConversationStorePath, type SqliteConversationStore } from "./sqlite-conversation-store";
 import { existsSync } from "node:fs";
 import { performanceProfilingEnabled } from "@exocortex/shared/config";
+import { batchPerTick } from "./batch-per-tick";
 import { job } from "./freeze-monitor";
 import { log } from "./log";
 import type { StoredMessage } from "./messages";
@@ -14,6 +15,10 @@ import {
 // Two lanes, each of which gives its loads turns, so a large chat holds up no other.
 // Background warming uses lane 1; hashes retain their native-state owner.
 const workers: Array<Worker | null> = [null, null];
+// Adopting a loaded chat can immediately prepare and send its first model
+// request. Sixty such continuations in one tick stall other clients for
+// over 100 ms. Only the final chat results share this budget across lanes.
+const waitForDelivery = batchPerTick(3);
 const affinity = new Map<string, number>();
 const owners = new Map<string, number>();
 const activeLoads = new Map<string, number>();
@@ -50,7 +55,7 @@ function getWorker(lane: number): Worker {
   const entry = existsSync(source) ? source : new URL("./conversation-load-worker.js", import.meta.url);
   const current = new Worker(entry.href, { type: "module" });
   (current as Worker & { unref?: () => void }).unref?.();
-  current.onmessage = ({ data }: MessageEvent<ConversationLoadResponse | ConversationLoadPiece>) => job("receive loaded chat", () => {
+  const receive = (data: ConversationLoadResponse | ConversationLoadPiece) => job("receive loaded chat", () => {
     const request = pending.get(data.requestId);
     if (!request || request.lane !== lane || workers[lane] !== current) return;
     if ("piece" in data) {
@@ -69,6 +74,13 @@ function getWorker(lane: number): Worker {
     }
     request.resolve(data);
   });
+  current.onmessage = ({ data }: MessageEvent<ConversationLoadResponse | ConversationLoadPiece>) => {
+    // Keep the request pending until delivery. A lane that stops in the
+    // meantime rejects it, and receive checks the worker and request again.
+    const wait = "result" in data && data.result && waitForDelivery();
+    if (wait) void wait.then(() => receive(data));
+    else receive(data);
+  };
   current.onerror = event => {
     if (workers[lane] === current) stopLane(lane, `Conversation loader failed: ${event.message}`);
   };
