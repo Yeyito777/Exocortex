@@ -6,6 +6,7 @@
  */
 
 import type { KeyEvent } from "./input";
+import { graphemeBoundaryAtOrAfter, nextGraphemeEnd, previousGraphemeStart } from "./graphemes";
 import type { ConversationSummary, FolderSummary, SidebarItemRef } from "./messages";
 import type { SidebarSelectableItem } from "./sidebar/items";
 import { compareSidebarOrder } from "./sidebar/order";
@@ -314,7 +315,7 @@ function replaceSidebarSearchBarInput(sidebar: SidebarSearchableState, nextInput
   const search = sidebar.search;
   if (!search) return;
   search.barInput = nextInput;
-  search.barCursorPos = nextCursorPos;
+  search.barCursorPos = graphemeBoundaryAtOrAfter(nextInput, nextCursorPos);
   liveSidebarSearchToNearestMatch(sidebar);
 }
 
@@ -457,10 +458,11 @@ export function handleSidebarSearchBarKey(
 
   if (key.type === "backspace") {
     if (search.barCursorPos > 0) {
+      const start = previousGraphemeStart(search.barInput, search.barCursorPos);
       replaceSidebarSearchBarInput(
         sidebar,
-        search.barInput.slice(0, search.barCursorPos - 1) + search.barInput.slice(search.barCursorPos),
-        search.barCursorPos - 1,
+        search.barInput.slice(0, start) + search.barInput.slice(search.barCursorPos),
+        start,
       );
     } else if (search.barInput.length === 0) {
       closeSidebarSearchBar(sidebar, true);
@@ -472,7 +474,7 @@ export function handleSidebarSearchBarKey(
     if (search.barCursorPos < search.barInput.length) {
       replaceSidebarSearchBarInput(
         sidebar,
-        search.barInput.slice(0, search.barCursorPos) + search.barInput.slice(search.barCursorPos + 1),
+        search.barInput.slice(0, search.barCursorPos) + search.barInput.slice(nextGraphemeEnd(search.barInput, search.barCursorPos)),
         search.barCursorPos,
       );
     }
@@ -480,12 +482,12 @@ export function handleSidebarSearchBarKey(
   }
 
   if (key.type === "left") {
-    if (search.barCursorPos > 0) search.barCursorPos--;
+    search.barCursorPos = previousGraphemeStart(search.barInput, search.barCursorPos);
     return { type: "handled" };
   }
 
   if (key.type === "right") {
-    if (search.barCursorPos < search.barInput.length) search.barCursorPos++;
+    search.barCursorPos = nextGraphemeEnd(search.barInput, search.barCursorPos);
     return { type: "handled" };
   }
 

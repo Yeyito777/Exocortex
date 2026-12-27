@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { buildMessageLines } from "./conversation";
 import { stripAnsi } from "./historycursor";
 import { handleFocusedKey } from "./focus";
-import { getSearchBarViewport, handleSearchBarKey, jumpToSearchMatch, openSearchBar } from "./search";
+import { handleSidebarSearchBarKey, openSidebarSearchBar } from "./sidebarsearch";
+import { findSearchMatches, getSearchBarViewport, handleSearchBarKey, jumpToSearchMatch, openSearchBar } from "./search";
 import { createInitialState } from "./state";
 import type { RenderState } from "./state";
 
@@ -126,6 +127,39 @@ describe("chat history search", () => {
     expect(jumpToSearchMatch(state, "forward")).toBe(true);
     expect(state.search?.highlightsVisible).toBe(true);
     expect(state.historyCursor).toEqual(rowColOfTerm(state, "beta", 1));
+  });
+
+  test.each(["history", "sidebar"])("%s search edits whole characters without splitting emoji or accents", target => {
+    const state = setupSearchState();
+    const sidebar = target === "sidebar";
+    if (sidebar) openSidebarSearchBar(state.sidebar, "forward");
+    else openSearchBar(state, "forward");
+    const search = (sidebar ? state.sidebar.search : state.search)!;
+    const press = (key: Parameters<typeof handleSearchBarKey>[1]) => sidebar
+      ? handleSidebarSearchBarKey(state.sidebar, key)
+      : handleSearchBarKey(state, key);
+    press({ type: "paste", text: "x🧑🏽‍💻e\u0301" });
+    press({ type: "left" });
+    expect(search.barCursorPos).toBe("x🧑🏽‍💻".length);
+    press({ type: "backspace" });
+    expect(search.barInput).toBe("xe\u0301");
+    press({ type: "right" });
+    expect(search.barCursorPos).toBe(3);
+    press({ type: "home" });
+    press({ type: "right" });
+    press({ type: "delete" });
+    expect(search.barInput).toBe("x");
+  });
+
+  test("lowercase expansion keeps cursor and highlights in original text coordinates", () => {
+    const state = setupSearchState();
+    state.historyLines = ["İstanbul", "a needle"];
+    openSearchBar(state, "forward");
+    handleSearchBarKey(state, { type: "paste", text: "needle" });
+    expect(state.historyCursor).toEqual({ row: 1, col: 2 });
+    expect(findSearchMatches("İ İx", "İx")).toEqual([{ from: 2, to: 4 }]);
+    expect(findSearchMatches("İİİ", "İİ")).toEqual([{ from: 0, to: 2 }, { from: 1, to: 3 }]);
+    expect(findSearchMatches("i\u0307x", "İx")).toEqual([{ from: 0, to: 3 }]);
   });
 
   test("search bar viewport uses terminal width for wide input", () => {

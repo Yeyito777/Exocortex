@@ -9,6 +9,7 @@
  */
 
 import type { KeyEvent } from "./input";
+import { graphemeBoundaryAtOrAfter, nextGraphemeEnd, previousGraphemeStart } from "./graphemes";
 import type { RenderState, SearchState } from "./state";
 import { focusBtw, focusHistory } from "./state";
 import { ensureCursorVisible, stripAnsi } from "./historycursor";
@@ -149,7 +150,7 @@ function replaceBarInput(state: RenderState, nextInput: string, nextCursorPos: n
   const search = state.search;
   if (!search) return;
   search.barInput = nextInput;
-  search.barCursorPos = nextCursorPos;
+  search.barCursorPos = graphemeBoundaryAtOrAfter(nextInput, nextCursorPos);
   liveSearchToNearestMatch(state);
 }
 
@@ -297,10 +298,11 @@ export function handleSearchBarKey(state: RenderState, key: KeyEvent): SearchKey
 
   if (key.type === "backspace") {
     if (search.barCursorPos > 0) {
+      const start = previousGraphemeStart(search.barInput, search.barCursorPos);
       replaceBarInput(
         state,
-        search.barInput.slice(0, search.barCursorPos - 1) + search.barInput.slice(search.barCursorPos),
-        search.barCursorPos - 1,
+        search.barInput.slice(0, start) + search.barInput.slice(search.barCursorPos),
+        start,
       );
     } else if (search.barInput.length === 0) {
       closeSearchBar(state, true);
@@ -312,7 +314,7 @@ export function handleSearchBarKey(state: RenderState, key: KeyEvent): SearchKey
     if (search.barCursorPos < search.barInput.length) {
       replaceBarInput(
         state,
-        search.barInput.slice(0, search.barCursorPos) + search.barInput.slice(search.barCursorPos + 1),
+        search.barInput.slice(0, search.barCursorPos) + search.barInput.slice(nextGraphemeEnd(search.barInput, search.barCursorPos)),
         search.barCursorPos,
       );
     }
@@ -320,12 +322,12 @@ export function handleSearchBarKey(state: RenderState, key: KeyEvent): SearchKey
   }
 
   if (key.type === "left") {
-    if (search.barCursorPos > 0) search.barCursorPos--;
+    search.barCursorPos = previousGraphemeStart(search.barInput, search.barCursorPos);
     return { type: "handled" };
   }
 
   if (key.type === "right") {
-    if (search.barCursorPos < search.barInput.length) search.barCursorPos++;
+    search.barCursorPos = nextGraphemeEnd(search.barInput, search.barCursorPos);
     return { type: "handled" };
   }
 
