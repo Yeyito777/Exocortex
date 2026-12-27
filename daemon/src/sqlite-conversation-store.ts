@@ -3716,7 +3716,11 @@ export class SqliteConversationStore implements ConversationRepository {
       if (!this.has(id)) return;
       yield true;
       const rows = this.toolOutputRows(id);
-      for (let start = 0; start < rows.length; start += 32) yield* this.verifiedToolOutputs(id, rows.slice(start, start + 32));
+      // Ask for four batches at once. Still verify and keep only 32 results at a time.
+      for (let start = 0; start < rows.length; start += 32) {
+        if (start % 128 === 0) this.ahead?.toolResults(id, rows.slice(start, start + 128));
+        yield* this.verifiedToolOutputs(id, rows.slice(start, start + 32));
+      }
     } finally { this.db.exec("ROLLBACK"); }
   }
 
@@ -3735,6 +3739,7 @@ export class SqliteConversationStore implements ConversationRepository {
     } else {
       rows.push(...this.toolOutputRows(id));
     }
+    this.ahead?.toolResults(id, rows);
     return this.verifiedToolOutputs(id, rows);
   }
 

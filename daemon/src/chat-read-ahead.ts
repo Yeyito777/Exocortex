@@ -51,19 +51,26 @@ export class RowPages {
     this.page = Buffer.allocUnsafe(size);
   }
 
-  /** Ask for the pages of a table's rows from `from` to `to`, both included. Returns how many were asked for. */
-  ask(root: number, from: Key, to: Key): number {
+  /** Ask for a range, both ends included. With sorted `only` keys, limit overflow to those rows. */
+  ask(root: number, from: Key, to: Key, only?: readonly Key[]): number {
     const id = Buffer.from(from[0]);
     let asked = 0, level = [root];
     const runs: Array<[page: number, count: number]> = [];
     for (let depth = 0; level.length > 0 && depth < MAX_DEPTH; depth++) {
       const below: number[] = [];
-      for (const number of level) if (this.file.read(number, this.page)) this.visit(id, from, to, below, runs);
+      for (const number of level) if (this.file.read(number, this.page)) this.visit(id, from, to, below, runs, only);
       for (const number of below) this.file.ask(number, 1);
       asked += below.length;
       level = below;
     }
-    for (const [page, count] of runs) { this.file.ask(page, count); asked += count; }
+    for (const [page, count] of runs) {
+      // A batch of tool outputs may contain many huge results. Keep the
+      // speculation for the entire batch within one long row's allowance.
+      const take = only ? Math.min(count, MAX_RUN - asked) : count;
+      if (take <= 0) break;
+      this.file.ask(page, take);
+      asked += take;
+    }
     return asked;
   }
 
@@ -172,7 +179,7 @@ export class RowPages {
     return count;
   }
 
-  private visit(id: Buffer, from: Key, to: Key, below: number[], runs: Array<[number, number]>): void {
+  private visit(id: Buffer, from: Key, to: Key, below: number[], runs: Array<[number, number]>, only?: readonly Key[]): void {
     const { page } = this, leaf = page[0] === LEAF_INDEX_PAGE;
     if (!leaf && page[0] !== INTERIOR_INDEX_PAGE) return;
     const cells = page.readUInt16BE(3), pointers = leaf ? 8 : 12;
@@ -197,9 +204,21 @@ export class RowPages {
       const length = this.varint();
       if (length <= this.most) continue;
       const kept = this.least + (length - this.least) % (this.usable - 4), local = kept <= this.most ? kept : this.least;
-      if (this.at + local + 4 > this.size) continue;
-      runs.push([page.readUInt32BE(this.at + local), Math.min(MAX_RUN, Math.ceil((length - local) / (this.usable - 4)))]);
+      const pointer = this.at + local;
+      if (pointer + 4 > this.size || (only && !this.selected(start, id, only))) continue;
+      runs.push([page.readUInt32BE(pointer), Math.min(MAX_RUN, Math.ceil((length - local) / (this.usable - 4)))]);
     }
+  }
+
+  private selected(start: number, id: Buffer, keys: readonly Key[]): boolean {
+    let low = 0;
+    for (let high = keys.length; low < high;) {
+      const middle = (low + high) >> 1;
+      const order = this.compare(start, id, keys[middle]!);
+      if (!order) return true;
+      if (order < 0) high = middle; else low = middle + 1;
+    }
+    return false;
   }
 
   /** The row at `start` against a key: 0 when it begins with it. */
@@ -270,6 +289,7 @@ export class ChatReadAhead {
   private roots: number[] = [];
   private displayRoots: number[] = [];
   private partsRoot?: number;
+  private blobsRoot?: number;
   /** Display entries from this one on have been asked for, and how many come next. */
   private entries = { id: "", from: 0, step: 0 };
   private id = "";
@@ -290,6 +310,17 @@ export class ChatReadAhead {
       for (const root of this.roots) this.pages!.ask(root, [id, this.asked], [id, end - 1]);
       this.asked = end;
     }
+  }
+
+  /** For nearby results, ask for just their payloads. A handful of
+   * point reads costs less than walking the tree a second time. */
+  toolResults(id: string, rows: readonly { message_sequence: number }[]): void {
+    if (process.platform !== "linux" || rows.length < 16 || rows.length > STEP_ROWS) return;
+    const keys = rows.map(row => [id, row.message_sequence] as const).sort((a, b) => a[1] - b[1]);
+    const first = keys[0]!, last = keys.at(-1)!;
+    if (last[1] - first[1] >= STEP_ROWS) return;
+    this.open();
+    if (this.blobsRoot) this.pages!.ask(this.blobsRoot, first, last, keys);
   }
 
   /** The reader starts at the display entry `last` and goes back, as far as its page reaches. */
@@ -339,7 +370,10 @@ export class ChatReadAhead {
     this.pages = new RowPages(filePages(this.path, size, this.sharedFile), size);
     const rootsOf = (names: string[]) => names.flatMap(name =>
       this.db.query<{ rootpage: number }, [string]>("SELECT rootpage FROM sqlite_master WHERE name=?").get(name)?.rootpage ?? []);
-    this.roots = rootsOf(["messages", "message_integrity", "message_blobs", "message_blob_aliases"]);
+    this.roots = rootsOf(["messages", "message_integrity"]);
+    this.blobsRoot = rootsOf(["message_blobs"])[0];
+    if (this.blobsRoot) this.roots.push(this.blobsRoot);
+    this.roots.push(...rootsOf(["message_blob_aliases"]));
     this.partsRoot = rootsOf(["display_parts"])[0];
     this.displayRoots = rootsOf(["display_entries", "display_integrity", "sqlite_autoindex_display_parts_1"]);
   }

@@ -80,6 +80,31 @@ test("the pages asked for are all that a range is read from, and few others", ()
   expect(pages.size).toBeLessThan(6);
 }));
 
+test("asking for tool results leaves unrelated message overflow alone", () => withDatabase((db, path) => {
+  const insert = db.prepare("INSERT INTO message_blobs VALUES ('chat', ?, ?)");
+  for (let i = 0; i < 32; i++) insert.run(i, (i % 2 ? "x" : "y").repeat(4_000));
+  db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+  const bytes = readFileSync(path);
+  const { file, pages } = recorded(bytes);
+  const ahead = new ChatReadAhead(db, path), ask = RowPages.prototype.ask;
+  const rows = Array.from({ length: 16 }, (_, i) => ({ message_sequence: 30 - 2 * i }));
+  RowPages.prototype.ask = (...args) => ask.call(new RowPages(file, SIZE), ...args);
+  try {
+    ahead.toolResults("chat", rows.slice(0, 2));
+    ahead.toolResults("chat", [...rows, { message_sequence: 10_000 }]);
+    expect(pages.size).toBe(0);
+    ahead.toolResults("chat", rows);
+  } finally { RowPages.prototype.ask = ask; }
+  const overflow = db.query<{ pageno: number }, []>(
+    "SELECT pageno FROM dbstat WHERE name='message_blobs' AND path LIKE '%+000000'",
+  ).all();
+  expect(overflow).toHaveLength(32);
+  for (const { pageno } of overflow) {
+    const payload = (pageno - 1) * SIZE + 4;
+    expect(pages.has(pageno)).toBe(bytes[payload] === "y".charCodeAt(0));
+  }
+}));
+
 test("pages that hold something else by now do no harm", () => {
   let seed = 1;
   const random = () => (seed = seed * 48_271 % 2_147_483_647);

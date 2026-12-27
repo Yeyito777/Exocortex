@@ -107,7 +107,7 @@ async function openRead<Head>(what: "display" | "tools", id: string, path: strin
   const read = ++nextRead;
   const state: { failure?: string } = {};
   open.set(read, state);
-  const file = process.platform === "linux" && what === "display" ? await readAheadFile(path) : undefined;
+  const file = process.platform === "linux" ? await readAheadFile(path) : undefined;
   if (state.failure !== undefined) throw new Error(state.failure);
   const answer = await ask({ type: "open", read, what, path, id, file });
   if (answer.type !== "head" || answer.head === null) { ended(read); return null; }
