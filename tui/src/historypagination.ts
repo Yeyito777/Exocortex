@@ -1,8 +1,8 @@
 import { inlineImagesActive, inlineImageCellSize } from "./inlineimages";
 import { getViewStart } from "./chatscroll";
 import { conversationScrollRestoreMissingTurns } from "./conversationscroll/position";
-import type { HistoryViewport } from "./protocol";
-import type { Message } from "./messages";
+import type { DisplayEntry, HistoryViewport } from "./protocol";
+import type { AIMessage, Block, Message } from "./messages";
 import { chatViewActive, type RenderState } from "./state";
 
 export const INITIAL_BUFFER_ADDITIONAL_TURNS = 10;
@@ -210,6 +210,46 @@ export function shouldLoadOlderHistory(state: RenderState): boolean {
   const screens = state.scrollOffset > 0 ? 4 : chatViewActive(state) ? 0.25 : 0.5;
   const thresholdRows = Math.max(3, Math.ceil(state.layout.messageAreaHeight * screens));
   return getViewStart(state) - openingWindowLeadRows(state) <= thresholdRows;
+}
+
+/**
+ * A refresh starting inside an entry uses stored block coordinates. The
+ * existing Chat view may have replaced a whole run with one placeholder.
+ * It may also belong to an older reply at the same index after a rewind.
+ * Compare the overlap before joining, allowing live reply text corrections.
+ */
+export function retainedAssistantPrefix(
+  loaded: AIMessage,
+  incoming: Extract<DisplayEntry, { type: "ai" }>,
+  start: number,
+  cut: number,
+): AIMessage | null {
+  if (start >= cut || loaded.metadata?.startedAt !== incoming.metadata?.startedAt) return null;
+  const blocks: Block[] = [];
+  let at = start;
+  for (const block of loaded.blocks) {
+    if (block.type === "thinking" && block.elided?.end !== undefined) {
+      const run = block.elided;
+      const end = block.elided.end;
+      if (run.block !== at || end <= at) return null;
+      if (at < cut) blocks.push(end <= cut ? block : { ...block, elided: { ...run, end: cut } });
+      at = end;
+      continue;
+    }
+    if (at < cut) blocks.push(block);
+    else {
+      // Unlike Chat ranges, a partial update always has one block per position.
+      const next = incoming.blocks[at - cut];
+      if (!next) break;
+      if (block.type !== next.type) return null;
+      if ("toolCallId" in block && "toolCallId" in next
+          && (next.toolCallId !== block.toolCallId || next.toolName !== block.toolName)) return null;
+      if (block.type === "thinking" && next.type === "thinking"
+          && !block.elided && !next.elided && block.text !== next.text) return null;
+    }
+    at++;
+  }
+  return at < cut ? null : { ...loaded, blocks };
 }
 
 /**

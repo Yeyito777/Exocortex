@@ -38,7 +38,7 @@ import {
 import { applyConversationUnwound } from "./editmessage";
 import { pushDisplayEntries } from "./events/display";
 import { preserveViewportAcrossHistoryMutation, preserveViewportAcrossTurnEnd } from "./chatscroll";
-import { joinSplitAssistantEntry } from "./historypagination";
+import { joinSplitAssistantEntry, retainedAssistantPrefix } from "./historypagination";
 import { completeInitialConversationBackfill } from "./conversationscroll";
 import { CONV_SCOPED, observeStreamSeq } from "./events/stream-sequence";
 import {
@@ -503,11 +503,11 @@ export function handleEvent(
             prefix.push(currentMessages[prefixEnd++]!);
           }
           const loaded = currentMessages[prefixEnd];
-          const headBlocks = eventHistoryStartBlockIndex - (prefixEntryCount === 0 ? previousHistoryStartBlockIndex : 0);
           const firstIncoming = event.entries.find((entry) => entry.type !== "system_instructions");
-          if (loaded?.role === "assistant" && firstIncoming?.type === "ai"
-              && headBlocks > 0 && headBlocks <= loaded.blocks.length) {
-            preservedPrefix = [...prefix, { ...loaded, blocks: loaded.blocks.slice(0, headBlocks) }];
+          if (loaded?.role === "assistant" && firstIncoming?.type === "ai") {
+            const start = prefixEntryCount === 0 ? previousHistoryStartBlockIndex : 0;
+            const head = retainedAssistantPrefix(loaded, firstIncoming, start, eventHistoryStartBlockIndex);
+            if (head) preservedPrefix = [...prefix, head];
           }
         }
       }

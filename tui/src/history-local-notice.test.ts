@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import { handleEvent, type DaemonActions } from "./events";
-import { createMessageMetadata, type Message } from "./messages";
+import { createMessageMetadata, type AIMessage, type Block, type Message } from "./messages";
 import { createInitialState, pushSystemMessage } from "./state";
 
 const daemon: DaemonActions = {
@@ -52,5 +52,55 @@ describe("history_updated keeps the loaded prefix by daemon entry, not by row", 
       historyStartIndex: 5, historyStartBlockIndex: 1, historyStartUserIndex: 3, hasOlderHistory: true,
     } as never, state, daemon);
     expect(state.messages.map(label)).toEqual(["U:u0", "A:a1", "U:u2", "A:a3", "system:Effort set to high", "U:u4", "A:a5|a5b"]);
+  });
+});
+
+describe("a partial history refresh after switching between Chat and work", () => {
+  const text = (text: string): Block => ({ type: "text", text });
+  const result = (toolCallId: string): Block => ({ type: "tool_result", toolName: "read", toolCallId, output: "", isError: false });
+  const range = (block: number, end: number): Block => ({ type: "thinking", text: "", elided: { entry: 5, block, end, tool: true } });
+  const refresh = (old: Block[], start: number, next: Block[], previousStart = 0, oldTime?: number, newTime = oldTime) => {
+    const state = createInitialState();
+    state.convId = "c";
+    const meta = (at?: number) => at === undefined ? null : createMessageMetadata(at, "m");
+    state.historyStartIndex = 5;
+    state.historyStartBlockIndex = previousStart;
+    state.historyStartUserIndex = 3;
+    state.historyHasOlder = true;
+    state.messages = [{ role: "assistant", blocks: old, metadata: meta(oldTime) }];
+    handleEvent({
+      type: "history_updated", convId: "c", entries: [{ type: "ai", blocks: next, metadata: meta(newTime) }],
+      historyStartIndex: 5, historyStartBlockIndex: start, historyStartUserIndex: 3, historyTotalEntries: 6,
+      hasOlderHistory: true, contextTokens: 0, toolOutputsIncluded: false,
+    }, state, daemon);
+    expect(state.messages).toHaveLength(1);
+    return { start: state.historyStartBlockIndex, blocks: (state.messages[0] as AIMessage).blocks };
+  };
+
+  test("keeps the real block count of a hidden run, replacing the visible tail only once", () => {
+    const old = [range(2, 4), text("old"), text("tail")];
+    expect(refresh(old, 4, [text("new")], 2)).toEqual({ start: 2, blocks: [range(2, 4), text("new")] });
+    expect(refresh([range(0, 8), text("old")], 8, [text("new")])).toEqual({ start: 0, blocks: [range(0, 8), text("new")] });
+  });
+
+  test("work loaded from inside a run replaces only its suffix", () => {
+    const old = range(0, 5);
+    const tail = [result("last"), text("done")];
+    expect(refresh([old, text("done")], 4, tail)).toEqual({ start: 0, blocks: [range(0, 4), ...tail] });
+    expect(old).toEqual(range(0, 5));
+  });
+
+  test("does not join a replacement answer onto the work of the previous turn", () => {
+    const tail = [text("new")];
+    expect(refresh([text("stale"), text("old")], 1, tail, 0, 11, 12)).toEqual({ start: 1, blocks: tail });
+  });
+
+  for (const clock of [undefined, 42]) test(`checks overlapping tool identities with clock ${clock}`, () => {
+    const tail = [result("new"), text("corrected")];
+    const old = [text("before"), result("old"), text("draft")];
+    expect(refresh(old, 3, tail, 2, clock)).toEqual({ start: 3, blocks: tail });
+    expect(refresh([text("before"), result("new"), text("draft")], 3, tail, 2, clock))
+      .toEqual({ start: 2, blocks: [text("before"), ...tail] });
+    expect(refresh([text("before")], 3, tail, 2, clock)).toEqual({ start: 2, blocks: [text("before"), ...tail] });
   });
 });
