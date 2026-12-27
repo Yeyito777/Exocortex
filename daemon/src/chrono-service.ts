@@ -166,11 +166,7 @@ export interface CreateScheduleInput {
 export interface AdoptScheduleInput {
   scheduleId: string;
   ownerConversationId: string;
-  hardWake?: {
-    when?: "failure" | "always";
-    message?: string;
-    includeOutput?: boolean;
-  };
+  hardWake?: CreateScheduleInput["hardWake"];
 }
 
 type ConversationChanged = (conversationId: string) => void;
@@ -1052,6 +1048,18 @@ export function cancelDeferredChronoSleep(conversationId: string): boolean {
   return sleeps.length > 0;
 }
 
+function commandHardWake(input: CreateScheduleInput | AdoptScheduleInput, adoptedTitle?: string): CommandHardWake {
+  const when = input.hardWake?.when ?? "failure";
+  return {
+    conversationId: input.ownerConversationId,
+    when,
+    message: input.hardWake?.message?.trim() || (adoptedTitle !== undefined && when === "failure"
+      ? `The Chrono automation '${adoptedTitle}' failed. Investigate and recover it.`
+      : "Investigate the scheduled command result and take appropriate action."),
+    includeOutput: input.hardWake?.includeOutput ?? true,
+  };
+}
+
 /** Validate a wake and build its schedule without installing it. */
 function buildChronoSchedule(input: CreateScheduleInput, now: number): { schedule?: ChronoSchedule; error?: string } {
   const when = parseAt(input.at, input.afterSeconds, now);
@@ -1080,14 +1088,7 @@ function buildChronoSchedule(input: CreateScheduleInput, now: number): { schedul
       kind: "command",
       command: input.command!.trim(),
       timeoutMs: Math.round(timeoutSeconds * 1000),
-      ...(input.hardWake ? {
-        hardWake: {
-          conversationId: input.ownerConversationId,
-          when: input.hardWake.when ?? "failure",
-          message: input.hardWake.message?.trim() || "Investigate the scheduled command result and take appropriate action.",
-          includeOutput: input.hardWake.includeOutput !== false,
-        },
-      } : {}),
+      ...(input.hardWake ? { hardWake: commandHardWake(input) } : {}),
     };
   }
 
@@ -1218,13 +1219,7 @@ async function confirmAdoption(schedule: ChronoSchedule): Promise<{ schedule?: C
 export async function adoptChronoSchedule(input: AdoptScheduleInput): Promise<{ schedule?: ChronoSchedule; error?: string }> {
   const schedule = schedules.get(input.scheduleId);
   if (!schedule) return { error: `Chrono schedule not found: ${input.scheduleId}` };
-  const hardWake: CommandHardWake = {
-    conversationId: input.ownerConversationId,
-    when: input.hardWake?.when ?? "failure",
-    message: input.hardWake?.message?.trim()
-      || `The Chrono automation '${schedule.title}' failed. Investigate and recover it.`,
-    includeOutput: input.hardWake?.includeOutput ?? true,
-  };
+  const hardWake = commandHardWake(input, schedule.title);
   if (schedule.ownerConversationId) {
     if (schedule.ownerConversationId === input.ownerConversationId && schedule.target.kind === "command"
         && unconfirmedAdoptions.has(schedule.target)) {

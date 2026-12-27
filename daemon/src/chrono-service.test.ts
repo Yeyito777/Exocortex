@@ -1448,6 +1448,23 @@ describe("Chrono scheduler", () => {
     },
   );
 
+  test("adopting a command with always escalation does not report success as a failure", async () => {
+    await startChronoService();
+    const owner = makeConversation("adopt-success"), id = "chrono:migrated:successful";
+    const nextAt = Date.now() + 60_000;
+    installMigratedSchedule({
+      id, title: "Daily summary", createdAt: Date.now(), nextAt,
+      target: { kind: "command", command: "exit 0", timeoutMs: 30_000 }, source: "legacy-cron",
+    });
+    const result = await adoptChronoSchedule({ scheduleId: id, ownerConversationId: owner, hardWake: { when: "always" } });
+    expect(result.error).toBeUndefined();
+    await chronoInternalsForTest.processPendingAndDue(nextAt);
+    await waitUntil(() => getQueuedMessages(owner).length === 1);
+    const text = getQueuedMessages(owner)[0].text;
+    expect(text).toContain("Scheduled command completed.");
+    expect(text).not.toContain("failed");
+  });
+
   test("adopts an ownerless command schedule and assigns failure escalation", async () => {
     const owner = makeConversation("adopt");
     const id = "chrono:migrated:test-adopt";
