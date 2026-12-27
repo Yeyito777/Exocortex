@@ -1,4 +1,5 @@
-import { describe, expect, setSystemTime, test } from "bun:test";
+import { describe, expect, setSystemTime, spyOn, test } from "bun:test";
+import * as chatrefs from "./chatrefs";
 import { createPendingAI } from "./messages";
 import { advanceDeferredHistoryRender, hasDeferredHistoryRenderWork, invalidateHistoryRenderCache } from "./historylayout";
 import { render } from "./render";
@@ -1833,6 +1834,31 @@ describe("render caching and frame diffing", () => {
     captureRenderOutput(state);
 
     expect(stripAnsi(state.historyLines[viewStart])).toContain("L08");
+  });
+
+  test("only projects decorations in view across a paste of titled chat IDs", () => {
+    const state = makeState();
+    state.sidebar.open = false;
+    state.vim.mode = "insert";
+    const id = "1700000000000-madeup";
+    state.sidebar.conversations = [{
+      id, provider: state.provider, model: state.model,
+      effort: state.effort, fastMode: state.fastMode, createdAt: 1, updatedAt: 2,
+      messageCount: 1, title: "Before lunch", marked: false,
+      pinned: false, streaming: false, unread: false, sortOrder: 0,
+    }];
+    state.inputBuffer = (id + " /go\n").repeat(200) + "last";
+    state.cursorPos = state.inputBuffer.length;
+    const offsets = spyOn(chatrefs, "chatOffset");
+    try {
+      const out = captureRenderOutput(state);
+      expect(out).toContain(theme.command + "/go" + theme.reset);
+      expect(out).toContain(theme.accent + "[Before lunch]" + theme.reset);
+      expect(out).toContain("last");
+      expect(offsets.mock.calls.length).toBeLessThan(30);
+    } finally {
+      offsets.mockRestore();
+    }
   });
 
   test("keeps macro highlighting active while voice placeholders are rendered", () => {

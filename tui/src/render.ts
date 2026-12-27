@@ -1596,16 +1596,25 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   const { refs } = displayPrompt;
   const coloredInputLines = voicePrompts.length > 0 || refs.length > 0
     ? (() => {
-      const commandRanges = getPromptHighlightRanges(state, renderedPrompt.buffer)
-        .map(range => ({ ...range, color: range.color ?? theme.command }));
-      const voiceRanges = getVoicePromptRanges(state.inputBuffer, voicePrompts)
-        .map(range => ({ ...range, color: theme.accent }));
-      const ranges = [...commandRanges, ...voiceRanges].map(range => ({
-        start: chatOffset(refs, range.start), end: chatOffset(refs, range.end), color: range.color,
-      }));
       const start = lineStarts[0] ?? 0;
       const end = (lineStarts.at(-1) ?? 0) + (inputLines.at(-1)?.length ?? 0);
-      for (const ref of rowSpans(refs, start, end - start)) {
+      const visibleRefs = rowSpans(refs, start, end - start);
+      // Filter in the original buffer before walking the chat references
+      // for each range. A wrapped title can extend past the last visible row.
+      const from = chatOffset(refs, start, true);
+      const to = chatOffset(refs, Math.max(end, visibleRefs.at(-1)?.end ?? 0), true);
+      const ranges: Array<{ start: number; end: number; color: string }> = [];
+      function decorate(spans: Array<{ start: number; end: number; color?: string }>, color: string) {
+        for (const span of spans) {
+          if (span.end <= from || span.start >= to) continue;
+          ranges.push({
+            start: chatOffset(refs, span.start), end: chatOffset(refs, span.end), color: span.color ?? color,
+          });
+        }
+      }
+      decorate(getPromptHighlightRanges(state, renderedPrompt.buffer), theme.command);
+      decorate(getVoicePromptRanges(state.inputBuffer, voicePrompts), theme.accent);
+      for (const ref of visibleRefs) {
         ranges.push({ start: ref.start, end: ref.end, color: theme.accent });
       }
       return inputLines.map((line, idx) => colorPlainPromptDecorations(line, lineStarts[idx], ranges));
