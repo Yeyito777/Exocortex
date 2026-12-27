@@ -249,13 +249,15 @@ const presses = async (name: string, look: (screen: TerminalScreen) => string, k
 };
 await group("sidebar", async () => {
   click(tui, title(0)); await tui.until(shows(title(0))); await tui.quiet();
-  const before = selected(tui.screen);
-  tui.write("j"); await tui.quiet();
-  if (selected(tui.screen) === before) { tui.write("\n"); await tui.quiet(); } // The click left the focus in the chat.
   for (const place of ["top level", "big folder"]) {
     if (place === "big folder") { click(tui, "subagents/"); await tui.quiet(300); }
     await presses(`sidebar down, ${place}`, selected, () => "j", 25, 33);
     await presses(`sidebar up, ${place}`, selected, () => "k", 20, 33);
+    // Starting at BENCH000, 25 down and 20 up must leave the cursor
+    // five entries below it. Don't report a run that typed into the chat.
+    if (place === "top level" && !tui.rows().some(row => row.startsWith("▸") && row.slice(0, 27).includes(title(5)))) {
+      throw new Error("sidebar cursor did not reach " + title(5));
+    }
     if (place === "big folder") {
       await presses(`sidebar half page down, ${place}`, selected, () => "\x04", 60, 50);
       await presses(`sidebar half page up, ${place}`, selected, () => "\x15", 60, 50);
