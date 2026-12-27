@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PromptDraftStore } from "./promptdrafts";
@@ -113,6 +113,46 @@ describe("prompt drafts", () => {
     utimesSync(join(dir, "7.json"), longAgo, longAgo);
     expect(new PromptDraftStore(dir, { pid: 9, isAlive: dead }).claim()).toBeNull();
     expect(readdirSync(dir)).toEqual([]);
+  });
+
+  test("a temporarily unreadable draft waits for another start, even across an exec", () => {
+    if (process.platform === "win32" || process.getuid?.() === 0) return;
+    for (const owner of [100, 200]) {
+      const dir = tempDir();
+      mkdirSync(dir);
+      const path = join(dir, `${owner}.json`);
+      writeFileSync(path, JSON.stringify({ format: 1, text: "prior draft", cursor: 2 }));
+      const before = new Date(Date.now() - 1000);
+      utimesSync(path, before, before);
+      chmodSync(path, 0);
+      const restart = new PromptDraftStore(dir, { pid: 100, isAlive: dead });
+      expect(restart.claim()).toBeNull();
+      restart.observe("new draft", 3);
+      restart.flushSync();
+      expect(existsSync(path)).toBe(true);
+      chmodSync(path, 0o600);
+      const alive = (pid: number) => pid === 100;
+      expect(new PromptDraftStore(dir, { pid: 300, isAlive: alive }).claim()?.text).toBe(owner === 100 ? undefined : "prior draft");
+      const again = new PromptDraftStore(dir, { pid: 100, isAlive: alive });
+      expect(again.claim()?.text).toBe("new draft");
+      again.observe("", 0);
+      again.flushSync();
+      if (owner === 100) expect(new PromptDraftStore(dir, { pid: 400, isAlive: dead }).claim()?.text).toBe("prior draft");
+    }
+  });
+
+  test("a newer draft format is left for a compatible TUI when an older draft is claimed", () => {
+    const dir = tempDir();
+    mkdirSync(dir);
+    const future = join(dir, "100.json");
+    const raw = JSON.stringify({ format: 2, text: "newer format", cursor: 5 });
+    writeFileSync(future, raw);
+    writeFileSync(join(dir, "200.json"), JSON.stringify({ format: 1, text: "supported" }));
+    const restart = new PromptDraftStore(dir, { pid: 100, isAlive: dead });
+    expect(restart.claim()?.text).toBe("supported");
+    expect(readFileSync(future, "utf8")).toBe(raw);
+    expect(new PromptDraftStore(dir, { pid: 300, isAlive: dead }).claim()?.text).toBe("supported");
+    expect(readFileSync(future, "utf8")).toBe(raw);
   });
 
   test("a missing directory is just no draft", () => {

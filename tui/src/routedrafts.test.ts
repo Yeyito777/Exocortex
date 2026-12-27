@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { confirmEditMessage, openEditMessageModal } from "./editmessage";
@@ -74,4 +74,20 @@ test("the switch notice survives a fresh layout and clears independently of the 
   expect(visible()).toContain("2 messages to the local daemon weren't confirmed. Kept.");
   state.routeNotices = [];
   expect(visible()).toBe(before);
+});
+
+test("a newer unconfirmed-message format survives startup and another route save", () => {
+  dir = mkdtempSync(join(tmpdir(), "route-drafts-"));
+  const path = join(dir, "100.json");
+  const raw = JSON.stringify({ format: 2, drafts: [{ route: "ssh:remote", text: "keep me" }] });
+  writeFileSync(path, raw);
+  const store = new RouteDraftStore(dir, { pid: 100, isAlive: dead });
+  expect(store.forRoute("ssh:remote").size).toBe(0);
+  store.forRoute("local").set({ role: "user", text: "new text", metadata: null }, "other");
+  store.save();
+  store.flushSync();
+  expect(readFileSync(path, "utf8")).toBe(raw);
+  const next = new RouteDraftStore(dir, { pid: 200, isAlive: dead });
+  expect([...next.forRoute("local").keys()].map(m => m.text)).toEqual(["new text"]);
+  expect(readFileSync(path, "utf8")).toBe(raw);
 });

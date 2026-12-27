@@ -52,9 +52,10 @@ function processAlive(pid: number): boolean {
   }
 }
 
-function parseDraft(raw: string): PromptDraft | null {
+function parseDraft(raw: string): PromptDraft | null | undefined {
   try {
     const data = JSON.parse(raw) as { format?: unknown; text?: unknown; cursor?: unknown };
+    if (typeof data.format === "number" && data.format > FORMAT) return undefined;
     if (data.format !== FORMAT || typeof data.text !== "string" || data.text.length === 0) return null;
     const cursor = typeof data.cursor === "number" && Number.isInteger(data.cursor)
       ? Math.max(0, Math.min(data.cursor, data.text.length))
@@ -71,14 +72,20 @@ export class DraftFile {
   private readonly pid: number;
   private readonly isAlive: (pid: number) => boolean;
   readonly now: () => number;
-  private readonly ownPath: string;
-  readonly file: BackgroundFile;
+  file: BackgroundFile;
   constructor(private readonly dir: string, options: PromptDraftStoreOptions = {}) {
     this.pid = options.pid ?? process.pid;
     this.isAlive = options.isAlive ?? processAlive;
     this.now = options.now ?? Date.now;
-    this.ownPath = join(dir, `${this.pid}.json`);
-    this.file = new BackgroundFile(this.ownPath);
+    this.file = new BackgroundFile(join(dir, `${this.pid}.json`));
+  }
+
+  // Leave an unreadable or newer-format file in place, even after an exec
+  // with the same PID. The alternate slot still belongs to this process.
+  private leaveInPlace(path: string): void {
+    if (path === this.file.path) {
+      this.file = new BackgroundFile(join(this.dir, `${this.pid}.${crypto.randomUUID()}.json`));
+    }
   }
 
   /**
@@ -86,20 +93,21 @@ export class DraftFile {
    * It becomes this TUI's draft file, so a crash before the next edit
    * still keeps it.
    */
-  claim<T>(parse: (raw: string) => T | null): T | null {
+  claim<T>(parse: (raw: string) => T | null | undefined): T | null {
     let names: string[];
     try {
       names = readdirSync(this.dir);
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") this.leaveInPlace(this.file.path);
       return null;
     }
-    const orphans: { path: string; mtimeMs: number }[] = [];
+    const orphans: { path: string; own: boolean; mtimeMs: number }[] = [];
     for (const name of names) {
       const path = join(this.dir, name);
-      const match = /^(\d+)\.json$/.exec(name);
+      const match = /^(\d+)(?:\.[a-f0-9-]{36})?\.json$/.exec(name);
       if (!match) {
         // A temp file a crash left behind.
-        if ((name.endsWith(".tmp") || /^\.\d+\.\d+\.json\.tmp\.[a-f0-9-]+\.discard$/.test(name))
+        if ((name.endsWith(".tmp") || /^\.\d+\.\d+(?:\.[a-f0-9-]{36})?\.json\.tmp\.[a-f0-9-]+\.discard$/.test(name))
           && !this.tempOwnerAlive(name)) {
           // An interrupted removal can leave the retired file or an empty exit guard.
           try { rmSync(path, { force: true }); }
@@ -110,13 +118,13 @@ export class DraftFile {
       const pid = Number(match[1]);
       if (pid !== this.pid && this.isAlive(pid)) continue;
       try {
-        orphans.push({ path, mtimeMs: statSync(path).mtimeMs });
-      } catch { /* gone meanwhile */ }
+        orphans.push({ path, own: pid === this.pid, mtimeMs: statSync(path).mtimeMs });
+      } catch { this.leaveInPlace(path); }
     }
     // Renaming a newer orphan over our own draft would destroy the latter.
     // Give our file priority before applying the count limit, too.
     orphans.sort((a, b) =>
-      Number(b.path === this.ownPath) - Number(a.path === this.ownPath) || b.mtimeMs - a.mtimeMs,
+      Number(b.own) - Number(a.own) || b.mtimeMs - a.mtimeMs,
     );
     const cutoff = this.now() - MAX_DRAFT_AGE_MS;
     const kept = orphans.filter((orphan, index) => {
@@ -125,16 +133,22 @@ export class DraftFile {
       return false;
     });
     for (const orphan of kept) {
-      let draft: T | null = null;
+      // Only a successful read of a known, damaged format permits removal.
+      let draft: T | null | undefined;
       try {
         draft = parse(readFileSync(orphan.path, "utf8"));
-      } catch { /* gone meanwhile */ }
-      if (!draft) {
+      } catch { /* unreadable or gone meanwhile */ }
+      if (draft === undefined) {
+        this.leaveInPlace(orphan.path);
+        continue;
+      }
+      if (draft === null) {
         rmSync(orphan.path, { force: true });
         continue;
       }
       try {
-        if (orphan.path !== this.ownPath) renameSync(orphan.path, this.ownPath);
+        if (orphan.own) this.file = new BackgroundFile(orphan.path);
+        else renameSync(orphan.path, this.file.path);
       } catch {
         // Another TUI starting at the same moment took it.
         continue;

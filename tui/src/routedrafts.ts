@@ -12,9 +12,10 @@ interface SavedDraft {
   replyTo?: MessageQuote;
 }
 
-function readDrafts(raw: string): SavedDraft[] | null {
+function readDrafts(raw: string): SavedDraft[] | null | undefined {
   try {
     const data = JSON.parse(raw);
+    if (typeof data?.format === "number" && data.format > 1) return undefined;
     if (data?.format !== 1 || !Array.isArray(data.drafts)) return null;
     const drafts = data.drafts.filter((d: SavedDraft) => d && typeof d.route === "string"
       && (d.route === "local" || d.route.startsWith("ssh:"))
