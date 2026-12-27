@@ -6,7 +6,9 @@ import { orchestrateSendMessage } from "./orchestrator";
 import type { streamMessage } from "./api";
 
 export const ids: string[] = [];
-export function seed() {
+/** Keep the same archived rows, blobs and indices in every case. Only the
+ * large-output scenarios need a full MiB of tool output written per chat. */
+export function seed({ largeOutputs = false } = {}) {
   const id = `async-runtime-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   ids.push(id);
   const conv = convStore.create(id, "openai", "gpt-6.1-sol", "worker fixture");
@@ -14,9 +16,10 @@ export function seed() {
     role: "user", content: "archived original task",
     metadata: { startedAt: 1, endedAt: 1, model: conv.model, tokens: 0, queueEntryId: "archived-queue" },
   });
+  const output = "x".repeat(largeOutputs ? 16_384 : 1_024);
   for (let i = 0; i < 64; i++) conv.messages.push(
     { role: "assistant", content: [{ type: "tool_use", id: `old-${i}`, name: "exec_command", input: {} }], metadata: null },
-    { role: "user", content: [{ type: "tool_result", tool_use_id: `old-${i}`, content: "x".repeat(16_384) }], metadata: null },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: `old-${i}`, content: output }], metadata: null },
   );
   const prefix = currentReplayHistoryPrefix(conv.messages);
   conv.activeContext = {

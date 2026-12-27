@@ -254,7 +254,7 @@ test("Stop can persist a cold active-goal pause without loading its history", as
 });
 
 test("pinned cache owners survive cache pressure and dirty window paging stays indexed", async () => {
-  const id = seed();
+  const id = seed({ largeOutputs: true });
   const conv = (await convStore.getAsync(id))!;
   const release = convStore.pinConversationCache(id);
   convStore.conversationCacheInternalsForTest.evictClean();

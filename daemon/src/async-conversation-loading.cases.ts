@@ -14,7 +14,7 @@ convStore.requireAsyncConversationLoading();
 afterEach(cleanupAsyncLoadingCase);
 
 test("cold get coalesces and strict synchronous access cannot block IPC", async () => {
-  const id = seed();
+  const id = seed({ largeOutputs: true });
   expect(() => convStore.get(id)).toThrow(/asynchronous loading/);
   const [one, two] = await Promise.all([convStore.getAsync(id), convStore.getAsync(id)]);
   expect(one).toBe(two);
@@ -24,14 +24,14 @@ test("cold get coalesces and strict synchronous access cannot block IPC", async 
 });
 
 test("cold paging, full compatibility snapshots, tool outputs and metadata dedupe need no canonical load", () => {
-  const id = seed();
+  const id = seed({ largeOutputs: true });
   // 64 archived tool rounds merge into one assistant entry. The compaction
   // status counts as a display entry, too, unlike the sidebar count.
   expect(convStore.getConversationInfo(id)).toMatchObject({ convId: id, title: "worker fixture", messageCount: 5 });
   expect(convStore.getCached(id)).toBeUndefined();
   expect(convStore.getStoredDisplayPage(id, 10)).not.toBeNull();
   expect(convStore.getRenderSnapshot(id, false)?.entries.length).toBeGreaterThan(0);
-  expect(convStore.getToolOutputs(id, ["old-1"])).toHaveLength(1);
+  expect(convStore.getToolOutputs(id, ["old-1"])).toEqual([{ toolCallId: "old-1", output: "x".repeat(16_384) }]);
   expect(convStore.hasToolBlock(id, "tool_use", "old-1", "exec_command")).toBe(true);
   expect(convStore.hasToolBlock(id, "tool_result", "old-1")).toBe(true);
   expect(convStore.getCached(id)).toBeUndefined();
@@ -133,7 +133,7 @@ test("a fresh compaction installs a valid fixed boundary without serializing arc
 });
 
 test("indexed tail unwind and explicit archive rewrite preserve canonical history", async () => {
-  const id = seed();
+  const id = seed({ largeOutputs: true });
   const original = persistence.load(id)!.messages as StoredMessage[];
   const result = await convStore.unwindTo(id, 1, "worker-tail-unwind");
   expect(result?.status).toBe("applied");
@@ -151,7 +151,7 @@ test("indexed tail unwind and explicit archive rewrite preserve canonical histor
 
 test("a compacted conversation still loads after /trim and a restart, with all of its history editable", async () => {
   for (const mode of ["messages", "toolresults"] as const) {
-    const id = seed();
+    const id = seed({ largeOutputs: true });
     await convStore.getFullAsync(id, "test");
     expect(convStore.trimConversation(id, mode, 2)?.changed).toBe(true);
     const kept = convStore.get(id)!.messages.length;
@@ -211,7 +211,7 @@ test("cold sidebar mutations, clones and undo do not hydrate canonical archives"
 
 test("a cold owner chat opens for a client that sizes its window by the chat", async () => {
   const { createHandler } = await import("./handler");
-  const id = seed();
+  const id = seed({ largeOutputs: true });
   const sent: Array<Record<string, unknown>> = [];
   const handle = createHandler({ ...server(), sendTo: (_client: unknown, event: Record<string, unknown>) => { sent.push(event); }, sendRead: async (_client: unknown, event: Record<string, unknown>) => { sent.push(event); }, subscribe() {}, unsubscribe() {} } as never);
   const client = { capabilities: new Set<string>(["history-block-pagination"]) };
