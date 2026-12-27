@@ -244,16 +244,15 @@ export function getInputLines(
   cacheOwner?: object,
 ): InputLinesResult {
   if (maxWidth < 1) maxWidth = 1;
-  let rows = promptRowsForCursor(buffer, maxWidth, cursorPos, cacheOwner);
+  const rows = promptRowsForCursor(buffer, maxWidth, cursorPos, cacheOwner);
   let { row: cursorWrappedLine, col: cursorColInLine } = promptCursorCell(buffer, rows, cursorPos);
 
   // Cursor at the right edge of a full-width line → its own empty
   // continuation row, so it never overlaps the next line's first character.
-  if (cursorColInLine >= maxWidth) {
+  const extraRow = cursorColInLine >= maxWidth;
+  if (extraRow) {
     cursorWrappedLine++;
     cursorColInLine = 0;
-    // This temporary row belongs to the viewport, never to the cached wrap.
-    rows = rows.toSpliced(cursorWrappedLine, 0, { start: cursorPos, end: cursorPos });
   }
 
   // Vim-style scroll: keep previous offset, only adjust when cursor
@@ -261,7 +260,7 @@ export function getInputLines(
   let scrollStart = prevScrollOffset;
 
   // Clamp to valid range first
-  const maxScroll = rows.length - maxRows;
+  const maxScroll = rows.length + Number(extraRow) - maxRows;
   scrollStart = Math.max(0, Math.min(scrollStart, maxScroll));
 
   // Cursor above viewport → scroll up so cursor is at the top
@@ -273,7 +272,12 @@ export function getInputLines(
     scrollStart = cursorWrappedLine - maxRows + 1;
   }
 
-  const visible = rows.slice(scrollStart, scrollStart + maxRows);
+  // The cursor is in view. Insert its continuation into the visible slice
+  // only, so a redraw never clones an entire multiline paste.
+  const visible = rows.slice(scrollStart, scrollStart + maxRows - Number(extraRow));
+  if (extraRow && maxRows > 0) {
+    visible.splice(cursorWrappedLine - scrollStart, 0, { start: cursorPos, end: cursorPos });
+  }
   return {
     lines: visible.map(row => buffer.slice(row.start, row.end)),
     lineStarts: visible.map(row => row.start),

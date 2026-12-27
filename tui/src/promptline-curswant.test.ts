@@ -109,6 +109,26 @@ describe("prompt wrap reuse", () => {
     }
   });
 
+  test("a full-width cursor only inserts a row into the visible part of a paste", () => {
+    const owner = {};
+    const paste = "abcdef\n".repeat(1_000) + "uvwxyz";
+    getInputLines(paste, 0, 6, 3, 0, owner);
+    const copy = spyOn(Array.prototype, "toSpliced");
+    try {
+      const middle = getInputLines(paste, 7 * 500 + 6, 6, 3, 500, owner);
+      const last = getInputLines(paste, paste.length, 6, 1, 0, owner);
+      const largestCopy = Math.max(0, ...copy.mock.results.map(result => Array.isArray(result.value) ? result.value.length : 0));
+      expect(middle.lines).toEqual(["abcdef", "", "abcdef"]);
+      expect(middle.lineStarts).toEqual([3500, 3506, 3507]);
+      expect(middle.isNewLine).toEqual([true, false, true]);
+      expect(last.lines).toEqual([""]);
+      expect(last.scrollOffset).toBe(1_001);
+      expect(largestCopy).toBeLessThanOrEqual(3);
+    } finally {
+      copy.mockRestore();
+    }
+  });
+
   test("the cursor's extra row never becomes a navigation row", () => {
     const state = createInitialState();
     state.sidebar.open = false;
