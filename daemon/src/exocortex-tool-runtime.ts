@@ -433,7 +433,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
             message_count: summary.messageCount,
             model: summary.model,
             ...(summary.goal ? { goal: summary.goal.status } : {}),
-            queued_messages: convStore.getQueuedMessages(convId).length,
+            queued_messages: convStore.countQueuedMessages(convId),
             running_tasks: summary.tasks?.length ?? 0,
             ...(!summary.streaming && describeSubagentPendingWork(convId).length > 0 ? { waiting_on: describeSubagentPendingWork(convId) } : {}),
           });

@@ -18,7 +18,8 @@ import { appendMessages, create, createFolder, deleteFolder, getQueuedMessages, 
 import { getConversationActivityCounts, resetConversationActivityForTest, setBackgroundTaskActive, setSubagentActive } from "./conversation-activity";
 import { createStoredUserMessage } from "./messages";
 import { clearActiveJob, setActiveJob } from "./streaming";
-import { getQueuedMessageById, pushGlobalIdleQueuedMessage } from "./message-queue";
+import { getQueuedMessageById, pushGlobalIdleQueuedMessage, pushQueuedMessage, resumeQueuedMessageDelivery, suspendQueuedMessageDelivery } from "./message-queue";
+import { getExocortexToolRuntime } from "./exocortex-tool-runtime";
 import { invalidateCredentialsCache } from "./auth";
 import { clearProviderAuth, saveProviderAuth } from "./store";
 import {
@@ -234,6 +235,38 @@ describe("quiet subagent notices", () => {
     runtime.complete(child, { ok: false, blocks: [], error: "API error (529)" } as never);
     expect(noticesTo(top)).toHaveLength(1);
     expect(noticesTo(top)[0]).toStartWith(`[notification] Subagent failed: exo:${child}`);
+  });
+
+  test.each(["completion", "sweep"])("a queue hidden during unwind still keeps the notice held at %s", async phase => {
+    const { top, child, runtime, server, handle } = family();
+    setActiveJob(child, new AbortController(), Date.now());
+    try {
+      const entry = await pushQueuedMessage(child, "follow-up", "next-turn", undefined, null, undefined, undefined, undefined,
+        { kind: "exo_send", sourceId: top });
+      clearActiveJob(child);
+      if (phase === "completion") suspendQueuedMessageDelivery(child);
+      runtime.complete(child, text("Intermediate result."));
+      if (phase === "sweep") suspendQueuedMessageDelivery(child);
+      runtime.releaseHeld!(child);
+      expect(getQueuedMessages(child)).toEqual([]);
+      expect(held(child)).toHaveLength(1);
+      expect(noticesTo(top)).toEqual([]);
+      expect(getConversationActivityCounts(top).subagentCount).toBe(1);
+      const status = await getExocortexToolRuntime(server as never)!.execute({ status: child }, top);
+      expect(JSON.parse(status.output)).toMatchObject({ queued_messages: 1, waiting_on: ["1 queued message"] });
+
+      // Only removal of the follow-up, not its temporary invisibility, ends the wait.
+      removeQueuedMessageById(entry.id);
+      resumeQueuedMessageDelivery(child);
+      runtime.releaseHeld!(child);
+      runtime.releaseHeld!(child);
+      expect(noticesTo(top)).toHaveLength(1);
+      expect(noticesTo(top)[0]).toContain("Intermediate result.");
+      expect(getConversationActivityCounts(top).subagentCount).toBe(0);
+    } finally {
+      resumeQueuedMessageDelivery(child);
+      await handle.stop();
+    }
   });
 
   test("a report pays a held debt: no notice follows when the child goes idle", async () => {

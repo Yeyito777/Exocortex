@@ -290,6 +290,13 @@ export function listInternalQueuedMessages(): QueuedMessage[] {
   return messages.map(cloneEntry);
 }
 
+/** Pending work includes stream-relative entries temporarily hidden by an unwind. */
+export function countQueuedMessages(convId: string): number {
+  let count = 0;
+  for (const entry of messages) if (entry.convId === convId && entry.source === "daemon") count++;
+  return count;
+}
+
 /**
  * Stream-relative entries in FIFO order. An entry being edited still counts
  * for status, deduplication and handoff, but cannot join a running turn yet.
