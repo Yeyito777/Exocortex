@@ -65,7 +65,10 @@ import { chronoCallPresentation } from "./tools/chrono";
 import { announceTurnNotices, loadClientOriginAncestors, pendingTurnNotices, turnNoticeMessages } from "./turn-notices";
 import { setBackgroundTaskActive as setConversationBackgroundTaskActive, setChronoTaskActive as setConversationChronoTaskActive } from "./conversation-activity";
 import { isScopedSubagent, remainingSubagentDepth } from "./subagent-policy";
-import { acknowledgeSubagentNotification, getSubagentNotificationRuntime, runningSubagentNotificationId, settlePendingSubagentNotifications, subagentQuestionNumber } from "./subagent-notifications";
+import {
+  acknowledgeSubagentNotification, getSubagentNotificationRuntime, runningSubagentNotificationId,
+  settlePendingSubagentNotifications, stampQueuedSubagentQuestion, subagentQuestionNumber,
+} from "./subagent-notifications";
 import { noteRequestedRestartTurnEnded } from "./requested-restart";
 import { getDaemonShutdownMode } from "./daemon-lifecycle";
 import { notifyAssistantTurnEnded, notifyLiveTurnRebased } from "./conversation-lifecycle";
@@ -885,6 +888,7 @@ async function orchestrateAdmittedAssistantTurn(
         ...(prompt.messageId ? { messageId: prompt.messageId } : {}),
         ...(prompt.replyTo ? { replyTo: prompt.replyTo } : {}),
       });
+      if (!blockedByKey && !options.replyAwaited) stampQueuedSubagentQuestion(convId, acceptedUserMessage, admittedText);
     } catch (error) {
       return reportSendError(`Could not prepare verified conversation: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -2279,6 +2283,7 @@ async function orchestrateAdmittedAssistantTurn(
           ...(prompt.messageId ? { messageId: prompt.messageId } : {}),
           ...(prompt.replyTo ? { replyTo: prompt.replyTo } : {}),
         });
+        if (!options.replyAwaited) stampQueuedSubagentQuestion(convId, storedUser, qm.text);
         apiMsgs.push({
           role: "user",
           content: storedUser.content,

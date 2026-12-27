@@ -23,8 +23,9 @@ import { copyFileSync, existsSync, readFileSync } from "fs";
 import { join } from "path";
 import { dataDir } from "@exocortex/shared/paths";
 import type { ParentNotificationTarget } from "./protocol";
-import { MAX_EXO_SUBAGENT_DEPTH, type Block, type TaskReply, type UserMessageAutomation } from "./messages";
+import { MAX_EXO_SUBAGENT_DEPTH, type Block, type StoredMessage, type TaskReply, type UserMessageAutomation } from "./messages";
 import * as convStore from "./conversations";
+import { hasMessageMetadata } from "./persistence";
 import { diskSettled, flushDiskSync, removeFileSoon, writeFileSoon } from "./disk-queue";
 import { log } from "./log";
 
@@ -709,19 +710,48 @@ export function subagentQuestionNumber(notificationId: string): number | undefin
   return notifications.get(notificationId)?.questionNumber;
 }
 
+/** Administrative queue notices use the parent's identity but ask nothing. */
+export function subagentQuestionSource(automation: UserMessageAutomation, text: string): string | undefined {
+  return automation.kind === "exo_send" && !text.startsWith("[exo] ") ? automation.sourceId : undefined;
+}
+
+function reopensDebt(record: PendingSubagentNotification): boolean {
+  return record.contract === 2 && (!record.owesReport || !!record.reported || !!record.pendingReports?.length);
+}
+
+/** Relay runs after the prompt save. An interrupted replay needs the same
+ * evidence if the daemon stops between that save and the notice update. */
+export function stampQueuedSubagentQuestion(childConvId: string, prompt: StoredMessage, text: string): void {
+  const { automation, queueEntryId, startedAt } = prompt.metadata ?? {};
+  const parent = queueEntryId && automation && subagentQuestionSource(automation, text);
+  if (!parent) return;
+  const policy = convStore.getPolicyMetadata(childConvId)?.subagentPolicy;
+  if (policy?.parentConversationId !== parent || policy.detached || childConvId === parent || !convStore.hasConversation(parent)) return;
+  const record = runningSubagentNotification(childConvId, parent);
+  if (!record || !reopensDebt(record) || isTaskPrompt(record, startedAt)) return;
+  prompt.metadata = {
+    ...prompt.metadata!, subagentPromptQuestion: { id: record.id, number: (record.questionNumber ?? 0) + 1 },
+  };
+}
+
+function isTaskPrompt(record: PendingSubagentNotification, startedAt: number | undefined): boolean {
+  return !record.trigger && record.childStartedAt === startedAt;
+}
+
 function markAsked(record: PendingSubagentNotification, questionNumber: number): void {
   delete record.pendingReports;
   const owes = record.contract === 2 ? { owesReport: true, reported: false, questionNumber } : {};
   notifications.set(record.id, { ...record, asked: true, ...owes, updatedAt: Date.now() });
 }
 
-/** The final answer can reach disk before the question's notification update.
+/** The prompt or its answer can reach disk before the question's notification update.
  * A report for this question (or a later one) must still silence its fallback.
- * Called just before recovery settles and saves the running records. */
+ * Recovery may resume a turn that has yet to answer. */
 export function recoverSubagentQuestion(notificationId: string, questionNumber: number): void {
   const record = notifications.get(notificationId);
   if (record?.contract === 2 && record.state === "running" && questionNumber > (record.questionNumber ?? 0)) {
     markAsked(record, questionNumber);
+    save();
   }
 }
 
@@ -740,7 +770,7 @@ export function markSubagentNotificationsAsked(childConvId: string, parentConvId
     // Only the original task can look like an unasked message from the
     // parent. A follow-up started by another input in the same queue drain
     // can share this timestamp, but the parent's question is a separate ask.
-    if (!record.trigger && messageStartedAt !== undefined && record.childStartedAt === messageStartedAt) continue;
+    if (isTaskPrompt(record, messageStartedAt)) continue;
     // Contract 2: the question needs an answer, even if the turn reported before it came.
     markAsked(record, (record.questionNumber ?? 0) + 1);
     changed = true;
@@ -903,13 +933,15 @@ type TaskProgress = {
   started: boolean;
   outcome: SubagentNotificationOutcome | null;
   /** A completed answer can outlive its report record while the journal still names its turn. */
-  completed?: { childConvId: string } & Omit<TaskReply, "text">;
+  completed?: { childConvId: string; newerPrompt: boolean; turnId?: string };
+  questionNumber?: number;
   unreadable?: never;
 } | {
   unreadable: { childConvId: string; startedAt: number };
   started?: never;
   outcome?: never;
   completed?: never;
+  questionNumber?: never;
 };
 export type SubagentProgress = ReadonlyMap<string, TaskProgress>;
 
@@ -960,23 +992,36 @@ function restoreNoticeRecipients(): void {
   if (changed) save();
 }
 
-function taskProgress(childConvId: string, started: boolean, reply: TaskReply | null, restored: boolean): TaskProgress {
+/** Only a restored, unfinished task with a potentially silent outcome needs
+ * this extra read. A new report would first have saved the new number. */
+function questionProbe(record: PendingSubagentNotification) {
+  if (!reopensDebt(record)) return;
+  const number = (record.questionNumber ?? 0) + 1;
+  const fields = {
+    "subagentPromptQuestion.id": record.id, "subagentPromptQuestion.number": number,
+    "automation.kind": "exo_send", "automation.sourceId": record.parentConvId,
+  };
+  return { number, args: [record.childConvId, fields, { since: record.childStartedAt }] as const };
+}
+
+function taskProgress(childConvId: string, started: boolean, reply: TaskReply | null, restored: boolean, question?: number): TaskProgress {
   return {
     started, outcome: outcomeOf(reply?.text ?? null),
-    ...(reply && restored ? { completed: {
-      childConvId, newerPrompt: reply.newerPrompt, turnId: reply.turnId, questionNumber: reply.questionNumber,
-    } } : {}),
+    ...(reply && restored ? { completed: { childConvId, newerPrompt: reply.newerPrompt, turnId: reply.turnId } } : {}),
+    ...(restored ? { questionNumber: reply?.questionNumber ?? question } : {}),
   };
 }
 
 /** Only when startup could not verify this task in its worker. */
 export function taskProgressFromHistory(
-  { childConvId, childStartedAt, task, id }: PendingSubagentNotification, started?: boolean, restored = true,
+  record: PendingSubagentNotification, started?: boolean, restored = true,
 ): TaskProgress {
+  const { childConvId, childStartedAt, task, id } = record;
   try {
     started ??= convStore.hasUserTask(childConvId, childStartedAt, task);
     const reply = started ? convStore.completedTaskReply(childConvId, childStartedAt, id) : null;
-    return taskProgress(childConvId, started, reply, restored);
+    const probe = restored && started && !reply ? questionProbe(record) : undefined;
+    return taskProgress(childConvId, started, reply, restored, probe && hasMessageMetadata(...probe.args) ? probe.number : undefined);
   } catch (error) {
     log("error", `subagent notifications: cannot read progress for ${childConvId}: ${error}`);
     return { unreadable: { childConvId, startedAt: childStartedAt } };
@@ -1004,7 +1049,9 @@ export async function readSubagentProgress(): Promise<SubagentProgress> {
       try {
         started = await convStore.askOffThread("hasUserTask", childConvId, childStartedAt, task);
         const reply = started ? await convStore.askOffThread("completedTaskReply", childConvId, childStartedAt, id) : null;
-        progress.set(id, taskProgress(childConvId, started, reply, restored.has(id)));
+        const probe = restored.has(id) && started && !reply ? questionProbe(record) : undefined;
+        const question = probe && await convStore.askOffThread("hasMessageMetadata", ...probe.args) ? probe.number : undefined;
+        progress.set(id, taskProgress(childConvId, started, reply, restored.has(id), question));
       } catch (error) {
         // Retry only this task while we still know its ID. A queued or paid
         // notice may already be absent by the time the journal is consumed.

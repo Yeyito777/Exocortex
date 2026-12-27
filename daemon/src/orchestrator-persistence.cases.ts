@@ -2656,6 +2656,55 @@ describe("subagent completion is owned by the turn, not its starter", () => {
     }
   });
 
+  test("only queued parent questions on an already paid child task carry proof into replay", async () => {
+    const { markSubagentNotificationsReported } = await import("./subagent-notifications");
+    const parent = id("question-parent"), child = id("paid-child");
+    for (const convId of [parent, child]) create(convId, "openai", "gpt-5.6-sol");
+    setSubagentPolicy(child, { parentConversationId: parent, allowEdits: true, parentSystemInstructions: "", depth: 1 });
+    const pending = beginPendingSubagentNotification({ convId: parent }, child, "earlier", 1, 1);
+    markSubagentNotificationsReported(child, parent);
+    const fake = server();
+    registerSubagentNotificationRuntime(fake, {
+      begin: beginPendingSubagentNotification,
+      complete: (convId, outcome) => { settlePendingSubagentNotifications(convId, outcome); },
+      deliverReady: () => {},
+      relayFollowUp: (convId, automation, text, startedAt) => {
+        if (automation.sourceId === parent && !text.startsWith("[exo] ")) markSubagentNotificationsAsked(convId, parent, startedAt);
+      },
+    });
+    const queue = (text: string, sourceId = parent) => pushQueuedMessage(child, text, "next-turn",
+      undefined, null, undefined, undefined, undefined, { kind: "exo_send", sourceId });
+    let calls = 0;
+    const stream = (async () => {
+      if (++calls > 1) return {
+        text: "All done", thinking: "", stopReason: "stop" as const,
+        blocks: [{ type: "text" as const, text: "All done" }], toolCalls: [], inputTokens: 1, outputTokens: 1,
+      };
+      markSubagentNotificationsReported(child, parent);
+      await queue("[exo] Moved");
+      await queue("Sibling", "sibling");
+      await pushQueuedMessage(child, "Owner input", "next-turn");
+      await queue("Next question");
+      steerActiveTurn(child);
+      return {
+        text: "", thinking: "", stopReason: "tool_use" as const, blocks: [],
+        toolCalls: [{ id: "question-read", name: "read", input: { file_path: "/etc/hosts" } }],
+      };
+    }) as typeof streamMessage;
+    try {
+      const first = await queue("First question");
+      const outcome = await orchestrateSendMessage(fake as never, null, undefined, child, first.text, 2,
+        callbacks(stream), undefined, { queueEntryId: first.id, automation: first.automation });
+      expect(outcome.ok, outcome.error).toBe(true);
+      const prompts = loadPersisted(child)!.messages.filter(message => message.metadata?.queueEntryId);
+      expect(prompts.map(prompt => prompt.metadata?.subagentPromptQuestion)).toEqual([
+        { id: pending.id, number: 1 }, undefined, undefined, undefined, { id: pending.id, number: 2 },
+      ]);
+    } finally {
+      removePendingSubagentNotificationsForConversation(child);
+    }
+  });
+
   // A grandchild finishing while its parent (a subagent) streams its final
   // answer is queued, and runs as a successor turn after that answer already
   // reported. Every turn admitted with automated input offers itself for relay,

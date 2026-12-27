@@ -574,6 +574,86 @@ describe("quiet subagent notices", () => {
     },
   );
 
+  test.each(["in flight", "in flight cold", "in flight preflight", "in flight unowed", "sidecar already paid", "other child turn", "later payment", "sibling", "unmarked", "transient read failure", "repeated read failure"])(
+    "a paid notification reopens on replay only for a proven later prompt (%s)", async mode => {
+      const store = await import("./conversations");
+      const { top, child, grandchild, server: s, runtime, handle } = family();
+      setActiveJob(top, new AbortController(), Date.now());
+      if (mode === "in flight unowed") {
+        markSubagentNotificationsReported(child, top);
+        runtime.complete(child, text("Earlier turn."));
+        runtime.begin({ convId: top }, child, "Auto wake", 3, 1, true, "a wake it scheduled");
+      }
+      const [{ id, task, childStartedAt }] = listPendingSubagentNotifications({ childConvId: child });
+      const path = pendingSubagentNotificationsPath();
+      const read = store.askOffThread;
+      let blocked = mode === "repeated read failure";
+      const localRead = persistence.hasMessageMetadata;
+      const fallback = spyOn(persistence, "hasMessageMetadata").mockImplementation((convId, ...rest) => {
+        if (blocked && convId === child) throw new Error("local question lookup failed");
+        return localRead(convId, ...rest);
+      });
+      const lookup = spyOn(store, "askOffThread").mockImplementation(async (kind, ...args) => {
+        if ((blocked || mode === "transient read failure") && kind === "hasMessageMetadata" && args[0] === child) {
+          throw new Error("question lookup failed");
+        }
+        return read(kind, ...args);
+      });
+      try {
+        const ask = { kind: "exo_send" as const, sourceId: mode === "sibling" ? grandchild : top };
+        if (mode === "sidecar already paid" || mode === "later payment") runtime.relayFollowUp!(child, ask, "question", 8);
+        if (mode === "later payment") runtime.relayFollowUp!(child, ask, "question again", 9);
+        const { prepareSubagentReport } = await import("./subagent-notifications");
+        using intent = mode === "in flight preflight" ? prepareSubagentReport(child, top) : null;
+        if (intent) {
+          await intent.ready;
+          appendMessages(top, [createStoredUserMessage("Earlier explicit report", "gpt-5.4", 4, undefined, {
+            queueEntryId: intent.queueId, automation: { kind: "exo_send", sourceId: child },
+          })]);
+          await store.saved(top);
+        } else if (mode !== "in flight unowed") markSubagentNotificationsReported(child, top);
+        await diskSettled(path);
+        const paid = readFileSync(path, "utf8");
+        const prompt = createStoredUserMessage("question", "gpt-5.4", 8, undefined, { queueEntryId: "second-ask", automation: ask });
+        if (mode !== "unmarked") prompt.metadata = {
+          ...prompt.metadata!, subagentPromptQuestion: { id: mode === "other child turn" ? "different" : id, number: 1 },
+        };
+        appendMessages(child, [
+          createStoredUserMessage(task, "gpt-5.4", childStartedAt),
+          prompt,
+          createStoredUserMessage("Later owner input", "gpt-5.4", 10),
+        ]);
+        const reopened = mode.startsWith("in flight") || mode.endsWith("read failure");
+        if (reopened) runtime.relayFollowUp!(child, ask, "question", 8);
+        await Promise.all([store.saved(child), diskSettled(path)]);
+        writeFileSync(path, paid);
+        reloadPendingSubagentNotifications();
+        resetConversationActivityForTest();
+        if (mode !== "in flight") store.conversationCacheInternalsForTest.evictClean();
+        if (blocked) {
+          expect(recoverInterruptedStreams(s as never, [], await readSubagentProgress())).toEqual([]);
+          expect(listPendingSubagentNotifications({ childConvId: child, state: "running" })).toHaveLength(1);
+          expect(getQueuedMessages(top)).toHaveLength(0);
+          blocked = false;
+          reloadPendingSubagentNotifications();
+        }
+        const progress = await readSubagentProgress();
+        expect(recoverInterruptedStreams(s as never, [], progress)).toEqual([child]);
+        await until(() => !listPendingSubagentNotifications({ childConvId: child, state: "running" }).length);
+        runtime.deliverReady();
+        await queuedChangesStored();
+        expect(getQueuedMessages(top).map(entry => entry.automation?.kind)).toEqual(
+          reopened ? ["subagent_completion"] : [],
+        );
+      } finally {
+        fallback.mockRestore();
+        lookup.mockRestore();
+        clearInterruptedStreamIds();
+        await handle.stop();
+      }
+    },
+  );
+
   test.each(["already queued", "already received", "during queue save", "during a refused save", "new parent's question"])(
     "a report pays only its original question across reparent (%s)", async mode => {
       const { top, child, server: s, runtime, handle } = family();

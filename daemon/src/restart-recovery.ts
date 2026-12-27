@@ -407,11 +407,11 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
     }
   }
   const runningNotifications = persistedRunningNotifications.filter((record) => {
-    if (sleepingChildren.has(record.childConvId)) return true;
     const known = checked.get(record.id);
+    if (known?.questionNumber) recoverSubagentQuestion(record.id, known.questionNumber);
+    if (sleepingChildren.has(record.childConvId)) return true;
     const completedOutcome = known?.outcome;
     if (!completedOutcome) return true;
-    if (known.completed?.questionNumber) recoverSubagentQuestion(record.id, known.completed.questionNumber);
     completedBeforeSettlement.set(record.childConvId, completedOutcome);
     if (!known?.completed) finishedTurns.add(record.childConvId);
     log("info", `restart-recovery: recovered completed subagent outcome from durable history for ${record.childConvId}`);

@@ -87,6 +87,8 @@ export interface StoredMessage {
     subagentTaskTurnId?: string;
     /** The last follow-up question admitted for this exact child notification. */
     subagentTaskQuestion?: number;
+    /** A queued question reopens a prior obligation even if the child has not answered yet. */
+    subagentPromptQuestion?: { id: string; number: number };
   }> | null;
   providerData?: AssistantProviderData;
   contextTokens?: Readonly<MessageContextTokenAttribution> | null;
