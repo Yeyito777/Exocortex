@@ -2009,10 +2009,11 @@ export class SqliteConversationStore implements ConversationRepository {
 
   /** Whether the count and hash stored with a prompt are of the rows now before it. */
   private countsRowsBefore({ contextCheckpoint }: StoredMessage, id: string, sequence: number): boolean {
-    return /^[0-9a-f]{24}$/.test(contextCheckpoint?.transcriptPrefixHash ?? "")
-      && contextCheckpoint!.transcriptHistoryCount === this.db.query<{ n: number }, [string, number]>(
-        "SELECT COUNT(*) AS n FROM messages WHERE conversation_id=? AND is_replay_history=1 AND sequence<?",
-      ).get(id, sequence)!.n;
+    if (!contextCheckpoint || !/^[0-9a-f]{24}$/.test(contextCheckpoint.transcriptPrefixHash ?? "")) return false;
+    this.ahead?.countBefore(id, sequence, "replay");
+    return contextCheckpoint.transcriptHistoryCount === this.db.query<{ n: number }, [string, number]>(
+      "SELECT COUNT(*) AS n FROM messages WHERE conversation_id=? AND is_replay_history=1 AND sequence<?",
+    ).get(id, sequence)!.n;
   }
 
   /**
@@ -2131,6 +2132,7 @@ export class SqliteConversationStore implements ConversationRepository {
 
   /** What a recent window needs to know of the rows before it, besides its record. */
   private beforeRecentWindow(id: string, floor: number, begin: number, checkpoint: CheckpointReceipt | null) {
+    this.ahead?.countBefore(id, begin, "user");
     const archivedTitleContext: string[] = checkpoint ? JSON.parse(checkpoint.title_context_json) : [];
     let remaining = MAX_TITLE_CONTEXT_CHARS - archivedTitleContext.reduce((sum, text) => sum + text.length, 0);
     for (let from = floor; remaining > 0;) {

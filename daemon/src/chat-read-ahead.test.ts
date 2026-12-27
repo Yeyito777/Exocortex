@@ -97,6 +97,43 @@ test("adjacent message overflow shares read-ahead requests", () => withDatabase(
   expect(calls).toBeLessThan(100);
 }));
 
+test("a short load asks only for the index ranges counted before its prompt", () => withDatabase((db, path, dir) => {
+  db.run("CREATE TABLE flags (id TEXT, sequence INTEGER, user INTEGER, replay INTEGER)");
+  db.run("CREATE INDEX messages_page_idx ON flags(id,user,sequence)");
+  db.run("CREATE INDEX messages_replay_idx ON flags(id,sequence) WHERE replay=1");
+  const insert = db.prepare("INSERT INTO flags VALUES (?, ?, ?, ?)");
+  db.transaction(() => {
+    for (const id of ["a", "chat", "z"]) {
+      for (let i = 0; i < 8_000; i++) insert.run(id, i, Number(i % 5 === 0), Number(i % 3 !== 0));
+    }
+  })();
+  db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+  const bytes = readFileSync(path), ahead = new ChatReadAhead(db, path);
+  for (const kind of ["user", "replay"] as const) {
+    const name = kind === "user" ? "messages_page_idx" : "messages_replay_idx";
+    const rows = db.query<{ pageno: number; pagetype: string; path: string }, [string]>(
+      "SELECT pageno,pagetype,path FROM dbstat WHERE name=?",
+    ).all(name);
+    const { file, pages } = recorded(bytes);
+    const ask = RowPages.prototype.askIndex;
+    let reads = 0;
+    const read = file.read;
+    file.read = (number, into) => { reads++; return read(number, into); };
+    RowPages.prototype.askIndex = (...args) => ask.call(new RowPages(file, SIZE), ...args);
+    try { ahead.countBefore("chat", 4_000, kind); }
+    finally { RowPages.prototype.askIndex = ask; }
+    expect(reads).toBeLessThanOrEqual(rows.filter(row => row.pagetype === "internal").length + 1);
+    expect(pages.size).toBeGreaterThan(5);
+    expect(pages.size).toBeLessThan(rows.length / 3);
+    const left = Buffer.from(bytes), copy = join(dir, kind + ".sqlite3");
+    for (const { pageno, path } of rows) if (path !== "/" && !pages.has(pageno)) left.fill(0, (pageno - 1) * SIZE, pageno * SIZE);
+    writeFileSync(copy, left);
+    using reader = new Database(copy, { readonly: true });
+    const count = `SELECT COUNT(*) FROM flags INDEXED BY ${name} WHERE id='chat' AND ${kind}=1 AND sequence<4000`;
+    expect(reader.query(count).get()).toEqual(db.query(count).get());
+  }
+}));
+
 test("asking for tool results leaves unrelated message overflow alone", () => withDatabase((db, path) => {
   const insert = db.prepare("INSERT INTO message_blobs VALUES ('chat', ?, ?)");
   for (let i = 0; i < 32; i++) insert.run(i, (i % 2 ? "x" : "y").repeat(4_000));

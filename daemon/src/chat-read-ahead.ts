@@ -74,6 +74,28 @@ export class RowPages {
     return asked;
   }
 
+  /** A covering index of chat ids and numbers. The count needs no
+   * overflow, so stop at the first leaf instead of decoding every key. */
+  askIndex(root: number, from: Key, to: Key): void {
+    const id = Buffer.from(from[0]);
+    let level = [root];
+    const seen = new Set(level);
+    for (let depth = 0; level.length && depth < MAX_DEPTH; depth++) {
+      const below: number[] = [];
+      for (const number of level) {
+        if (!this.file.read(number, this.page)) continue;
+        if (this.page[0] === LEAF_INDEX_PAGE) return;
+        this.visit(id, from, to, below);
+      }
+      level = [];
+      for (const number of below) if (!seen.has(number)) {
+        seen.add(number);
+        this.file.ask(number, 1);
+        level.push(number);
+      }
+    }
+  }
+
   /**
    * display_parts is a rowid table. Its index gives us the rows in a turn,
    * but doesn't contain their content. Ask for the branches leading
@@ -179,7 +201,7 @@ export class RowPages {
     return count;
   }
 
-  private visit(id: Buffer, from: Key, to: Key, below: number[], runs: Array<[number, number]>, only?: readonly Key[]): void {
+  private visit(id: Buffer, from: Key, to: Key, below: number[], runs?: Array<[number, number]>, only?: readonly Key[]): void {
     const { page } = this, leaf = page[0] === LEAF_INDEX_PAGE;
     if (!leaf && page[0] !== INTERIOR_INDEX_PAGE) return;
     const cells = page.readUInt16BE(3), pointers = leaf ? 8 : 12;
@@ -200,6 +222,7 @@ export class RowPages {
       if (i >= cells) return;
       const start = cell(i) + (leaf ? 0 : 4);
       if (this.compare(start, id, to) > 0) return;
+      if (!runs) continue;
       this.at = start;
       const length = this.varint();
       if (length <= this.most) continue;
@@ -318,6 +341,18 @@ export class ChatReadAhead {
   private read = 0;
 
   constructor(private readonly db: Database, private readonly path: string, private readonly sharedFile?: number) {}
+
+  /** Short loads still count the replay rows and the users before the prompt. */
+  countBefore(id: string, sequence: number, kind: "replay" | "user"): void {
+    if (process.platform !== "linux" || sequence < STEP_ROWS) return;
+    const user = kind === "user";
+    const root = this.db.query<{ rootpage: number }, [string]>("SELECT rootpage FROM sqlite_master WHERE name=?")
+      .get(user ? "messages_page_idx" : "messages_replay_idx")?.rootpage;
+    if (!root) return;
+    this.open();
+    if (user) this.pages!.askIndex(root, [id, 1, 0], [id, 1, sequence - 1]);
+    else this.pages!.askIndex(root, [id, 0], [id, sequence - 1]);
+  }
 
   /** The reader is about to read these rows. */
   messages(id: string, from: number, to: number, last: number): void {
