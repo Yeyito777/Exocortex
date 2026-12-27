@@ -33,7 +33,7 @@ const ROOT = resolve(import.meta.dir, "../..");
 export const SUITES = ["shared", "daemon", "tui"] as const;
 export type Suite = (typeof SUITES)[number];
 
-export interface Change { status: string; path: string; from?: string }
+export interface Change { status: string; path: string; from?: string; previous?: string }
 export interface Selection {
   /** Why every test runs; undefined when the selection below applies. */
   all?: string;
@@ -64,19 +64,29 @@ export function workingTree(): Tree {
 /** The tree of a commit; source files read in one `git cat-file --batch`. */
 export function commitTree(sha: string): Tree {
   const files = git(["ls-tree", "-r", "-z", "--name-only", sha]).split("\0").filter(Boolean);
-  const wanted = files.filter(isScanned);
-  const out = Bun.spawnSync(["git", "cat-file", "--batch"], {
+  const contents = sourcesAt(sha, files.filter(isScanned));
+  return { files, read: path => contents.get(path) ?? "" };
+}
+
+function sourcesAt(sha: string, wanted: string[]): Map<string, string> {
+  if (!wanted.length) return new Map();
+  const result = Bun.spawnSync(["git", "cat-file", "--batch"], {
     cwd: ROOT, stdin: Buffer.from(wanted.map(f => `${sha}:${f}`).join("\n") + "\n"), stdout: "pipe",
-  }).stdout;
+  });
+  if (result.exitCode !== 0) throw new Error(`could not read files at ${sha}`);
+  const out = result.stdout;
   const contents = new Map<string, string>();
   let offset = 0;
   for (const file of wanted) {
     const headerEnd = out.indexOf(10, offset);
-    const size = Number(out.subarray(offset, headerEnd).toString().split(" ")[2]);
+    const header = out.subarray(offset, headerEnd).toString().match(/^[0-9a-f]+ blob (\d+)$/);
+    if (!header) throw new Error(`couldn't read ${file} at ${sha}`);
+    const size = Number(header[1]);
+    if (headerEnd + 1 + size >= out.length) throw new Error(`short read of ${file} at ${sha}`);
     contents.set(file, out.subarray(headerEnd + 1, headerEnd + 1 + size).toString("utf8"));
     offset = headerEnd + 1 + size + 1;
   }
-  return { files, read: path => contents.get(path) ?? "" };
+  return contents;
 }
 
 // ── The graph ─────────────────────────────────────────────────────
@@ -91,6 +101,8 @@ export interface Graph {
   dirs: Set<string>;
   /** Files each code file reaches directly: imports and named files. */
   edges: Map<string, Set<string>>;
+  /** Code that names a source file by path and can observe its raw text. */
+  namedBy: Map<string, Set<string>>;
   /** Directories each code file names. */
   dirEdges: Map<string, Set<string>>;
   /** Code in shared/, daemon/ or tui/ whose imports couldn't be read. */
@@ -157,6 +169,7 @@ export function buildGraph(tree: Tree): Graph {
   const transpilers = { ts: new Bun.Transpiler({ loader: "ts" }), tsx: new Bun.Transpiler({ loader: "tsx" }), js: new Bun.Transpiler({ loader: "js" }), jsx: new Bun.Transpiler({ loader: "jsx" }) };
   const unparsed: string[] = [];
   const edges = new Map<string, Set<string>>();
+  const namedBy = new Map<string, Set<string>>();
   const dirEdges = new Map<string, Set<string>>();
   for (const file of files) {
     if (!isScanned(file)) continue;
@@ -180,7 +193,12 @@ export function buildGraph(tree: Tree): Graph {
       // Code named by its bare file name is beside this file (join(import.meta.dir, "x.ts")); elsewhere
       // a bare "index.ts" is only a name. Data files ("system.base.md") can be anywhere.
       if (!text.includes("/")) targets = targets.filter(t => !CODE.test(t) || posix.dirname(t) === posix.dirname(file));
-      for (const target of targets) if (target !== file) out.add(target);
+      for (const target of targets) if (target !== file) {
+        out.add(target);
+        const readers = namedBy.get(target) ?? new Set<string>();
+        readers.add(file);
+        namedBy.set(target, readers);
+      }
       // A bare word names a directory only beside this file ("text" for ./text/).
       const named = dirsBySuffix.get(text) ?? [];
       for (const dir of named) if (text.includes("/") || posix.dirname(dir) === posix.dirname(file)) outDirs.add(dir);
@@ -188,7 +206,7 @@ export function buildGraph(tree: Tree): Graph {
     edges.set(file, out);
     dirEdges.set(file, outDirs);
   }
-  return { files, dirs, edges, dirEdges, unparsed };
+  return { files, dirs, edges, namedBy, dirEdges, unparsed };
 }
 
 /** Everything a file reaches, itself included: for checking the graph against coverage. */
@@ -208,6 +226,22 @@ const RUN_ALL: [RegExp, string][] = [
 ];
 const NO_TESTS = [/^test\/timings\//];
 
+function canCompare(change: Change): boolean {
+  return change.status === "M" && inPackage(change.path) && change.path.endsWith(".ts")
+    && !/\.(?:test|spec|cases)\.ts$/.test(change.path) && !change.path.includes("\n");
+}
+
+/** Match Bun's emitted JavaScript. Keep explicit source readers, changed
+ * tests and typechecks. Unknown or unparseable input runs as usual. */
+function sameJavaScript(change: Change, tree: Tree): boolean {
+  if (change.previous === undefined || !canCompare(change)) return false;
+  try {
+    const ts = new Bun.Transpiler({ loader: "ts", target: "bun" });
+    const source = tree.read(change.path);
+    return !!source && ts.transformSync(change.previous) === ts.transformSync(source);
+  } catch { return false; }
+}
+
 export function select(changes: Change[], tree: Tree, explain?: string): Selection {
   const why: string[] = [];
   const empty = (): Record<Suite, string[]> => ({ shared: [], daemon: [], tui: [] });
@@ -226,15 +260,20 @@ export function select(changes: Change[], tree: Tree, explain?: string): Selecti
   for (const [from, dirs] of graph.dirEdges) for (const dir of dirs) dirNamedBy.set(dir, [...(dirNamedBy.get(dir) ?? []), from]);
 
   const start = new Set<string>();
+  let erased = 0;
   for (const change of changes) {
     const path = change.path;
     if (NO_TESTS.some(pattern => pattern.test(path))) continue;
-    if (graph.edges.has(path)) { start.add(path); continue; }
-    // Not code: whatever names it, or a directory it's in, is what it affects.
-    const namers = new Set(reachedBy.get(path) ?? []);
+    const code = graph.edges.has(path);
+    if (code && !sameJavaScript(change, tree)) { start.add(path); continue; }
+    // Raw source readers (including directory scans) still see a type edit.
+    // Leave every edge in the graph so other runtime edits can still travel
+    // through this very module, e.g. via a re-export.
+    if (code) erased++;
+    const namers = new Set((code ? graph.namedBy : reachedBy).get(path) ?? []);
     for (let d = posix.dirname(path); d !== "."; d = posix.dirname(d)) for (const f of dirNamedBy.get(d) ?? []) namers.add(f);
     if (namers.size) { for (const f of namers) start.add(f); continue; }
-    if (inPackage(path) && !TEST.test(path)) return { all: `no code names ${path}`, suites: empty(), typecheck: [...SUITES], why };
+    if (!code && inPackage(path) && !TEST.test(path)) return { all: `no code names ${path}`, suites: empty(), typecheck: [...SUITES], why };
   }
 
   // Each affected file and the file through which the change reached it.
@@ -261,6 +300,7 @@ export function select(changes: Change[], tree: Tree, explain?: string): Selecti
   // code changed or code in a package it imports from did.
   const changedPackages = new Set(changes.filter(c => CODE.test(c.path)).map(c => SUITES.find(s => c.path.startsWith(`${s}/`))).filter(Boolean));
   const typecheck = SUITES.filter(pkg => changedPackages.has(pkg) || [...changedPackages].some(other => importsFrom(tree, pkg, other!)));
+  if (erased) why.push(`${erased} with unchanged JavaScript`);
   why.push(`${changes.length} changed file${changes.length === 1 ? " reaches" : "s reach"} ${SUITES.map(s => `${suites[s].length} ${s}`).join(", ")} test files`);
   return { suites, typecheck, why };
 }
@@ -285,16 +325,26 @@ function parseNameStatus(text: string): Change[] {
   return changes;
 }
 
+function includePrevious(changes: Change[], ref: string): Change[] {
+  if (changes.some(change => RUN_ALL.some(([pattern]) => pattern.test(change.path)))) return changes;
+  const wanted = changes.filter(canCompare);
+  try {
+    const previous = sourcesAt(ref, wanted.map(c => c.path));
+    for (const change of wanted) change.previous = previous.get(change.path);
+  } catch { /* Missing base contents: run the full reverse closure. */ }
+  return changes;
+}
+
 /** Changes since BASE (default: where HEAD left origin/main) in the working tree, untracked files included. */
 export function workingChanges(base?: string): Change[] {
   const ref = base ?? git(["merge-base", "HEAD", "origin/main"]).trim();
   const changes = parseNameStatus(git(["diff", "--name-status", "-z", "-M", ref]));
   for (const path of git(["ls-files", "-z", "--others", "--exclude-standard"]).split("\0").filter(Boolean)) changes.push({ status: "A", path });
-  return changes;
+  return includePrevious(changes, ref);
 }
 
 export function commitChanges(sha: string): Change[] {
-  return parseNameStatus(git(["diff-tree", "--no-commit-id", "--name-status", "-z", "-r", "-M", `${sha}^`, sha]));
+  return includePrevious(parseNameStatus(git(["diff-tree", "--no-commit-id", "--name-status", "-z", "-r", "-M", `${sha}^`, sha])), `${sha}^`);
 }
 
 // ── CLI ───────────────────────────────────────────────────────────

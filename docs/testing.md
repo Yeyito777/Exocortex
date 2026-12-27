@@ -111,7 +111,10 @@ a local suite.
   (an entry point it spawns, a prompt it reads) to the files changed since
   the branch left `origin/main`, uncommitted and untracked ones included
   (`--base REF` for another base). Typechecks run for the packages whose code
-  changed and the packages that import from them. It runs everything, and
+  changed and the packages that import from them. When a modified TypeScript
+  module emits identical JavaScript, the selector still includes tests reading
+  the source or its directory. Runtime edits in other files still propagate
+  through that module. A changed test always runs. It runs everything, and
   says why, for package, lock, bunfig or tsconfig files, `test/`, the check
   scripts, a file deleted or renamed in a package, or a package file no code
   names. Files outside the packages that no code names (docs) pick nothing.
