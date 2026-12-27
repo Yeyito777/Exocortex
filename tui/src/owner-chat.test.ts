@@ -2779,6 +2779,22 @@ describe("agent messages", () => {
       expect(shows(state, "Did not arrive.")).toBe(true);
     });
 
+    test("later failed sends with a reused id do not retract a delivered report", () => {
+      const state = childChat();
+      const retry = reportTurn("Refused.", 2_000);
+      if (retry.role !== "assistant") throw new Error("missing retry");
+      retry.blocks = retry.blocks.slice(0, 1);
+      state.messages = [brief("Start."), reportTurn("Delivered."), retry];
+      state.pendingAI = createPendingAI(2_000, MODEL);
+      state.pendingAI.blocks.push({ type: "tool_result", toolCallId: "e1", toolName: "exo", output: "refused", isError: true });
+      expect(shows(state, "Delivered.")).toBe(true);
+      expect(shows(state, "Refused.")).toBe(false);
+      state.messages.push(state.pendingAI);
+      state.pendingAI = null;
+      expect(shows(state, "Delivered.")).toBe(true);
+      expect(shows(state, "Refused.")).toBe(false);
+    });
+
     test("agent chat retracts a send when its error arrives after an inline reminder", () => {
       const state = childChat();
       const report = reportTurn("Attempted.");

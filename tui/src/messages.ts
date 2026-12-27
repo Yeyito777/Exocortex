@@ -12,8 +12,18 @@ export * from "@exocortex/shared/model-display";
 
 // ── TUI helpers ─────────────────────────────────────────────────────
 
-import { createMessageMetadata, type AIMessage, type Block, type ModelId, type ConversationSummary } from "@exocortex/shared/messages";
+import { createMessageMetadata, trackToolCalls, type ToolCallState, type Message, type AIMessage, type Block, type ModelId, type ConversationSummary } from "@exocortex/shared/messages";
 import { sanitizeUntrustedLabel } from "./terminaltext";
+
+/** A notice can split a call and its result across assistant fragments. */
+export function historyToolCalls(messages: readonly Message[], start: number): ToolCallState {
+  const calls = trackToolCalls([]);
+  for (let index = start; index < messages.length; index++) {
+    const message = messages[index]!;
+    if (message.role === "assistant") trackToolCalls(message.blocks, calls);
+  }
+  return calls;
+}
 
 /** Resolve the display name for a conversation: title or fallback. */
 export function convDisplayName(

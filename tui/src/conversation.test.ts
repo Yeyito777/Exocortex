@@ -597,6 +597,25 @@ describe("queued message rendering", () => {
 });
 
 describe("tool call rendering", () => {
+  test("a reused call id marks only the failed invocation, including a result across the live boundary", () => {
+    const state = createInitialState();
+    state.showTurnWork = true;
+    state.toolRegistry = [{ name: "bash", label: "$", color: "#d19a66" }];
+    const call = (summary: string) => ({ type: "tool_call" as const, toolCallId: "call_0", toolName: "bash", input: {}, summary });
+    const result = (isError: boolean) => ({ type: "tool_result" as const, toolCallId: "call_0", toolName: "bash", output: "", isError });
+    const commands = () => buildMessageLines(state, 120).lines.map(stripAnsi).filter(line => line.includes("$ "));
+    state.messages.push(
+      { role: "assistant", blocks: [call("a"), result(true), call("b"), result(false)], metadata: null },
+      { role: "assistant", blocks: [call("c")], metadata: null },
+    );
+    expect(commands()).toEqual(["  $ a ✗", "  $ b", "  $ c"]);
+    state.pendingAI = createPendingAI(1_000, state.model);
+    state.pendingAI.blocks.push(result(true), call("d"), result(false));
+    expect(commands()).toEqual(["  $ a ✗", "  $ b", "  $ c ✗", "  $ d"]);
+    state.pendingAI.blocks[0] = result(false);
+    expect(commands()).toEqual(["  $ a ✗", "  $ b", "  $ c", "  $ d"]);
+  });
+
   test("appends a red error marker to the last line of failed tool calls while output is hidden", () => {
     const failedCall = {
       type: "tool_call" as const,

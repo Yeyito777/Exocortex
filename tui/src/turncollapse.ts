@@ -16,7 +16,7 @@
  * whose plan changed (a turn finishing, a reply arriving), not the whole history.
  */
 
-import { CLIENT_HOST_NOTICE_KIND, FOLDER_AGENTS_NOTICE_KIND, GOAL_NOTICE_KIND, REMOTE_HOST_NOTICE_KIND, SUBAGENT_PARENT_NOTICE_KIND, exoMessageOf, isAutomatedUserPrompt, isInformationalNotice, isModelNotice, isOwnerPrompt, isReactionEntry, isSentMessageEntry, ownerAwaitsReply, ownerRelayedText, splitAgentMessageHeader, splitReplyReveal, type AIMessage, type Block, type Message, type OwnerReplyMark, type UserMessage, type UserMessageAutomation } from "./messages";
+import { CLIENT_HOST_NOTICE_KIND, FOLDER_AGENTS_NOTICE_KIND, GOAL_NOTICE_KIND, REMOTE_HOST_NOTICE_KIND, SUBAGENT_PARENT_NOTICE_KIND, exoMessageOf, historyToolCalls, trackToolCalls, isAutomatedUserPrompt, isInformationalNotice, isModelNotice, isOwnerPrompt, isReactionEntry, isSentMessageEntry, ownerAwaitsReply, ownerRelayedText, splitAgentMessageHeader, splitReplyReveal, type AIMessage, type Block, type Message, type OwnerReplyMark, type UserMessage, type UserMessageAutomation } from "./messages";
 import { ownerSentAt } from "./chatorder";
 import { sanitizeUntrustedText } from "./terminaltext";
 
@@ -562,13 +562,11 @@ function planAgentChat(
   chat: AgentChatInput,
   { conversationTitle, pendingAI }: PlanHistoryInput,
 ): PendingPlan | null {
-  // Match the daemon's chatEntry even with full tool history. Read backwards:
-  // a reminder can put the result in a later fragment or the live tail.
-  const failed = new Set<string>();
-  for (const block of pendingAI?.blocks ?? []) {
-    if (block.type === "tool_result" && block.isError) failed.add(block.toolCallId);
-  }
-  for (let index = messages.length - 1; index >= start; index--) {
+  // Match the daemon's chatEntry even with full history. The result of a
+  // committed send can still be in a later fragment or the live tail.
+  const calls = historyToolCalls(messages, start);
+  if (pendingAI) trackToolCalls(pendingAI.blocks, calls);
+  for (let index = start; index < messages.length; index++) {
     const msg = messages[index]!;
     if (msg.role === "user") {
       const automation = msg.metadata?.automation;
@@ -586,8 +584,7 @@ function planAgentChat(
     let targets: Map<number, string> | undefined;
     for (let i = msg.blocks.length - 1; i >= 0; i--) {
       const block = msg.blocks[i]!;
-      if (block.type === "tool_result" && block.isError) failed.add(block.toolCallId);
-      if (block.type !== "tool_call" || failed.has(block.toolCallId)) continue;
+      if (block.type !== "tool_call" || calls.failed.has(block)) continue;
       const send = exoMessageOf(block);
       if (!send) continue;
       const id = agentSendTarget(send.to, chat);

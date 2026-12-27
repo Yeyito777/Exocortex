@@ -7,7 +7,7 @@
  */
 
 import { chatTitles, titlesCurrent, type ChatTitles } from "./chatrefs";
-import { CONTEXT_COMPACTION_FINISHED_KIND, combineMessageMetadata, exoMessageOf, isModelNotice, isOwnerPrompt, isReactionEntry, isSentMessageEntry, type MessageQuote, convDisplayName, ownerRelayedText, type Block, type ImageAttachment, type Message, type MessageMetadata, type UserMessageAutomation } from "./messages";
+import { CONTEXT_COMPACTION_FINISHED_KIND, combineMessageMetadata, exoMessageOf, historyToolCalls, trackToolCalls, type ToolCallBlock, type ToolCallState, isModelNotice, isOwnerPrompt, isReactionEntry, isSentMessageEntry, type MessageQuote, convDisplayName, ownerRelayedText, type Block, type ImageAttachment, type Message, type MessageMetadata, type UserMessageAutomation } from "./messages";
 import {
   fitImageBox,
   historyImageLimits,
@@ -821,13 +821,13 @@ interface CommittedHistoryCache {
   storedOrder: boolean;
   /** Rows after the last committed message. */
   committedLines: number;
-  erroredToolCallIds: Set<string>;
-  /** Running Chrono calls' progress text by tool call id, as drawn. */
-  liveChronoTexts: Map<string, string>;
+  failedCalls: Set<ToolCallBlock>;
+  /** Running Chrono calls' progress text by invocation, as drawn. */
+  liveChronoTexts: Map<ToolCallBlock, string>;
   /** turncollapse plan signature of each message [startMessageIndex, messageCount). */
   planSignatures: string[];
-  /** The committed messages' share of erroredToolCallIds, reused while they are unchanged. */
-  committedErroredToolCallIds: Set<string>;
+  /** Calls and results before the live tail, reused while committed messages are unchanged. */
+  committedCalls: ToolCallState;
   lastContinuesIntoPending: boolean;
   durableSleepIndex: number;
   /** Assistant images still waiting for the segment end when the committed rows stop. */
@@ -975,60 +975,44 @@ function sameRefs(a: readonly unknown[], b: readonly unknown[]): boolean {
   return true;
 }
 
-function committedErroredToolCalls(messages: Message[], start: number): Set<string> {
-  const ids = new Set<string>();
+function withPendingCalls(committed: ToolCallState, pending: Message | null): ToolCallState {
+  if (pending?.role !== "assistant" || !pending.blocks.some(block => block.type === "tool_call" || block.type === "tool_result")) return committed;
+  // Keep the committed snapshot intact when the live tail changes or rolls back.
+  const errors = pending.blocks.some(block => block.type === "tool_result" && block.isError);
+  return trackToolCalls(pending.blocks, {
+    open: new Map(committed.open),
+    failed: errors ? new Set(committed.failed) : committed.failed,
+  });
+}
+
+/** A pending result or a Chrono tick can change a cached row without changing the message itself. */
+function dirtyToolCallMessages(
+  messages: Message[],
+  start: number,
+  cached: CommittedHistoryCache,
+  failed: Set<ToolCallBlock>,
+  progress: Map<ToolCallBlock, string>,
+  dirty: number[],
+): void {
+  const changed = new Set<ToolCallBlock>();
+  if (cached.failedCalls !== failed) {
+    for (const call of cached.failedCalls) if (!failed.has(call)) changed.add(call);
+    for (const call of failed) if (!cached.failedCalls.has(call)) changed.add(call);
+  }
+  for (const [call, text] of cached.liveChronoTexts) if (progress.get(call) !== text) changed.add(call);
+  for (const call of progress.keys()) if (!cached.liveChronoTexts.has(call)) changed.add(call);
+  if (!changed.size) return;
+  // Neither an unchanged prefix nor an unchanged suffix may cross a changed call.
+  let first = Infinity;
+  let last = -1;
   for (let index = start; index < messages.length; index++) {
     const message = messages[index];
     if (message.role !== "assistant") continue;
-    for (const block of message.blocks) {
-      if (block.type === "tool_result" && block.isError) ids.add(block.toolCallId);
-    }
+    if (!message.blocks.some(block => block.type === "tool_call" && changed.has(block))) continue;
+    first = Math.min(first, index);
+    last = index;
   }
-  return ids;
-}
-
-function withPendingErroredToolCalls(committed: Set<string>, pending: Message | null): Set<string> {
-  if (pending?.role !== "assistant" || !pending.blocks.some(block => block.type === "tool_result" && block.isError)) return committed;
-  const ids = new Set(committed);
-  for (const block of pending.blocks) {
-    if (block.type === "tool_result" && block.isError) ids.add(block.toolCallId);
-  }
-  return ids;
-}
-
-function firstChangedErroredToolCallMessage(
-  messages: Message[],
-  start: number,
-  previous: Set<string>,
-  next: Set<string>,
-): number {
-  const changed = new Set<string>();
-  for (const id of previous) if (!next.has(id)) changed.add(id);
-  for (const id of next) if (!previous.has(id)) changed.add(id);
-  return firstMessageWithToolCall(messages, start, changed);
-}
-
-/** First message from `start` whose running Chrono call's line differs between the two. */
-function firstChangedLiveChronoMessage(
-  messages: Message[],
-  start: number,
-  previous: Map<string, string>,
-  next: Map<string, string>,
-): number {
-  const changed = new Set<string>();
-  for (const [id, text] of previous) if (next.get(id) !== text) changed.add(id);
-  for (const id of next.keys()) if (!previous.has(id)) changed.add(id);
-  return firstMessageWithToolCall(messages, start, changed);
-}
-
-function firstMessageWithToolCall(messages: Message[], start: number, changed: Set<string>): number {
-  if (changed.size === 0) return Infinity;
-  for (let index = start; index < messages.length; index++) {
-    const message = messages[index];
-    if (message.role !== "assistant") continue;
-    if (message.blocks.some(block => block.type === "tool_call" && changed.has(block.toolCallId))) return index;
-  }
-  return Infinity;
+  if (last >= 0) dirty.push(first, last);
 }
 
 // ── Build all display lines ─────────────────────────────────────────
@@ -1076,12 +1060,19 @@ export function buildMessageLines(
   // Older pages still to come: where the oldest loaded message's day starts is not known yet,
   // so it gets no day row (one there would sit where older messages of its day go).
   const dayStartUnknown = startMessageIndex === 0 && olderHistoryUnloaded(state);
-  // Tool calls whose result failed; filled once the committed rows are planned.
-  let erroredToolCallIds = new Set<string>();
-  // Running Chrono sleeps and waits count up on their lines.
+  // An id can be reused. Only the currently open call can own a live clock.
   const now = Date.now();
   const liveChrono = liveChronoCalls(state);
-  const liveChronoTexts = liveChronoProgressTexts(liveChrono, now);
+  const liveChronoTexts = new Map<ToolCallBlock, string>();
+  const prepareCalls = (committed: ToolCallState) => {
+    const calls = withPendingCalls(committed, state.pendingAI);
+    if (!liveChrono.size) return calls;
+    for (const [id, text] of liveChronoProgressTexts(liveChrono, now)) {
+      const call = calls.open.get(id);
+      if (call?.toolName === "chrono") liveChronoTexts.set(call, text);
+    }
+    return calls;
+  };
 
   /**
    * Folded, a finished turn's calls in view (those a split reply reveals) take
@@ -1102,14 +1093,14 @@ export function buildMessageLines(
     return resolved ? titles : undefined;
   };
   const renderAssistantBlock = (block: Extract<Message, { role: "assistant" }>["blocks"][number], oneRow = false): WrapResult => {
-    const chrono = block.type === "tool_call" ? liveChrono.get(block.toolCallId) : undefined;
+    const chrono = block.type === "tool_call" && liveChronoTexts.has(block) ? liveChrono.get(block.toolCallId) : undefined;
     return renderBlockCached(
       block,
       contentWidth,
       state.toolRegistry,
       state.externalToolStyles,
       state.showToolOutput,
-      block.type === "tool_call" && erroredToolCallIds.has(block.toolCallId),
+      block.type === "tool_call" && calls.failed.has(block),
       true,
       { ...(chrono ? { progress: { ...chrono, now } } : {}), showTarget: state.showTurnWork },
       oneRow,
@@ -1479,7 +1470,8 @@ export function buildMessageLines(
   let lineStarts: number[] = [];
   let dayStates: Array<string | null> = [];
   let carriedImages: HistoryImage[] = [];
-  let committedErroredToolCallIds: Set<string> | undefined;
+  let committedCalls: ToolCallState;
+  let calls: ToolCallState;
   /** Unchanged trailing messages whose rows are appended after rebuilding the front. */
   let reusedSuffix: { cached: CommittedHistoryCache; oldStart: number } | null = null;
   if (cached) {
@@ -1497,11 +1489,8 @@ export function buildMessageLines(
       }
     }
     const unchanged = firstChanged >= messageCount && messageCount === cached.messageCount;
-    if (unchanged) committedErroredToolCallIds = cached.committedErroredToolCallIds;
-    erroredToolCallIds = withPendingErroredToolCalls(
-      committedErroredToolCallIds ??= committedErroredToolCalls(messages, s),
-      state.pendingAI,
-    );
+    committedCalls = unchanged ? cached.committedCalls : historyToolCalls(stored, s);
+    calls = prepareCalls(committedCalls);
 
     // Other inputs that dirty one message, by index in the current messages.
     const dirty: number[] = [];
@@ -1514,10 +1503,7 @@ export function buildMessageLines(
     if (cached.durableSleepIndex >= s) {
       dirty.push(cached.durableSleepIndex, cached.durableSleepIndex + messageCount - cached.messageCount);
     }
-    const erroredChange = firstChangedErroredToolCallMessage(messages, s, cached.erroredToolCallIds, erroredToolCallIds);
-    if (erroredChange < messageCount) dirty.push(erroredChange);
-    const chronoChange = firstChangedLiveChronoMessage(messages, s, cached.liveChronoTexts, liveChronoTexts);
-    if (chronoChange < messageCount) dirty.push(chronoChange);
+    dirtyToolCallMessages(messages, s, cached, calls.failed, liveChronoTexts, dirty);
     if (historyLoadingRow !== cached.historyLoadingRow) {
       dirty.push(historyLoadingRow !== null ? historyLoadingInsertIndex : cached.historyLoadingInsertIndex);
     }
@@ -1619,11 +1605,9 @@ export function buildMessageLines(
       dayStates.length = kept;
       shownDay = kept > 0 ? dayStates[kept - 1]! : null;
     }
-  }
-
-  if (!cached) {
-    committedErroredToolCallIds = committedErroredToolCalls(messages, startMessageIndex);
-    erroredToolCallIds = withPendingErroredToolCalls(committedErroredToolCallIds, state.pendingAI);
+  } else {
+    committedCalls = historyToolCalls(stored, startMessageIndex);
+    calls = prepareCalls(committedCalls);
   }
 
   // A cold switch clears the previous transcript, so show progress on the
@@ -1925,10 +1909,10 @@ export function buildMessageLines(
       dayStartUnknown,
       storedOrder: !order,
       committedLines: lines.length,
-      erroredToolCallIds,
+      failedCalls: calls.failed,
       liveChronoTexts,
       planSignatures: signatures,
-      committedErroredToolCallIds: committedErroredToolCallIds!,
+      committedCalls,
       lastContinuesIntoPending,
       durableSleepIndex,
       carriedImages: segmentImages,

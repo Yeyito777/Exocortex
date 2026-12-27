@@ -104,6 +104,23 @@ describe("running Chrono calls in history", () => {
     expect(chronoRow(state)).toBe("  Chrono wait: arm A research  · up to 45m");
   });
 
+  test("a repeated id gives progress to the current wait only, even when its clock text stays unchanged", () => {
+    const state = waitingState([task(Date.now() - 12 * 60_000 - 5_000)]);
+    state.showTurnWork = true;
+    const rows = () => buildMessageLines(state, 104).lines.map(strip).filter(line => line.includes("Chrono"));
+    expect(rows()).toEqual(["  Chrono waiting on arm A research  · 12m of 45m"]);
+    const result = { type: "tool_result" as const, toolCallId: "wait-call", toolName: "chrono", output: "done", isError: false };
+    const next = call({ action: "wait", task_id: ID, max_wait: "45m", what: "arm B research" }, undefined, "wait-call");
+    state.pendingAI = { role: "assistant", blocks: [result, next], metadata: null };
+    const expected = ["  Chrono wait: arm A research  · up to 45m", "  Chrono waiting on arm B research  · 12m of 45m"];
+    expect(rows()).toEqual(expected);
+    state.messages.push(state.pendingAI);
+    state.pendingAI = null;
+    expect(rows()).toEqual(expected);
+    state.messages.push({ role: "assistant", blocks: [result], metadata: null });
+    expect(rows()).toEqual([expected[0]!, "  Chrono wait: arm B research  · up to 45m"]);
+  });
+
   test("a suspended wait too long for one row stays in full, not cut to the folded one-row form", () => {
     const state = waitingState([task(Date.now() - 12 * 60_000 - 5_000)]);
     const message = state.messages[0]!;
