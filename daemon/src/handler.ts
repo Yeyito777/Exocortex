@@ -1960,7 +1960,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     const isListed = (convId: string) => convStore.hasConversation(convId) && !isHiddenConversation(convId);
 
     if (waitTarget.type === "global") {
-      if (convStore.listRunningConversationIds().some(convId => isListed(convId) && isWorking(convId))) return "waiting";
+      // This runs every readiness poll. Check active turns and handoffs
+      // directly, leaving out jobs outside the owner's sidebar.
+      if (listStreamingConversationIds().some(convId => isListed(convId) && isWorking(convId))) return "waiting";
       if (convStore.listInternalQueuedMessages().some(message => message.source === "daemon" && isListed(message.convId))) return "waiting";
       return "ready";
     }
@@ -4250,7 +4252,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           const requestedFastMode = cmd.fastMode ?? fastDefaultForSelection(provider, model);
           const fastMode = supportsFastMode(provider, model, requestedFastMode) ? requestedFastMode : false;
           const folderId = cmd.folderId ?? null;
-          if (folderId && !convStore.listSidebarState().folders.some(folder => folder.id === folderId)) {
+          if (folderId && !convStore.hasFolder(folderId)) {
             server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: `Folder ${folderId} not found` });
             server.sendTo(client, { type: "queue_updated", messages: queuedMessagesFor(client), ...(queueId ? { settledQueueIds: [queueId] } : {}) });
             break;

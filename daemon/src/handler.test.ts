@@ -1232,6 +1232,30 @@ describe("handler daemon-owned queue", () => {
     }
   });
 
+  test("global /queue polls active turns and handoffs without scanning unrelated chat IDs", async () => {
+    const { beginStreamHandoff, clearStreamHandoff } = await import("./streaming");
+    const target = mkId("queue-active"), busy = mkId("queue-handoff"), missing = mkId("queue-missing");
+    create(target, DEFAULT_PROVIDER_ID, DEFAULT_MODEL_BY_PROVIDER[DEFAULT_PROVIDER_ID]);
+    create(busy, DEFAULT_PROVIDER_ID, DEFAULT_MODEL_BY_PROVIDER[DEFAULT_PROVIDER_ID]);
+    const handle = createHandler({ sendTo() {}, broadcast() {}, sendToSubscribers() {} } as never);
+    const list = spyOn(await import("./conversations"), "listRunningConversationIds");
+    try {
+      setActiveJob(missing, new AbortController(), Date.now());
+      beginStreamHandoff(busy);
+      const queued = await pushGlobalIdleQueuedMessage(target, "when idle");
+      await queuePumps();
+      expect(getQueuedMessageById(queued.id)).toBeDefined();
+      clearStreamHandoff(busy);
+      await queueSettles(() => !getQueuedMessageById(queued.id));
+      expect(list).not.toHaveBeenCalled();
+    } finally {
+      list.mockRestore();
+      clearStreamHandoff(busy);
+      clearActiveJob(missing);
+      await handle.stop();
+    }
+  });
+
   test("global /queue ignores queued input in a hidden app conversation", async () => {
     const target = mkId("queue-visible");
     const hidden = mkId("queue-hidden");
@@ -1874,7 +1898,7 @@ describe("handler daemon-owned queue", () => {
     };
     const handle = createHandler(server as never);
 
-    await handle({} as never, {
+    const draft = {
       type: "queue_message",
       queueId: "shared-queue-id",
       convId: id,
@@ -1887,9 +1911,18 @@ describe("handler daemon-owned queue", () => {
       effort: "medium",
       fastMode: false,
       waitTarget: { type: "global" },
-    });
+    } as const;
+    const folder = ensureTopLevelFolder("subagents")!;
+    const list = spyOn(await import("./conversations"), "listSidebarState");
+    try {
+      await handle({} as never, { ...draft, folderId: "missing-folder" });
+      expect(sent).toContainEqual(expect.objectContaining({ type: "error", message: "Folder missing-folder not found" }));
+      expect(getQueuedMessageById(draft.queueId)).toBeUndefined();
+      await handle({} as never, { ...draft, folderId: folder.id });
+      expect(list).not.toHaveBeenCalled();
+    } finally { list.mockRestore(); }
 
-    expect(get(id)).not.toBeNull();
+    expect(get(id)?.folderId).toBe(folder.id);
     expect(getQueuedMessageById("shared-queue-id")).toEqual(expect.objectContaining({
       convId: id,
       text: "start after idle",
