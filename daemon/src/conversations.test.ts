@@ -109,6 +109,30 @@ describe("legacy call status markers", () => {
 });
 
 describe("folders", () => {
+  test("placement uses folders and chats from just the destination's pinned or unpinned section", async () => {
+    const project = createFolder("Placement")!;
+    const nested = createFolder("Nested", project.id)!;
+    FOLDER_IDS.push(nested.id, project.id);
+    const fixed = mkId("fixed"), moving = mkId("moving"), peer = mkId("peer");
+    create(fixed, "openai", "gpt-5.4", "fixed", undefined, false, project.id);
+    pin(fixed, true);
+    const hidden = spyOn(await import("./app-registry"), "isHiddenConversation");
+    try {
+      const added = create(moving, "openai", "gpt-5.4", "moving", undefined, false, project.id);
+      expect(added.sortOrder).toBe(nested.sortOrder - 1);
+      expect(hidden).not.toHaveBeenCalledWith(fixed);
+      create(peer, "openai", "gpt-5.4", "peer", undefined, false, project.id);
+      hidden.mockClear();
+      pin(moving, true);
+      expect(getSummary(moving)?.sortOrder).toBe(getSummary(fixed)!.sortOrder + 1);
+      expect(hidden).not.toHaveBeenCalledWith(peer);
+      pin(moving, false);
+      expect(getSummary(moving)?.sortOrder).toBe(getSummary(peer)!.sortOrder - 1);
+    } finally {
+      hidden.mockRestore();
+    }
+  });
+
   test("turn notices only inspect activity for conversations in a project folder", () => {
     const project = createFolder("Project for folder agent lookup")!;
     const subagents = ensureTopLevelFolder("subagents")!;

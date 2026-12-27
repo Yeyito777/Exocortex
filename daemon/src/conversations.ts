@@ -369,12 +369,22 @@ function sidebarEntries(parentId: string | null): SidebarOrderEntry[] {
   return sortSidebarEntries(entries);
 }
 
+/** Placement needs one extreme, not a sorted copy of all siblings for every new chat. */
+function* placementCandidates(folderId: string | null, pinned: boolean) {
+  for (const summary of summaries.values()) {
+    if (!!summary.pinned === pinned && (summary.folderId ?? null) === folderId && !isHiddenConversation(summary.id)) yield summary;
+  }
+  for (const folder of folders.values()) {
+    if (!!folder.pinned === pinned && (folder.parentId ?? null) === folderId) yield folder;
+  }
+}
+
 function nextUnpinnedOrderInFolder(folderId: string | null, excludeId?: string): number {
-  return topUnpinnedOrder(sidebarEntries(folderId).filter(e => e.id !== excludeId));
+  return topUnpinnedOrder(placementCandidates(folderId, false), excludeId);
 }
 
 function nextPinnedOrderInFolder(folderId: string | null, excludeId?: string): number {
-  return bottomPinnedOrder(sidebarEntries(folderId).filter(e => e.id !== excludeId), excludeId ?? "");
+  return bottomPinnedOrder(placementCandidates(folderId, true), excludeId ?? "");
 }
 
 function saveFolderState(): void {
