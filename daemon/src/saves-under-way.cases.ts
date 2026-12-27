@@ -5,6 +5,9 @@ import { connect as netConnect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DaemonServer, type ConnectedClient } from "./server";
+import * as restartMarkers from "./restart-markers";
+import { beginDaemonShutdown, resetDaemonShutdownModeForTest } from "./daemon-lifecycle";
+import { clearInterruptedStreamIds, prepareCatchableShutdownForReplay, prepareCatchableShutdownWithoutReplay, readInterruptedStreamIds } from "./restart-recovery";
 import { createHandler } from "./handler";
 import * as convStore from "./conversations";
 import * as loader from "./conversation-loader";
@@ -12,7 +15,7 @@ import * as persistence from "./persistence";
 import { sqliteConversationStorePath } from "./persistence";
 import * as auth from "./auth";
 import * as orchestrator from "./orchestrator";
-import { runDirectSendOnce } from "./direct-send";
+import { deliveryEpoch, runDirectSendOnce } from "./direct-send";
 import { getExocortexToolRuntime } from "./exocortex-tool-runtime";
 import { getSubagentNotificationRuntime, removePendingSubagentNotificationsForConversation } from "./subagent-notifications";
 import type { streamMessage } from "./api";
@@ -169,8 +172,9 @@ test("a prompt is acknowledged and sent to the model once it is stored, and nobo
   expect(stored(id).slice(-2)).toEqual(["second", "hello"]);
 });
 
-test.each(["send", "stop", "refuse"])("an atomic first prompt waits for storage before confirmation (%s)", async mode => {
+test.each(["send", "stop", "stop during restart", "refuse"])("an atomic first prompt waits for storage before confirmation (%s)", async mode => {
   const client = await connect(), other = await connect();
+  const stopping = mode.startsWith("stop");
   const id = convStore.generateId(), startedAt = ++clock;
   ids.push(id);
   const credentials = spyOn(auth, "hasConfiguredCredentials").mockReturnValue(true);
@@ -182,19 +186,23 @@ test.each(["send", "stop", "refuse"])("an atomic first prompt waits for storage 
   try {
     const create = { type: "new_conversation", convId: id, provider: "openai", model: "gpt-6.1-sol", title: "chat",
       initialMessage: { text: "atomic first", startedAt } };
+    if (mode === "stop during restart") beginDaemonShutdown("restart");
     client.send({ ...create, reqId: "first" });
     await underWay(id);
-    client.send({ type: "queue_message", reqId: "next", convId: id, text: "follow-up", timing: "message-end", queueId: crypto.randomUUID() });
-    if (mode === "stop") client.send({ type: "abort", reqId: "stop", convId: id, reason: "user", expectedStartedAt: startedAt });
+    client.send({ type: "queue_message", reqId: "next", convId: id, text: "follow-up", timing: "message-end", deliveryEpoch, queueId: crypto.randomUUID() });
+    if (stopping) client.send({ type: "abort", reqId: "stop", convId: id, reason: "user", expectedStartedAt: startedAt });
     if (mode === "send") other.send({ ...create, reqId: "retry" });
     other.send({ type: "get_conversation_info", reqId: "info", convId: id });
     other.send({ type: "list_conversations", reqId: "list" });
     const list = await other.wait(event => event.reqId === "list", "another client's sidebar");
     expect(list.conversations.some((row: Json) => row.id === id)).toBe(false);
+    other.send({ type: "get_history_revisions", reqId: "revs", convIds: [id] });
+    const revisions = await other.wait(event => event.reqId === "revs", "the history revisions");
+    expect(revisions.revs).toEqual({});
     expect(client.events.filter(event => event.reqId)).toEqual([]);
     expect(other.events.some(event => event.reqId === "info")).toBe(false);
     expect(replay).not.toHaveBeenCalled();
-    if (mode === "stop") await until(() => !convStore.isStreaming(id), "early cancellation");
+    if (stopping) await until(() => !convStore.isStreaming(id), "early cancellation");
     disk.release();
     const reply = await client.wait(event => event.reqId === "first", "the creation result");
     const next = await client.wait(event => event.reqId === "next", "the queued send");
@@ -208,19 +216,111 @@ test.each(["send", "stop", "refuse"])("an atomic first prompt waits for storage 
       expect([reply.type, next.type, info.type]).toEqual(["conversation_created", "ack", "conversation_info"]);
       expect(stored(id)).toContain("atomic first");
       expect(convStore.listQueuedMessages().filter(entry => entry.convId === id).map(entry => entry.text)).toEqual(["follow-up"]);
-      if (mode === "stop") {
+      if (stopping) {
         const stop = await client.wait(event => event.reqId === "stop", "the Stop receipt");
         expect(stop.type).toBe("ack");
         expect(client.events.indexOf(stop)).toBeGreaterThan(client.events.indexOf(reply));
       } else expect((await other.wait(event => event.reqId === "retry", "the duplicate")).type).toBe("error");
-      expect(replay).toHaveBeenCalledTimes(mode === "stop" ? 0 : 1);
+      expect(replay).toHaveBeenCalledTimes(stopping ? 0 : 1);
     }
   } finally {
     disk.release();
     allow?.();
     credentials.mockRestore();
     replay.mockRestore();
+    if (mode === "stop during restart") {
+      resetDaemonShutdownModeForTest();
+      clearInterruptedStreamIds();
+    }
     convStore.resumeQueuedMessageDelivery(id);
+  }
+});
+
+test("a subagent's first prompt and scope commit together", async () => {
+  const client = await connect(), id = convStore.generateId();
+  ids.push(id);
+  const credentials = spyOn(auth, "hasConfiguredCredentials").mockReturnValue(true);
+  const replay = spyOn(orchestrator, "orchestrateReplayConversation").mockImplementation(async () =>
+    ({ ok: true, blocks: [], tokens: 0, durationMs: 0, endedAt: Date.now() }));
+  const allow = refuseWrites(path, "INSERT ON conversations", `NEW.id='${id}' AND NEW.subagent_policy_json IS NULL`);
+  try {
+    client.send({ type: "new_conversation", convId: id, subagent: true, model: "ASTRA", reqId: "child",
+      initialMessage: { text: "scoped first", startedAt: ++clock } });
+    const result = await client.wait(event => event.reqId === "child", "the subagent creation");
+    expect(result.type).toBe("conversation_created");
+    expect(convStore.getPolicyMetadata(id)?.subagentPolicy).toMatchObject({ parentConversationId: null, allowEdits: false });
+    expect(stored(id)).toContain("scoped first");
+    expect(replay).toHaveBeenCalledTimes(1);
+  } finally {
+    allow();
+    credentials.mockRestore();
+    replay.mockRestore();
+  }
+});
+
+test.each(["saved", "stop", "late stop", "refused", "marker refused", "daemon stop"])("shutdown during a first prompt's save replays only accepted work (%s)", async mode => {
+  const client = await connect(), id = convStore.generateId(), startedAt = ++clock;
+  ids.push(id);
+  const credentials = spyOn(auth, "hasConfiguredCredentials").mockReturnValue(true);
+  const peer = mode === "late stop" ? convStore.generateId() : undefined;
+  if (peer) {
+    ids.push(peer);
+    convStore.create(peer, "openai", "gpt-6.1-sol");
+    convStore.setActiveJob(peer, new AbortController(), ++clock, false);
+  }
+  const allow = mode === "refused" ? refuseMessages(path, "prompt crossing restart") : undefined;
+  const marker = mode === "marker refused" ? spyOn(restartMarkers, "writeInterruptedTurns")
+    .mockImplementationOnce(() => { throw new Error("restart marker refused"); }) : undefined;
+  const disk = await stopDisk(path);
+  try {
+    client.send({ type: "new_conversation", convId: id, reqId: "create", provider: "openai", model: "gpt-6.1-sol", title: "chat",
+      initialMessage: { text: "prompt crossing restart", startedAt } });
+    await underWay(id);
+    beginDaemonShutdown(mode === "daemon stop" ? "stop" : "restart");
+    const prepared = mode === "daemon stop" ? prepareCatchableShutdownWithoutReplay(2000) : prepareCatchableShutdownForReplay(2000);
+    if (mode === "stop") {
+      client.send({ type: "abort", reqId: "stop", convId: id, reason: "user", expectedStartedAt: startedAt });
+      await until(() => !convStore.isStreaming(id), "early cancellation");
+    }
+    disk.release();
+    const reply = await client.wait(event => event.reqId === "create", "the creation result");
+    expect(reply.type).toBe(mode === "refused" ? "error" : "conversation_created");
+    if (mode === "stop") expect((await client.wait(event => event.reqId === "stop", "Stop")).type).toBe("ack");
+    if (peer) {
+      const stop = async (expectedStartedAt: number) => {
+        const reqId = crypto.randomUUID();
+        client.send({ type: "abort", reqId, convId: id, reason: "user", expectedStartedAt });
+        expect((await client.wait(event => event.reqId === reqId, "late Stop")).type).toBe("ack");
+      };
+      await stop(startedAt - 1);
+      expect(readInterruptedStreamIds()).toEqual([id]);
+      await stop(startedAt);
+      convStore.clearActiveJob(peer);
+    }
+    expect((await prepared).stillStreaming).toEqual([]);
+    expect(readInterruptedStreamIds()).toEqual(mode === "saved" ? [id] : []);
+    if (mode !== "refused") expect(stored(id)).toContain("prompt crossing restart");
+    if (mode === "saved") {
+      expect((await prepareCatchableShutdownForReplay(0)).stillStreaming).toEqual([]);
+      expect(readInterruptedStreamIds()).toEqual([id]);
+      beginDaemonShutdown("stop"); // An explicit service stop can supersede the restart.
+      expect((await prepareCatchableShutdownWithoutReplay(0)).stillStreaming).toEqual([]);
+      expect(readInterruptedStreamIds()).toEqual([]);
+    }
+    expect(convStore.isStreaming(id)).toBe(false);
+    if (marker) {
+      const notice = await client.wait(event => event.convId === id && event.type === "error", "the separate warning");
+      expect(notice.reqId).toBeUndefined();
+      expect(notice.message).toContain("restart marker refused");
+    }
+  } finally {
+    if (peer) convStore.clearActiveJob(peer);
+    marker?.mockRestore();
+    disk.release();
+    allow?.();
+    credentials.mockRestore();
+    resetDaemonShutdownModeForTest();
+    clearInterruptedStreamIds();
   }
 });
 

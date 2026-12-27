@@ -82,8 +82,19 @@ const notReplayedYet = new Map<string, {
   turnId?: string;
   handoff?: symbol;
   notificationId?: string;
+  savedFirstPrompt?: boolean;
   adopted?: ReturnType<typeof getClaudeCodeSession>;
 }>();
+
+/** A first prompt committed after restart preparation began. Keep its
+ * reservation so a late Stop still identifies it by timestamp or turn id. */
+export function holdFirstPromptForRestart(id: string): void {
+  const turnId = convStore.getStreamTurnId(id);
+  const turns = preparedTurns();
+  turns.set(id, { turnId });
+  writeInterruptedTurns(turns);
+  notReplayedYet.set(id, { turnId, handoff: convStore.getStreamHandoffToken(id), savedFirstPrompt: true });
+}
 
 function trackReplay<T extends AssistantTurnOutcome>(
   convId: string, turn: Promise<T>, adopted: ReturnType<typeof getClaudeCodeSession>, notificationId?: string,
@@ -187,6 +198,12 @@ function sleep(ms: number): Promise<void> {
 
 /** Cancel every daemon-owned source of autonomous work on a later startup. */
 export function clearRestartRecoveryForStop(): number {
+  // Unlike a replay still loading, these have no orchestrator to release them.
+  for (const [id, pending] of notReplayedYet) {
+    if (!pending.savedFirstPrompt) continue;
+    if (pending.handoff === convStore.getStreamHandoffToken(id)) convStore.clearStreamHandoff(id);
+    notReplayedYet.delete(id);
+  }
   cancelRequestedRestartForStop();
   clearInterruptedStreamIds();
   clearLiveTurns();

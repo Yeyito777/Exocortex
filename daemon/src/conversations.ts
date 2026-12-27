@@ -834,6 +834,7 @@ export function createWithInitialUserMessage(
   folderId: string | null = null,
   /** Model-visible notices that precede the message, such as the client host notice. */
   leadingNotices: readonly StoredMessage[] = [],
+  subagentPolicy?: SubagentPolicy,
 ): Conversation {
   if (hasConversation(id) || persistence.hasDeletedConversation(id)) {
     throw new Error(`Conversation ${id} already exists or is recoverable from trash`);
@@ -841,6 +842,7 @@ export function createWithInitialUserMessage(
   if (!appWorkingDirectory(id)) clearConversationWorkspace(id);
   const parentId = folderId && folders.has(folderId) ? folderId : null;
   const conv = createConversation(id, provider, model, nextUnpinnedOrderInFolder(parentId), title, effort, fastMode, parentId);
+  if (subagentPolicy) conv.subagentPolicy = subagentPolicy;
   conv.messages.push(...leadingNotices);
   conv.messages.push(createStoredUserMessage(message.text, model, message.startedAt, message.images, {
     automation: message.automation,
@@ -1199,6 +1201,7 @@ export function hasDeletedConversation(id: string): boolean {
 
 export interface SetGoalOptions {
   maxTimeMs?: number;
+  pausedByUser?: boolean;
 }
 
 export function setGoal(id: string, objective: string, options: SetGoalOptions = {}): ConversationGoal | null {
@@ -1216,6 +1219,7 @@ export function setGoal(id: string, objective: string, options: SetGoalOptions =
     activeMs: 0,
     activeSince: now,
   };
+  if (options.pausedByUser) applyGoalStatus(conv.goal, "paused", "Paused by user.", now);
   markDirty(id);
   flush(id);
   return conv.goal;

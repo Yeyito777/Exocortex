@@ -112,7 +112,7 @@ import {
 } from "./subagent-notifications";
 import { beginDaemonShutdown, getDaemonShutdownMode } from "./daemon-lifecycle";
 import { deliveryEpoch, directSendStored, noteDirectSendStored, runDirectSendOnce } from "./direct-send";
-import { acceptStreamStop, cancelDeferredTaskReplays, prepareCatchableShutdownForReplay } from "./restart-recovery";
+import { acceptStreamStop, cancelDeferredTaskReplays, holdFirstPromptForRestart, prepareCatchableShutdownForReplay } from "./restart-recovery";
 import { liveTurnsPath, PREPARE_RESTART_MAX_SETTLE_MS, writeActiveGoalRestartMarker } from "./restart-markers";
 import { buildBackgroundTaskNotificationText } from "./background-task-notifications";
 import { configureChronoService, cancelDeferredChronoSleep, hasPendingDeferredChronoSleep, queuedWakeBeforeWithdrawal } from "./chrono-service";
@@ -294,7 +294,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   const visibleHistoryRevs = (ids: Iterable<string>): Record<string, string> => {
     const revs: Record<string, string> = {};
     for (const id of ids) {
-      if (!isHiddenConversation(id) && convStore.hasConversation(id)) revs[id] = convStore.getHistoryRev(id);
+      if (!isHiddenConversation(id) && convStore.hasConversation(id) && !convStore.firstPromptSave(id)) revs[id] = convStore.getHistoryRev(id);
     }
     return revs;
   };
@@ -3043,15 +3043,17 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         // Its first message is told about the client machines (and which one
         // it was written on) and the goal (set just below) like any other.
         if (initialMessage) noteUserWroteFrom(client, id);
+        const subagentPolicy = cmd.subagent ? { parentConversationId: null, allowEdits: false, parentSystemInstructions: "" } : undefined;
         const notices = initialMessage ? turnNoticeMessages(pendingTurnNotices({
           id,
           provider,
           messages: [],
-          subagentPolicy: cmd.subagent ? { parentConversationId: null, allowEdits: false, parentSystemInstructions: "" } : null,
+          subagentPolicy: subagentPolicy ?? null,
           goal: goalObjective ? { status: "active", objective: goalObjective } : null,
           folderAgents: convStore.currentFolderAgents(id, { folderId }),
         }), model, initialMessage.startedAt) : [];
         let stopped = false;
+        let restartWarning: string | undefined;
         if (initialMessage) {
           const created = convStore.createWithInitialUserMessage(
             id,
@@ -3065,17 +3067,31 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
               : appSpec ? initialMessage : { ...initialMessage, ...ownerChatPrompt(id, { subagentPolicy: null }, initialMessage.text, undefined) },
             folderId,
             notices,
+            subagentPolicy,
           );
+          const save = convStore.confirmFirstPrompt(created);
           const reservation = convStore.tryBeginStreamHandoff(id, initialMessage.startedAt);
           try {
-            await convStore.confirmFirstPrompt(created);
+            await save;
           } catch (error) {
             server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: id,
               message: `Could not save the message: ${error instanceof Error ? error.message : String(error)}` });
             break;
-          } finally {
-            stopped = !reservation || convStore.getStreamHandoffToken(id) !== reservation;
-            if (!stopped) convStore.clearStreamHandoff(id);
+          }
+          stopped = !reservation || convStore.getStreamHandoffToken(id) !== reservation;
+          const shutdown = getDaemonShutdownMode();
+          if (!stopped && shutdown === "restart") {
+            try {
+              holdFirstPromptForRestart(id);
+            } catch (error) {
+              convStore.clearStreamHandoff(id);
+              // Rejecting the creation now would give the client another copy.
+              restartWarning = `The message is saved, but could not be scheduled for replay after restart: ${error instanceof Error ? error.message : String(error)}`;
+              log("error", `handler: ${id}: ${restartWarning}`);
+            }
+          } else if (!stopped) {
+            convStore.clearStreamHandoff(id);
+            stopped = shutdown === "stop";
           }
           if (!convStore.hasConversation(id)) {
             server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: id, message: "The conversation was deleted." });
@@ -3093,14 +3109,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         } else {
           convStore.create(id, provider, model, title, effort, fastMode, folderId);
         }
-        if (cmd.subagent) {
-          convStore.setSubagentPolicy(id, {
-            parentConversationId: null,
-            allowEdits: false,
-            parentSystemInstructions: "",
-          });
-        }
-        const goalResult = goalObjective ? setConversationGoal(id, goalObjective, { maxTimeMs: cmd.goalMaxTimeMs }) : null;
+        if (subagentPolicy && !initialMessage) convStore.setSubagentPolicy(id, subagentPolicy);
+        // Stop may already have cancelled the first prompt while it was saving.
+        const goalResult = goalObjective ? setConversationGoal(id, goalObjective, { maxTimeMs: cmd.goalMaxTimeMs, pausedByUser: stopped }) : null;
         const goal = goalResult?.goal ?? null;
         if (goal) scheduleGoalTimeLimit(server, id);
         log("info", `handler: created conversation ${id} (provider=${provider}, model=${model}, fastMode=${fastMode}, ${appSpec ? `app=${appSpec.app}, lifetime=${appSpec.lifetime}` : `title="${title ?? ""}"`}, initialMessage=${Boolean(initialMessage)}, folderId=${folderId ?? "root"})`);
@@ -3119,6 +3130,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           goal,
           ...(appRecord ? { app: appConversationInfo(appRecord) } : {}),
         });
+        if (restartWarning) server.sendTo(client, { type: "error", convId: id, message: restartWarning });
         if (appRecord) announceAppConversation(id, client);
         broadcastConversationUpdated(server, id);
         if (previousFolders) {
@@ -3146,7 +3158,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           // soon as it processes the preceding conversation_created event.
           server.subscribe(client, id);
           announceTurnNotices(server, id, notices);
-          if (stopped) break;
+          if (stopped || getDaemonShutdownMode()) break;
           const turn = orchestrateReplayConversation(
             server,
             client,

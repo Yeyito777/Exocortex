@@ -10,9 +10,7 @@ export interface GoalOperationResult {
   message: string;
 }
 
-export interface GoalSetOptions {
-  maxTimeMs?: number;
-}
+export type GoalSetOptions = convStore.SetGoalOptions;
 
 export function formatGoalSummary(goal: ConversationGoal | null | undefined): string {
   if (!goal) return "No goal set. Usage: /goal [max-time <duration>] <objective>";
