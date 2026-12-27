@@ -105,6 +105,17 @@ describe("conversation references", () => {
     expect(input().cursorLine).toBe(0);
   });
 
+  test("a pasted log resolves each repeated conversation title once per edit", () => {
+    const state = setup();
+    let reads = 0;
+    state.sidebar.conversations = [{ ...state.sidebar.conversations[0], get title() { reads++; return title; } }];
+    state.inputBuffer = (id + "\n").repeat(200);
+    state.cursorPos = state.inputBuffer.length;
+    const { input } = computeBottomLayout(state, 80, 40);
+    expect(input.lines.at(-2)).toBe(label);
+    expect(reads).toBe(1);
+  });
+
   test("a title spanning multiple prompt rows does not trap the cursor", () => {
     const state = setup();
     state.cols = 14;

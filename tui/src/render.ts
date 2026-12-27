@@ -11,7 +11,7 @@
  * functions can use them between render passes.
  */
 
-import { chatOffset, type ChatProjection } from "./chatrefs";
+import { chatOffset, rowSpans, type ChatProjection } from "./chatrefs";
 import { chatViewActive, isActiveConversationLoading, sidebarChatView, type RenderState } from "./state";
 import type { PromptImage } from "./imagepaste";
 import type { UserMessageAutomation } from "./messages";
@@ -1592,7 +1592,11 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
       const ranges = [...commandRanges, ...voiceRanges].map(range => ({
         start: chatOffset(refs, range.start), end: chatOffset(refs, range.end), color: range.color,
       }));
-      for (const ref of refs) ranges.push({ start: ref.start, end: ref.end, color: theme.accent });
+      const start = lineStarts[0] ?? 0;
+      const end = (lineStarts.at(-1) ?? 0) + (inputLines.at(-1)?.length ?? 0);
+      for (const ref of rowSpans(refs, start, end - start)) {
+        ranges.push({ start: ref.start, end: ref.end, color: theme.accent });
+      }
       return inputLines.map((line, idx) => colorPlainPromptDecorations(line, lineStarts[idx], ranges));
     })()
     : highlightPromptInput(state, inputLines, state.inputBuffer, lineStarts);

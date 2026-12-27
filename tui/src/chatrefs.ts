@@ -28,7 +28,10 @@ export function chatTitles(sidebar: SidebarState, owner: object, text: string): 
   if (cached?.text === text && titlesCurrent(sidebar, cached.titles)) return cached.titles;
   let titles: Map<string, string> | undefined;
   if (text.length >= 20 && text.includes("-")) {
-    for (const [id] of text.matchAll(ID)) (titles ??= new Map()).set(id, titleFor(sidebar, id));
+    for (const [id] of text.matchAll(ID)) {
+      titles ??= new Map();
+      if (!titles.has(id)) titles.set(id, titleFor(sidebar, id));
+    }
   }
   byOwner.set(owner, { text, titles });
   return titles;
