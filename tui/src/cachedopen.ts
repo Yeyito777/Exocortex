@@ -18,7 +18,7 @@ import type { CachedView, HistoryPageEvent, LoadedEvent } from "./viewcache";
 import { applyLoadedMetadata } from "./events/conversations";
 import { STREAM_SEQ_SCOPED } from "./events/stream-sequence";
 import { findSnapshotAlignment } from "./events/streaming-snapshot";
-import { sameEntries, shownEntries } from "./shownentries";
+import { ownBlocks, sameEntries, shownPage } from "./shownentries";
 import { markRelayout } from "./smoothscroll";
 
 export interface ProvisionalOpen {
@@ -50,21 +50,6 @@ export function samePage(a: Page, b: Page): boolean {
     && (a.historyStartUserIndex ?? 0) === (b.historyStartUserIndex ?? 0) && a.historyEndIndex === b.historyEndIndex
     && (a.historyEndBlockIndex ?? 0) === (b.historyEndBlockIndex ?? 0) && a.historyTotalEntries === b.historyTotalEntries
     && (a.hasOlderHistory ?? false) === (b.hasOlderHistory ?? false) && sameEntries(a.entries, b.entries);
-}
-
-/** A page the caches keep, as the UI may show and change it. */
-export function shownPage<T extends LoadedEvent | HistoryPageEvent>(page: T): T {
-  const live = page.type === "conversation_loaded" ? page.pendingAI : undefined;
-  return {
-    ...page,
-    entries: shownEntries(page.entries),
-    // A running turn's blocks grow in place as it streams.
-    ...(live ? { pendingAI: { ...live, blocks: ownBlocks(live.blocks), metadata: live.metadata ? { ...live.metadata } : live.metadata } } : {}),
-  };
-}
-
-function ownBlocks(blocks: Block[]): Block[] {
-  return blocks.map(block => ({ ...block }));
 }
 
 /**

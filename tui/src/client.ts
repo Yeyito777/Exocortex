@@ -21,7 +21,7 @@ import type { ChronoRequest } from "./chronoschedule";
 import { log } from "./log";
 import type { UpdateStatus } from "@exocortex/shared/updatecheck";
 import { BtwMutationReplay, isBtwMutation } from "./btw/replay";
-import { shownPage } from "./cachedopen";
+import { shownPage } from "./shownentries";
 import { HistoryCache, type AnchorFill } from "./history-cache";
 import { btwRequestId, queueRequestId, restoreRequestId, turnRequestId, unqueueRequestId } from "./request-ids";
 import { SidebarCache } from "./sidebar-cache";

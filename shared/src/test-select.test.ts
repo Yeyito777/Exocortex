@@ -168,3 +168,22 @@ test("initial state and viewport coordinates need no chat reflow code", () => {
   const moved = select([{ status: "M", path: "tui/src/viewportscroll.ts" }], tree);
   expect(moved.suites.tui).toEqual(["src/coordinates.test.ts", "src/layout.test.ts"]);
 });
+
+test("the socket client can copy cached pages without pulling in TUI event handling", () => {
+  const files: Record<string, string> = {};
+  for (const file of ["tui/src/client.ts", "tui/src/viewcache.ts", "tui/src/history-cache.ts", "tui/src/shownentries.ts",
+    "tui/src/cachedopen.ts", "tui/src/events/conversations.ts"]) {
+    files[file] = readFileSync(join(import.meta.dir, "../..", file), "utf8");
+  }
+  files["daemon/src/transport.test.ts"] = 'import "../../tui/src/client";';
+  files["tui/src/open.test.ts"] = 'import "./cachedopen";';
+  const tree: Tree = { files: Object.keys(files), read: file => files[file] ?? "" };
+  const changed = (path: string) => select([{ status: "M", path: `tui/src/${path}.ts` }], tree).suites;
+  for (const path of ["cachedopen", "events/conversations"]) {
+    expect(changed(path).daemon).toEqual([]);
+    expect(changed(path).tui).toContain("src/open.test.ts");
+  }
+  const copies = changed("shownentries");
+  expect(copies.daemon).toContain("src/transport.test.ts");
+  expect(copies.tui).toContain("src/open.test.ts");
+});

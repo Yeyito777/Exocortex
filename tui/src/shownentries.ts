@@ -8,6 +8,7 @@
 import { decodeLiveBlocks } from "@exocortex/shared/live-delta";
 import type { Block } from "./messages";
 import type { DisplayEntry, LiveBlocksDelta } from "./protocol";
+import type { HistoryPageEvent, LoadedEvent } from "./viewcache";
 
 const shownBlocks = new WeakMap<Block, Block>();
 const keptEntries = new WeakMap<DisplayEntry, DisplayEntry>();
@@ -38,6 +39,21 @@ export function shownEntries(kept: DisplayEntry[]): DisplayEntry[] {
     keptEntries.set(shown, entry);
     return shown;
   });
+}
+
+/** A page the caches keep, as the UI may show and change it. */
+export function shownPage<T extends LoadedEvent | HistoryPageEvent>(page: T): T {
+  const live = page.type === "conversation_loaded" ? page.pendingAI : undefined;
+  return {
+    ...page,
+    entries: shownEntries(page.entries),
+    // A running turn's blocks grow in place as it streams.
+    ...(live ? { pendingAI: { ...live, blocks: ownBlocks(live.blocks), metadata: live.metadata ? { ...live.metadata } : live.metadata } } : {}),
+  };
+}
+
+export function ownBlocks(blocks: Block[]): Block[] {
+  return blocks.map(block => ({ ...block }));
 }
 
 /** Whether two pages hold the same entries, by identity where the caches share them, else by content. */
