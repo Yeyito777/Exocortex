@@ -47,15 +47,6 @@ type ArgRegistry = Record<string, CompletionItem[]>;
 /** Nested argument completions available below a slash root, keyed by "/root arg …". */
 type ArgRegistryFor = (rootName: string, typedArgs?: string) => ArgRegistry;
 
-interface SlashQuery {
-  /** Lowercased whitespace-separated words. */
-  words: string[];
-  /** These words in one segment, with the final space when present. */
-  phrase: string;
-  /** The query ends in whitespace, so its final word must be followed by a space. */
-  trailingSpace: boolean;
-}
-
 interface PathMatch {
   /** Sum of word match qualities; lower is better. */
   score: number;
@@ -75,14 +66,33 @@ export function completionInsertText(item: CompletionItem): string {
   return item.insertText ?? item.name;
 }
 
-function slashQuery(words: string[], trailingSpace: boolean): SlashQuery {
-  // A flat search (e.g. /queue) uses the same phrase for every candidate.
-  const phrase = words.join(" ") + (words.length && trailingSpace ? " " : "");
-  return { words, phrase, trailingSpace };
-}
+/** A command or modifier may be followed by an entire pasted message.
+ * Read only as far as the longest candidate, resuming for a longer one. */
+class SlashQuery {
+  private readonly scan = /\S+/g;
+  readonly words: string[] = [];
+  readonly trailingSpace: boolean;
+  phrase = "";
+  complete = false;
 
-function parseSlashQuery(text: string): SlashQuery {
-  return slashQuery(text.toLowerCase().split(/\s+/).filter(Boolean), /\s$/.test(text));
+  constructor(private readonly text: string) {
+    this.trailingSpace = /\s$/.test(text);
+  }
+
+  fits(length: number): boolean {
+    while (!this.complete && this.phrase.length <= length) {
+      const word = this.scan.exec(this.text);
+      if (!word) {
+        if (this.trailingSpace && this.words.length) this.phrase += " ";
+        this.complete = true;
+        break;
+      }
+      const lower = word[0].toLowerCase();
+      this.phrase += (this.words.length ? " " : "") + lower;
+      this.words.push(lower);
+    }
+    return this.complete && this.phrase.length <= length;
+  }
 }
 
 // ── Path matching ───────────────────────────────────────────────────
@@ -202,8 +212,16 @@ function matchPath(
   query: SlashQuery,
   includesRoot: boolean,
 ): PathMatch | null {
-  const lastWord = query.words[query.words.length - 1];
   const lastForms = segmentForms(path[path.length - 1], includesRoot && path.length === 1);
+  if (!query.complete) {
+    // Words match in order, separated by at least one space even when
+    // skipping segments. Only the final segment can match by alias.
+    let length = 0;
+    for (const form of lastForms) length = Math.max(length, form.length);
+    for (let i = 0; i < path.length - 1; i++) length += path[i].name.toLowerCase().length + 1;
+    if (!query.fits(length)) return null;
+  }
+  const lastWord = query.words[query.words.length - 1];
   // Reject impossible matches before constructing parent segments. A
   // single-word leaf already checks the same substring in matchPhrase.
   const leaf = path.length === 1;
@@ -302,10 +320,9 @@ function addMatch(
 
 /** One word matched the root. All remaining words must match the
  * argument as one phrase, even for thousands of /queue targets. */
-function addFlatArgs(ranked: RankedCompletion[], root: CompletionItem, form: string, items: CompletionItem[], query: SlashQuery): void {
-  const tail = slashQuery(query.words.slice(1), query.trailingSpace);
-  const start = form.indexOf(query.words[0]);
-  const end = start + query.words[0].length;
+function addFlatArgs(ranked: RankedCompletion[], root: CompletionItem, form: string, items: CompletionItem[], rootWord: string, tail: SlashQuery): void {
+  const start = form.indexOf(rootWord);
+  const end = start + rootWord.length;
   const score = wordMatchQuality(form, start, end, 0, form.length);
   for (const item of items) {
     const match = matchPath([item], tail, false);
@@ -344,11 +361,11 @@ function searchAnchoredArgs(raw: string, registry: ArgRegistry): RankedCompletio
     if (!registry[key]?.length) return [];
     const rest = raw.slice(key.length).trimStart();
     const typedPrefix = raw.slice(0, raw.length - rest.length);
-    const query = parseSlashQuery(rest);
     const belowExact = keyBelowExact(registry, key);
-    if (query.words.length === 0) {
+    if (!rest) {
       return (registry[key] ?? []).map(item => ({ completion: pathCompletion([item], typedPrefix, [], belowExact), depth: 1, score: 0 }));
     }
+    const query = new SlashQuery(rest);
     // Flat registries such as /queue can have thousands of leaf names.
     const paths = keys.length === 1 ? registry[key].map(item => [item]) : completionPaths(registry, key, []);
     const ranked: RankedCompletion[] = [];
@@ -376,11 +393,11 @@ function searchSlashCompletions(raw: string, roots: readonly CompletionItem[], a
   const rootWord = base.slice(1).toLowerCase();
   const hasArgWord = /\S/.test(typedArgs);
   const ranked: RankedCompletion[] = [];
-  let query: SlashQuery | undefined;
+  const query = new SlashQuery(raw.slice(1));
+  const tail = new SlashQuery(typedArgs);
   for (const root of roots) {
     const form = segmentForms(root, true)[0];
     if (!form.includes(rootWord)) continue;
-    query ??= space < 0 ? slashQuery([rootWord], false) : parseSlashQuery(raw.slice(1));
     const path = [root];
     addMatch(ranked, path, matchPath(path, query, true));
     // A lone trailing space can reach the next segment only at the
@@ -389,7 +406,7 @@ function searchSlashCompletions(raw: string, roots: readonly CompletionItem[], a
     if (!typedArgs || (!hasArgWord && !form.endsWith(rootWord))) continue;
     const registry = argsFor(root.name, typedArgs);
     if (hasArgWord && !form.includes(" ") && Object.keys(registry).length === 1) {
-      addFlatArgs(ranked, root, form, registry[root.name] ?? [], query);
+      addFlatArgs(ranked, root, form, registry[root.name] ?? [], rootWord, tail);
     } else {
       for (const nested of completionPaths(registry, root.name, path)) addMatch(ranked, nested, matchPath(nested, query, true));
     }
@@ -397,25 +414,12 @@ function searchSlashCompletions(raw: string, roots: readonly CompletionItem[], a
   return ranked.sort(compareRank).map(ranked => ranked.completion);
 }
 
-/** The target can be followed by a pasted message. Grow the normalized
- * phrase only as far as the longest name or alias we actually encounter. */
 function queuePhraseFilter(text: string) {
   if (!/\S/.test(text)) return undefined;
-  const words = /\S+/g;
-  let phrase = "";
-  let complete = false;
+  const query = new SlashQuery(text);
   return (form: string) => {
     const lower = form.toLowerCase();
-    while (!complete && phrase.length <= lower.length) {
-      const word = words.exec(text);
-      if (word) {
-        phrase += (phrase ? " " : "") + word[0].toLowerCase();
-      } else {
-        if (/\s$/.test(text)) phrase += " ";
-        complete = true;
-      }
-    }
-    return complete && lower.includes(phrase);
+    return query.fits(lower.length) && lower.includes(query.phrase);
   };
 }
 

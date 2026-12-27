@@ -58,6 +58,18 @@ describe("slash shorthand resolution", () => {
     expect(resolveSlashShorthands(state, "/default-model opus")).toBe("/default-model anthropic claude-opus-5-5");
   });
 
+  test("a query that outgrows the root can still fit a deeper path, but pasted prose ends it", () => {
+    const state = fixture();
+    const fullPath = "/model openai gpt-5.4-mini";
+    expect(commandCompletions(state, "/mod\top  mini")[0]?.insertText).toBe(fullPath);
+    expect(commandCompletions(state, "/mo openai gpt-5.4-mini")[0]?.insertText).toBe(fullPath);
+    expect(commandCompletions(state, "/mo\t openai ")[1]?.insertText).toBe(fullPath);
+    const prompt = "/effort high " + "read the full notes ".repeat(5_000);
+    expect(commandCompletions(state, prompt)).toEqual([]);
+    expect(inlineSlashCompletions(state, prompt)).toEqual([]);
+    expect(getPromptHighlightRanges(state, prompt)).toEqual([{ start: 0, end: 12 }]);
+  });
+
   test("sends the popup's first option when several match", () => {
     const state = fixture();
     expect(resolveSlashShorthands(state, "/model claude")).toBe("/model anthropic claude-opus-5-5");
