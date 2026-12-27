@@ -5,9 +5,18 @@
  */
 
 import { formatChronoProgress, msUntilChronoProgressChange, type ChronoCallProgress } from "@exocortex/shared/chrono";
+import type { ConversationTaskSummary } from "./messages";
 import { focusedConversation, type RenderState } from "./state";
 
 const CHRONO_CALL_TASK_PREFIXES = ["chrono:sleep:", "chrono:wait:"];
+
+/** Older and unambiguous tasks carry the provider call id directly in the task id. */
+export function chronoTaskToolCallId(task: ConversationTaskSummary): string | undefined {
+  if (task.kind !== "chrono" || (task.chronoMode !== "sleep" && task.chronoMode !== "wait")) return;
+  if (task.chronoToolCallId) return task.chronoToolCallId;
+  const prefix = CHRONO_CALL_TASK_PREFIXES.find(candidate => task.id.startsWith(candidate));
+  return prefix && task.id.slice(prefix.length);
+}
 
 /** Started and due instants of each running Chrono sleep or wait, by tool call id. */
 export function liveChronoCalls(state: Pick<RenderState, "convId" | "sidebar">): Map<string, Omit<ChronoCallProgress, "now">> {
@@ -15,9 +24,8 @@ export function liveChronoCalls(state: Pick<RenderState, "convId" | "sidebar">):
   if (!state.convId) return calls;
   const conversation = focusedConversation(state);
   for (const task of conversation?.tasks ?? []) {
-    if (task.kind !== "chrono" || (task.chronoMode !== "sleep" && task.chronoMode !== "wait") || task.dueAt === undefined) continue;
-    const prefix = CHRONO_CALL_TASK_PREFIXES.find(candidate => task.id.startsWith(candidate));
-    if (prefix) calls.set(task.id.slice(prefix.length), { startedAt: task.startedAt, dueAt: task.dueAt });
+    const id = chronoTaskToolCallId(task);
+    if (id && task.dueAt !== undefined) calls.set(id, { startedAt: task.startedAt, dueAt: task.dueAt });
   }
   return calls;
 }

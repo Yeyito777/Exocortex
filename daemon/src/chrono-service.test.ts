@@ -27,7 +27,10 @@ import {
   stopChronoService,
 } from "./chrono-service";
 import { clearAllQueuedMessages } from "./message-queue";
-import { getConversationTasks, recordBackgroundTaskCompletion, resetConversationActivityForTest, setBackgroundTaskActive, setSubagentActive } from "./conversation-activity";
+import {
+  getConversationTasks, getWaitableConversationTask, recordBackgroundTaskCompletion, resetConversationActivityForTest,
+  setBackgroundTaskActive, setSubagentActive, waitForConversationTask,
+} from "./conversation-activity";
 import { systemdUnitWaitInternalsForTest } from "./systemd-unit-wait";
 import { COLLECTED_UNIT, RUNNING_UNIT, fakeSystemd } from "./systemd-unit-wait-test-helpers";
 
@@ -659,6 +662,73 @@ describe("Chrono scheduler", () => {
     await Bun.sleep(10);
     expect(replays).toBe(0);
     expect(listDeferredChronoSleeps(owner)).toHaveLength(0);
+  });
+
+  test.each(["sleep", "wait"] as const)("three simultaneous %s calls can share a provider id across restart and Stop", async mode => {
+    const owners = ["first", "second", "third"].map(makeConversation);
+    const toolCallId = "call_0";
+    const base = `chrono:${mode}:${toolCallId}`;
+    await startChronoService({ deferWaitSubscriptions: true });
+    const sleeps = owners.map(conversationId => {
+      (mode === "wait" ? waitCall : sleepCall)(conversationId, toolCallId);
+      return deferChronoSleep({
+        conversationId, toolCallId, startedAt: Date.now(), durationMs: 600_000,
+        ...(mode === "wait" ? { wait: { taskId: "bash:build", maxWait: "10m" } } : {}),
+      }).sleep!;
+    });
+    await chronoSaved();
+    stopChronoService();
+    resetConversationActivityForTest();
+    await startChronoService({ deferWaitSubscriptions: true });
+    expect(listDeferredChronoSleeps().map(item => item.conversationId).sort()).toEqual([...owners].sort());
+    expect(sleeps[0].id).toBe(base);
+    expect(new Set(sleeps.map(item => item.id)).size).toBe(3);
+    for (const { id, conversationId } of sleeps) {
+      const task = getConversationTasks(conversationId)[0];
+      expect(id.startsWith(base)).toBe(true);
+      expect(task.id).toBe(id);
+      expect(task.chronoToolCallId).toBe(id === base ? undefined : toolCallId);
+      expect(getWaitableConversationTask(id, conversationId)).toMatchObject({ ...task, ownerConversationId: conversationId });
+      expect(() => getWaitableConversationTask(id, "foreign")).toThrow("own tasks");
+    }
+    const stopped = waitForConversationTask(sleeps[1].id, undefined, owners[1]);
+    expect(cancelDeferredChronoSleep(owners[1])).toBe(true);
+    expect((await stopped).ownerConversationId).toBe(owners[1]);
+    expect(waitResult(owners[1]).content).toContain(mode === "wait" ? "wait_cancelled" : "Sleep cancelled");
+    expect(getConversationTasks(owners[1])).toEqual([]);
+    for (const { id, conversationId } of [sleeps[2], sleeps[0]]) {
+      expect(getWaitableConversationTask(id).status).toBe("running");
+      expect(interruptDeferredChronoSleep(conversationId)?.id).toBe(id);
+      expect(waitResult(conversationId)).toMatchObject({ tool_use_id: toolCallId });
+      completeDeferredChronoSleepResume(id);
+    }
+    expect(listDeferredChronoSleeps()).toEqual([]);
+  });
+
+  test("an older replay finalizer cannot clear a sleep reusing its provider id", async () => {
+    const first = makeConversation("finishing");
+    const next = makeConversation("replacement");
+    const toolCallId = "call_0";
+    const resumed = Promise.withResolvers<void>();
+    const done = Promise.withResolvers<void>();
+    configureChronoService(null, async sleep => {
+      completeDeferredChronoSleepResume(sleep.id);
+      resumed.resolve();
+      await done.promise;
+    });
+    await startChronoService();
+    sleepCall(first, toolCallId);
+    const before = deferChronoSleep({ conversationId: first, toolCallId, startedAt: Date.now(), durationMs: 600_000 }).sleep!;
+    await chronoInternalsForTest.processPendingAndDue(before.dueAt);
+    await resumed.promise;
+    // Simulate expiration of the in-memory completion while the callback is still finishing.
+    resetConversationActivityForTest();
+    sleepCall(next, toolCallId);
+    const after = deferChronoSleep({ conversationId: next, toolCallId, startedAt: Date.now(), durationMs: 600_000 }).sleep!;
+    done.resolve();
+    await chronoSaved();
+    expect(listDeferredChronoSleeps(next)).toEqual([after]);
+    expect(after.id).not.toBe(before.id);
   });
 
   test("does not replay an early-woken sleep while its user turn is still active", async () => {

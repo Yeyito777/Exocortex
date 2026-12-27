@@ -1,9 +1,12 @@
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dataDir } from "@exocortex/shared/paths";
 import { chrono, chronoCallPresentation, setGeminiInlineChronoMaxForTest } from "./chrono";
 import { chronoInternalsForTest, installMigratedSchedule } from "../chrono-service";
-import { resetConversationActivityForTest, setBackgroundTaskActive, setSubagentActive, recordBackgroundTaskCompletion } from "../conversation-activity";
+import {
+  getConversationTasks, getWaitableConversationTask, resetConversationActivityForTest, setBackgroundTaskActive, setChronoTaskActive, setSubagentActive,
+  recordBackgroundTaskCompletion,
+} from "../conversation-activity";
 import { create, remove } from "../conversations";
 import { buildExecutor } from "./registry";
 import type { ActiveToolBackgrounder } from "./types";
@@ -158,6 +161,63 @@ describe("Chrono tool", () => {
     controller.abort();
     await expect(result).rejects.toThrow();
     expect(activity).toHaveBeenLastCalledWith("chrono:sleep:call-2", false);
+  });
+
+  test.each(["sleep", "wait"] as const)("inline and deferred %s calls sharing a provider id stay independently waitable", async action => {
+    const owners = ["inline-first", "deferred", "inline-last"].map(makeConversation);
+    const controllers = owners.map(() => new AbortController());
+    setBackgroundTaskActive("other", "bash:build", true, { title: "target", startedAt: 1 });
+    const run = (index: number) => chrono.execute(
+      { action, task_id: "bash:build", duration: index === 1 ? "10m" : "3m", max_wait: index === 1 ? "10m" : "3m" },
+      {
+        conversationId: owners[index], toolCallId: "call_0", canDeferToolResult: index === 1,
+        setChronoTaskActive: (id, active, details) => setChronoTaskActive(owners[index], id, active, details),
+        provider: "openai",
+      },
+      controllers[index].signal,
+    );
+    const first = run(0);
+    const deferred = await run(1);
+    const last = run(2);
+    try {
+      expect(deferred.deferred).toBeDefined();
+      const ids = owners.map(owner => getConversationTasks(owner)[0]?.id);
+      expect(ids[0]).toBe(`chrono:${action}:call_0`);
+      expect(new Set(ids).size).toBe(3);
+      expect(getConversationTasks(owners[2])[0].chronoToolCallId).toBe("call_0");
+      controllers[2].abort();
+      await expect(last).rejects.toThrow();
+      expect(getConversationTasks(owners[2])).toEqual([]);
+      expect(getConversationTasks(owners[1])[0].id).toBe(ids[1]);
+      expect(getConversationTasks(owners[0])[0].id).toBe(ids[0]);
+    } finally {
+      for (const controller of controllers) controller.abort();
+      await Promise.allSettled([first, last]);
+    }
+  });
+
+  test("a missing call id in the same millisecond cannot reuse a still-waitable completion", async () => {
+    const now = Date.now();
+    const original = `chrono:sleep:${now}`;
+    setChronoTaskActive("first", original, true, { title: "Earlier", startedAt: now, chronoMode: "sleep" });
+    setChronoTaskActive("first", original, false);
+    const controller = new AbortController();
+    const clock = spyOn(Date, "now").mockReturnValue(now);
+    const run = () => chrono.execute({ action: "sleep", duration: "3m" }, {
+      conversationId: "next", provider: "openai",
+      setChronoTaskActive: (id, active, details) => setChronoTaskActive("next", id, active, details),
+    }, controller.signal);
+    let pending: ReturnType<typeof run>;
+    try {
+      pending = run();
+    } finally {
+      clock.mockRestore();
+    }
+    const task = getConversationTasks("next")[0];
+    controller.abort();
+    await expect(pending).rejects.toThrow();
+    expect(task.id).not.toBe(original);
+    expect(getWaitableConversationTask(original).ownerConversationId).toBe("first");
   });
 
   test("sleep longer than five minutes defers its tool result instead of waiting", async () => {

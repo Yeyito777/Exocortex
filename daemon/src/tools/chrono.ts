@@ -3,6 +3,8 @@ import type { Tool, ToolResult } from "./types";
 import {
   adoptChronoSchedule,
   cancelChronoSchedule,
+  chronoCallDetails,
+  chronoCallTaskId,
   createChronoSchedule,
   createChronoSchedules,
   deferChronoSleep,
@@ -245,7 +247,6 @@ async function execute(input: Record<string, unknown>, context: Parameters<Tool[
 
     const maxWait = String(input.max_wait).trim();
     const startedAt = Date.now();
-    const ownTaskId = `chrono:wait:${context.toolCallId ?? startedAt}`;
     // Only subagent turns carry a delegation budget; they may wait only on their own tasks.
     const ownerConversationId = context.subagentMaxDepth != null ? convId : undefined;
     if (maxWaitMs > LONG_CHRONO_SLEEP_THRESHOLD_MS) {
@@ -303,11 +304,13 @@ async function execute(input: Record<string, unknown>, context: Parameters<Tool[
         if (!(err instanceof DOMException && err.name === "AbortError")) throw err;
       });
 
+    const callId = context.toolCallId ?? String(startedAt);
+    const ownTaskId = chronoCallTaskId("wait", callId);
     context.setChronoTaskActive?.(ownTaskId, true, {
       title: `Waiting up to ${maxWait} for ${taskId}`,
       startedAt,
       dueAt: startedAt + maxWaitMs,
-      chronoMode: "wait",
+      ...chronoCallDetails("wait", ownTaskId, callId),
     });
     try {
       const completed = await waitForChronoWaitTarget(taskId, waitController.signal, ownerConversationId);
@@ -356,7 +359,6 @@ async function execute(input: Record<string, unknown>, context: Parameters<Tool[
     if (durationMs === null) return { output: "sleep requires duration such as '30s', '1m20s', '2h 30m', or '1d'.", isError: true };
     const startedAt = Date.now();
     const dueAt = startedAt + durationMs;
-    const taskId = `chrono:sleep:${context.toolCallId ?? startedAt}`;
     if (durationMs > LONG_CHRONO_SLEEP_THRESHOLD_MS && context.toolCallId && context.canDeferToolResult) {
       const deferred = await savedSleep(deferChronoSleep({
         conversationId: convId,
@@ -380,11 +382,13 @@ async function execute(input: Record<string, unknown>, context: Parameters<Tool[
     if (durationMs > inlineChronoLimitMs(context)) {
       return { output: undeferrableLongChronoError("sleep", context), isError: true };
     }
+    const callId = context.toolCallId ?? String(startedAt);
+    const taskId = chronoCallTaskId("sleep", callId);
     context.setChronoTaskActive?.(taskId, true, {
       title: `Sleeping until ${new Date(dueAt).toISOString()}`,
       startedAt,
       dueAt,
-      chronoMode: "sleep",
+      ...chronoCallDetails("sleep", taskId, callId),
     });
     const userInterrupt = interruptibleByUser(context);
     // One of this conversation's own background tasks finishing ends the sleep too.

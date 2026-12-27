@@ -1104,6 +1104,8 @@ export interface ConversationTaskSummary {
   dueAt?: number;
   /** Chrono lifecycle shown by the focused-conversation Tasks UI. */
   chronoMode?: "wait" | "sleep" | "wake";
+  /** Original provider id when a collision required a unique Chrono task id. */
+  chronoToolCallId?: string;
   /**
    * A Chrono schedule whose occurrence is executing now: `startedAt` is when
    * the run began and `dueAt` is the occurrence it is running.

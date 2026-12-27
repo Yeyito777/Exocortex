@@ -20,7 +20,10 @@ import {
   type IntervalRecurrence,
 } from "@exocortex/shared/chrono";
 import * as convStore from "./conversations";
-import { onBackgroundTaskEnded, recentBackgroundTaskCompletions, setChronoTaskActive, type CompletedConversationTask } from "./conversation-activity";
+import {
+  conversationTaskIdInUse, onBackgroundTaskEnded, recentBackgroundTaskCompletions, setChronoTaskActive,
+  type CompletedConversationTask,
+} from "./conversation-activity";
 import { checkChronoWaitTarget, waitForChronoWaitTarget } from "./chrono-wait-targets";
 import { onConversationRemoved, onConversationRemoving } from "./conversation-lifecycle";
 import { diskSettled, flushDiskSync, removeFileSoon, writeFileSoon } from "./disk-queue";
@@ -361,12 +364,26 @@ function publishAllSchedules(): void {
   for (const occurrence of pending.values()) publishSchedule(occurrence.ownerConversationId, occurrence.scheduleId);
 }
 
+/** Call ids can be local to a provider turn. Allocate immediately before publishing the task. */
+export function chronoCallTaskId(mode: "wait" | "sleep", toolCallId: string): string {
+  const base = `chrono:${mode}:${toolCallId}`;
+  let id = base;
+  while (deferredSleeps.has(id) || processingSleeps.has(id) || conversationTaskIdInUse(id)) {
+    id = `${base}:${randomUUID()}`;
+  }
+  return id;
+}
+
+export function chronoCallDetails(chronoMode: "wait" | "sleep", id: string, toolCallId: string) {
+  return id === `chrono:${chronoMode}:${toolCallId}` ? { chronoMode } : { chronoMode, chronoToolCallId: toolCallId };
+}
+
 function publishDeferredSleep(sleep: DeferredChronoSleep, active: boolean): void {
   if (setChronoTaskActive(sleep.conversationId, sleep.id, active, active ? {
     title: sleep.wait ? `Waiting up to ${sleep.wait.maxWait} for ${sleep.wait.taskId}` : `Sleeping until ${new Date(sleep.dueAt).toISOString()}`,
     startedAt: sleep.startedAt,
     dueAt: sleep.dueAt,
-    chronoMode: sleep.wait ? "wait" : "sleep",
+    ...chronoCallDetails(sleep.wait ? "wait" : "sleep", sleep.id, sleep.toolCallId),
   } : undefined)) notifyConversation(sleep.conversationId);
 }
 
@@ -810,7 +827,7 @@ export function deferChronoSleep(input: DeferChronoSleepInput): { sleep?: Deferr
   );
   if (existing) return { error: `Conversation already has a deferred Chrono sleep/wait: ${existing.id}` };
   const sleep: DeferredChronoSleep = {
-    id: `chrono:${input.wait ? "wait" : "sleep"}:${input.toolCallId}`,
+    id: chronoCallTaskId(input.wait ? "wait" : "sleep", input.toolCallId),
     conversationId: input.conversationId,
     toolCallId: input.toolCallId,
     startedAt: input.startedAt,

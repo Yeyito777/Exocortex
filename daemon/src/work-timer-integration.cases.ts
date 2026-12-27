@@ -276,7 +276,7 @@ test("a long chrono sleep inside a Claude Code call is never charged: work after
         workTimers.push(latestOrigin(events));
         return reply("queued answer");
       }
-      for (const [callId, sleptMs] of [["toolu_first", 6 * 60_000], ["toolu_second", 30 * 60_000]] as const) {
+      for (const [callId, sleptMs] of [["toolu_first_run", 6 * 60_000], ["toolu_second_run", 30 * 60_000]] as const) {
         await sleepInsideCall(callId, sleptMs, options.toolExecutor, options.signal);
         wokeAt.push(Date.now());
         workTimers.push(latestOrigin(events));

@@ -74,7 +74,7 @@ export interface ConversationActivityCounts {
   backgroundTaskCount: number;
 }
 
-type TaskDetails = Pick<ConversationTaskSummary, "title" | "startedAt" | "dueAt" | "chronoMode" | "chronoRunning">;
+type TaskDetails = Pick<ConversationTaskSummary, "title" | "startedAt" | "dueAt" | "chronoMode" | "chronoToolCallId" | "chronoRunning">;
 type BackgroundTaskStop = (suppressCompletionNotification: boolean) => boolean;
 
 export interface BackgroundTaskRuntimeDetails extends TaskDetails {
@@ -133,6 +133,7 @@ function recordsEqual(a: InternalTaskRecord, b: InternalTaskRecord): boolean {
     && a.startedAt === b.startedAt
     && a.dueAt === b.dueAt
     && a.chronoMode === b.chronoMode
+    && a.chronoToolCallId === b.chronoToolCallId
     && a.chronoRunning === b.chronoRunning
     && a.status === b.status
     && a.toolName === b.toolName
@@ -160,6 +161,7 @@ function setEntry(
     }
     const existing = tasks.get(taskId);
     const background = kind === "background" ? details as BackgroundTaskRuntimeDetails | undefined : undefined;
+    const chronoToolCallId = (details ?? existing)?.chronoToolCallId;
     const task: InternalTaskRecord = {
       id: taskId,
       kind,
@@ -167,6 +169,7 @@ function setEntry(
       startedAt: details?.startedAt ?? existing?.startedAt ?? Date.now(),
       ...(details?.dueAt !== undefined ? { dueAt: details.dueAt } : existing?.dueAt !== undefined ? { dueAt: existing.dueAt } : {}),
       ...(details?.chronoMode ? { chronoMode: details.chronoMode } : existing?.chronoMode ? { chronoMode: existing.chronoMode } : {}),
+      ...(chronoToolCallId ? { chronoToolCallId } : {}),
       // A running state is a whole-state flag, not a field to inherit from the previous publication.
       ...((details ? details.chronoRunning : existing?.chronoRunning) ? { chronoRunning: true as const } : {}),
       status: existing?.status ?? "running",
@@ -321,6 +324,11 @@ function findActiveTask(taskId: string): InternalTaskRecord | undefined {
   return undefined;
 }
 
+/** A newly allocated task id must not redirect an active wait or obscure a recent completion. */
+export function conversationTaskIdInUse(taskId: string): boolean {
+  return !!findActiveTask(taskId) || !!getCompletedConversationTask(taskId);
+}
+
 /** Validate a wait target without registering a completion listener. */
 export function getWaitableConversationTask(taskId: string, ownerConversationId?: string): ActiveConversationTask | CompletedConversationTask {
   const task = findActiveTask(taskId);
@@ -392,6 +400,7 @@ function summaryProjection(task: InternalTaskRecord): ConversationTaskSummary {
     startedAt: task.startedAt,
     ...(task.dueAt !== undefined ? { dueAt: task.dueAt } : {}),
     ...(task.chronoMode ? { chronoMode: task.chronoMode } : {}),
+    ...(task.chronoToolCallId ? { chronoToolCallId: task.chronoToolCallId } : {}),
     ...(task.chronoRunning ? { chronoRunning: true } : {}),
     ...(task.toolName ? { toolName: task.toolName } : {}),
   };

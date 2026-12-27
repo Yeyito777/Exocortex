@@ -83,6 +83,13 @@ describe("running Chrono calls in history", () => {
   const chronoRow = (state: ReturnType<typeof waitingState>) =>
     buildMessageLines(state, 104).lines.map(strip).find(line => line.includes("Chrono"));
 
+  test("a wait with a disambiguated task id still counts on the original call", () => {
+    const state = waitingState([{
+      ...task(Date.now() - 12 * 60_000 - 5_000), id: "chrono:wait:wait-call:unique", chronoToolCallId: "wait-call",
+    }]);
+    expect(chronoRow(state)).toBe("  Chrono waiting on arm A research  · 12m of 45m");
+  });
+
   test("a suspended wait stays in view counting up, and reads past tense once it ends", () => {
     const state = waitingState([task(Date.now() - 12 * 60_000 - 5_000)]);
     expect(chronoRow(state)).toBe("  Chrono waiting on arm A research  · 12m of 45m");

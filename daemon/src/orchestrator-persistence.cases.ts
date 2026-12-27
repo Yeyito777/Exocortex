@@ -521,12 +521,12 @@ describe("instant steering", () => {
           return finalAnswer("read the result");
         }
         // Claude Code runs chrono over MCP inside its own call.
-        const call = { id: "toolu_sleep", name: "chrono", input: { action: "sleep", duration: "2h" } };
+        const call = { id: `toolu_sleep_${convId}`, name: "chrono", input: { action: "sleep", duration: "2h" } };
         streamCallbacks.onToolCall?.({ type: "tool_call", toolCallId: call.id, toolName: call.name, input: call.input, summary: "sleep: 2h" });
         if (queuedBeforeSleep) queueWake();
         const sleeping = (options as any).toolExecutor([call], options?.signal);
         if (!queuedBeforeSleep) {
-          while (!getSummary(convId)?.tasks?.some(task => task.id === "chrono:sleep:toolu_sleep")) await Bun.sleep(1);
+          while (!getSummary(convId)?.tasks?.some(task => task.id === `chrono:sleep:${call.id}`)) await Bun.sleep(1);
           queueWake();
           // What the daemon's queue listener does for a turn running chrono.
           steerActiveTurn(convId);
@@ -563,11 +563,11 @@ describe("instant steering", () => {
         try {
           // Input queued before the sleep, or arriving during it, ends it as it would a suspended one.
           if (queuedBeforeSleep) queueWake();
-          const call = { id: "toolu_sleep", name: "chrono", input: { action: "sleep", duration: "2h" } };
+          const call = { id: `toolu_sleep_${convId}`, name: "chrono", input: { action: "sleep", duration: "2h" } };
           streamCallbacks.onToolCall?.({ type: "tool_call", toolCallId: call.id, toolName: call.name, input: call.input, summary: "sleep: 2h" });
           const sleeping = (options as any).toolExecutor([call], options?.signal);
           if (!queuedBeforeSleep) {
-            while (!getSummary(convId)?.tasks?.some(task => task.id === "chrono:sleep:toolu_sleep")) await Bun.sleep(1);
+            while (!getSummary(convId)?.tasks?.some(task => task.id === `chrono:sleep:${call.id}`)) await Bun.sleep(1);
             queueWake();
             // What the daemon's queue listener does for a turn running chrono.
             steerActiveTurn(convId);
@@ -662,7 +662,7 @@ describe("instant steering", () => {
         if (operation === "wait") setBackgroundTaskActive(convId, "bash:suite", true, { title: "suite", startedAt: Date.now() });
         const queueLater = () => pushQueuedMessage(convId, "after the turn", "message-end", undefined, undefined, undefined, "later",
           undefined, queuedBeforeSleep ? { kind: "exo_send", sourceId: "child" } : undefined);
-        const call = { id: `toolu_${operation}`, name: "chrono", input: operation === "sleep"
+        const call = { id: `toolu_${operation}_${convId}`, name: "chrono", input: operation === "sleep"
           ? { action: "sleep", duration: "2h" } : { action: "wait", task_id: "bash:suite", max_wait: "2h" } };
         const toolOutputs: string[] = [];
         const userPrompts: unknown[] = [];

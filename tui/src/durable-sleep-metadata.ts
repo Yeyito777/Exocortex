@@ -1,8 +1,7 @@
+import { chronoTaskToolCallId } from "./chronocalls";
 import type { AIMessage } from "./messages";
 import { focusedConversation, type RenderState } from "./state";
 import { inlineLongSleepStartedAt, isDurablySleeping } from "./taskvisibility";
-
-const CHRONO_SUSPENDED_TASK_PREFIXES = ["chrono:sleep:", "chrono:wait:"];
 
 /**
  * Find the committed assistant message whose Chrono tool call currently owns a
@@ -10,7 +9,7 @@ const CHRONO_SUSPENDED_TASK_PREFIXES = ["chrono:sleep:", "chrono:wait:"];
  *
  * A long sleep deliberately ends the provider stream, so the assistant message
  * has already moved from pendingAI into history and has a persisted endedAt.
- * The durable task id retains the matching tool-call id, which lets late-joining
+ * The durable task retains the matching tool-call id, which lets late-joining
  * and restarted TUIs recover the live metadata clock without local-only state.
  */
 export function activeDurableSleepAssistant(state: RenderState): AIMessage | null {
@@ -18,11 +17,7 @@ export function activeDurableSleepAssistant(state: RenderState): AIMessage | nul
   const conversation = focusedConversation(state);
   if (!conversation || !isDurablySleeping(conversation)) return null;
 
-  const sleepTaskIds = new Set(
-    (conversation.tasks ?? [])
-      .filter(task => task.kind === "chrono" && (task.chronoMode === "sleep" || task.chronoMode === "wait"))
-      .map(task => task.id),
-  );
+  const sleepCallIds = new Set((conversation.tasks ?? []).map(chronoTaskToolCallId));
 
   for (let index = state.messages.length - 1; index >= 0; index--) {
     const message = state.messages[index];
@@ -33,7 +28,7 @@ export function activeDurableSleepAssistant(state: RenderState): AIMessage | nul
     const ownsSleep = message.blocks.some(block =>
       block.type === "tool_call"
       && block.toolName === "chrono"
-      && CHRONO_SUSPENDED_TASK_PREFIXES.some(prefix => sleepTaskIds.has(`${prefix}${block.toolCallId}`))
+      && sleepCallIds.has(block.toolCallId)
     );
     if (ownsSleep) return message;
   }

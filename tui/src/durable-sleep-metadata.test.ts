@@ -56,6 +56,14 @@ function sleepingState(streaming = false) {
 }
 
 describe("durable Chrono sleep metadata", () => {
+  test("uses the provider call id when two tasks share that id", () => {
+    const { state, assistant } = sleepingState();
+    const task = state.sidebar.conversations[0].tasks![0];
+    task.id = "chrono:sleep:sleep-call:unique";
+    task.chronoToolCallId = "sleep-call";
+    expect(activeDurableSleepAssistant(state)).toBe(assistant);
+  });
+
   test("recovers metadata for suspended waits through the same task/tool-call linkage", () => {
     const { state, assistant } = sleepingState();
     const task = state.sidebar.conversations[0].tasks![0];

@@ -97,7 +97,7 @@ export interface ToolExecutionContext {
   setChronoTaskActive?: (
     taskId: string,
     active: boolean,
-    details?: Pick<import("@exocortex/shared/messages").ConversationTaskSummary, "title" | "startedAt" | "dueAt" | "chronoMode">,
+    details?: Pick<import("@exocortex/shared/messages").ConversationTaskSummary, "title" | "startedAt" | "dueAt" | "chronoMode" | "chronoToolCallId">,
   ) => void;
   /** A queue-backed owner resolves false if the runner must keep its record for recovery. */
   onBackgroundTaskComplete?: (completion: BackgroundTaskCompletion) => void | Promise<boolean>;
