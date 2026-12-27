@@ -34,10 +34,6 @@ function uniqueStrings(values: Array<string | null | undefined>): string[] {
   return out;
 }
 
-function conversationLocation(state: RenderState, folderId: string | null | undefined): string {
-  return folderPath(state.sidebar, folderId) || "top-level";
-}
-
 type TargetFilter = (form: string) => boolean;
 
 function newestConversationFirst(a: ConversationSummary, b: ConversationSummary): number {
@@ -49,6 +45,9 @@ function compareFolders(a: FolderSummary, b: FolderSummary): number {
 }
 
 function conversationCandidates(state: RenderState, keep?: TargetFilter): CompletionItem[] {
+  // A broad query can show thousands of chats sharing a few folder paths.
+  // Keep the descriptions only for this search so moves and renames apply.
+  const descriptions = new Map<string, string>();
   const conversations = keep
     ? state.sidebar.conversations.filter(conv => keep(conversationTitle(conv)) || keep(conv.id.trim()))
     : [...state.sidebar.conversations];
@@ -56,10 +55,17 @@ function conversationCandidates(state: RenderState, keep?: TargetFilter): Comple
     .sort(newestConversationFirst)
     .map((conv) => {
       const title = conversationTitle(conv);
+      const id = conv.id.trim();
+      const folder = conv.folderId ?? "";
+      let desc = descriptions.get(folder);
+      if (!desc) {
+        desc = `in ${folderPath(state.sidebar, folder) || "top-level"}`;
+        descriptions.set(folder, desc);
+      }
       return {
         name: title,
-        desc: `in ${conversationLocation(state, conv.folderId)}`,
-        aliases: uniqueStrings([title, conv.id]),
+        desc,
+        aliases: id && id.toLowerCase() !== title.toLowerCase() ? [title, id] : [title],
       };
     });
 }

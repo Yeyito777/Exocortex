@@ -566,6 +566,22 @@ describe("autocomplete with vim Escape", () => {
     expect(reads).toBeLessThan(5 * state.sidebar.conversations.length);
   });
 
+  test("/queue resolves a shared popup location once per search, including after a rename", () => {
+    const state = createInitialState();
+    let reads = 0;
+    let name = "Build";
+    state.sidebar.folders = [{ ...folder("group", 1), get name() { reads++; return name; } }];
+    state.sidebar.conversations = Array.from({ length: 200 }, (_, i) =>
+      conversation(`chat-${i}`, i, { folderId: "group", title: `Job ${i}` }));
+    typePromptText(state, "/queue ");
+    expect(state.autocomplete?.matches[0]?.desc).toBe("in Build");
+    name = "Review";
+    handleFocusedKey({ type: "char", char: "J" }, state);
+    expect(state.autocomplete?.matches).toHaveLength(200);
+    expect(state.autocomplete?.matches[199]?.desc).toBe("in Review");
+    expect(reads).toBeLessThan(20);
+  });
+
   test("/queue target autocomplete can be picked with arrow keys", () => {
     const state = createInitialState();
     state.sidebar.conversations = [

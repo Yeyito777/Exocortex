@@ -85,8 +85,13 @@ function parseSlashQuery(text: string): SlashQuery {
 function segmentForms(item: CompletionItem, isRoot: boolean): string[] {
   // Root names match without their slash so "/del" can find "/model".
   const normalize = (form: string) => (isRoot ? form.slice(1) : form).toLowerCase();
-  if (!item.insertText && !item.aliases?.length) return [normalize(item.name)];
-  return [item.name, ...(item.insertText ? [item.insertText] : []), ...(item.aliases ?? [])].map(normalize);
+  const forms = [normalize(item.name)];
+  if (item.insertText) forms.push(normalize(item.insertText));
+  // A /queue target includes its display name among its aliases.
+  if (item.aliases) for (const alias of item.aliases) {
+    if (alias !== item.name) forms.push(normalize(alias));
+  }
+  return forms;
 }
 
 /** 0 = the whole segment, 1 = starts the segment, 2 = starts after punctuation or a space, 3 = mid-word. */
@@ -193,16 +198,18 @@ function matchPath(
 ): PathMatch | null {
   const lastWord = query.words[query.words.length - 1];
   const lastForms = segmentForms(path[path.length - 1], includesRoot && path.length === 1);
-  // Cheap reject: without a trailing space the final word must sit inside the final segment.
-  if (!query.trailingSpace && !lastForms.some(form => form.includes(lastWord))) return null;
-  const parents = path.slice(0, -1).map((item, i) => segmentForms(item, includesRoot && i === 0)[0]);
+  // Reject impossible matches before constructing parent segments. A
+  // single-word leaf already checks the same substring in matchPhrase.
+  const leaf = path.length === 1;
+  if (!leaf && !query.trailingSpace && !lastForms.some(form => form.includes(lastWord))) return null;
+  const parents = leaf ? [] : path.slice(0, -1).map((item, i) => segmentForms(item, includesRoot && i === 0)[0]);
 
   let best: PathMatch | null = null;
   let nameRanges: MatchRange[] = [];
   for (let i = 0; i < lastForms.length; i++) {
     if (i > 0 && lastForms[i] === lastForms[0]) continue;
-    if (!query.trailingSpace && !lastForms[i].includes(lastWord)) continue;
-    const match = path.length === 1
+    if ((!leaf || query.words.length > 1) && !query.trailingSpace && !lastForms[i].includes(lastWord)) continue;
+    const match = leaf
       ? matchPhrase(lastForms[i], 0, query, 0)
       : matchCompletionPath([...parents, lastForms[i]], query, includesRoot ? 0 : undefined);
     if (!match) continue;
@@ -236,27 +243,26 @@ function pathCompletion(
 ): SlashCompletion {
   const last = path[path.length - 1];
   const name = path.length === 1 ? last.name : path.map(item => item.name).join(" ");
-  // Root segments match without their slash; skip ranges if lowercasing changed lengths.
-  const offset = name.startsWith("/") ? 1 : 0;
-  const matchRanges = textRanges.length > 0 && name.toLowerCase().length === name.length
-    ? textRanges.map(range => ({ start: range.start + offset, end: range.end + offset }))
-    : [];
-  const highlight = matchRanges.length > 0 ? { matchRanges } : {};
+  const completion: SlashCompletion = path.length === 1 && !typedPrefix
+    ? { ...last }
+    : {
+      name,
+      desc: last.desc,
+      ...(last.colorSwatches ? { colorSwatches: last.colorSwatches } : {}),
+      insertText: typedPrefix + (path.length === 1 ? completionInsertText(last) : path.map(completionInsertText).join(" ")),
+    };
+  // Only root segments need the ranges shifted past their slash.
+  if (textRanges.length > 0 && name.toLowerCase().length === name.length) {
+    completion.matchRanges = name.startsWith("/")
+      ? textRanges.map(range => ({ start: range.start + 1, end: range.end + 1 }))
+      : textRanges;
+  }
   const firstExact = belowExact ? 0 : path.findIndex(item => item.exact);
-  const exact = firstExact === -1 ? {} : {
-    exactForms: path.slice(firstExact).map(item =>
-      [item.name, ...(item.insertText ? [item.insertText] : []), ...(item.aliases ?? [])].map(form => form.toLowerCase())),
-  };
-
-  if (path.length === 1 && !typedPrefix) return { ...last, ...highlight, ...exact };
-  return {
-    name,
-    desc: last.desc,
-    ...(last.colorSwatches ? { colorSwatches: last.colorSwatches } : {}),
-    insertText: typedPrefix + (path.length === 1 ? completionInsertText(last) : path.map(completionInsertText).join(" ")),
-    ...highlight,
-    ...exact,
-  };
+  if (firstExact !== -1) {
+    completion.exactForms = path.slice(firstExact).map(item =>
+      [item.name, ...(item.insertText ? [item.insertText] : []), ...(item.aliases ?? [])].map(form => form.toLowerCase()));
+  }
+  return completion;
 }
 
 /** Whether submission may expand `typed` into `completion`: its destructive segments are typed out. */
