@@ -320,7 +320,7 @@ describe("Chrono scheduler", () => {
     expect(output).toContain("requested 10m");
     expect(listDeferredChronoSleeps(owner)).toHaveLength(1);
 
-    completeDeferredChronoSleepResume(deferred.id);
+    completeDeferredChronoSleepResume(interrupted!);
     expect(listDeferredChronoSleeps(owner)).toHaveLength(0);
   });
 
@@ -653,8 +653,9 @@ describe("Chrono scheduler", () => {
       wait: { taskId: "bash:build", maxWait: "10m" },
     }).sleep!;
     if (reason === "user_message") {
-      interruptDeferredChronoSleep(owner);
-      completeDeferredChronoSleepResume(deferred.id);
+      const interrupted = interruptDeferredChronoSleep(owner)!;
+      expect(interrupted.id).toBe(deferred.id);
+      completeDeferredChronoSleepResume(interrupted);
     } else cancelDeferredChronoSleep(owner);
     expect(JSON.parse(waitResult(owner).content)).toMatchObject({
       reason, status: reason === "user_stop" ? "wait_cancelled" : "wait_interrupted",
@@ -700,9 +701,10 @@ describe("Chrono scheduler", () => {
     expect(getConversationTasks(owners[1])).toEqual([]);
     for (const { id, conversationId } of [sleeps[2], sleeps[0]]) {
       expect(getWaitableConversationTask(id).status).toBe("running");
-      expect(interruptDeferredChronoSleep(conversationId)?.id).toBe(id);
+      const interrupted = interruptDeferredChronoSleep(conversationId)!;
+      expect(interrupted.id).toBe(id);
       expect(waitResult(conversationId)).toMatchObject({ tool_use_id: toolCallId });
-      completeDeferredChronoSleepResume(id);
+      completeDeferredChronoSleepResume(interrupted);
     }
     expect(listDeferredChronoSleeps()).toEqual([]);
   });
@@ -713,8 +715,9 @@ describe("Chrono scheduler", () => {
     await startChronoService({ deferWaitSubscriptions: true });
     sleepCall(conversationId, toolCallId);
     const first = deferChronoSleep({ conversationId, toolCallId, startedAt: Date.now(), durationMs: 600_000 }).sleep!;
-    expect(interruptDeferredChronoSleep(conversationId)?.id).toBe(first.id);
-    completeDeferredChronoSleepResume(first.id);
+    const initial = interruptDeferredChronoSleep(conversationId)!;
+    expect(initial.id).toBe(first.id);
+    completeDeferredChronoSleepResume(initial);
 
     const second = deferChronoSleep({
       conversationId, toolCallId, startedAt: Date.now(), durationMs: 600_000,
@@ -724,13 +727,18 @@ describe("Chrono scheduler", () => {
     await chronoSaved();
     stopChronoService();
     await startChronoService({ deferWaitSubscriptions: true });
-    expect(interruptDeferredChronoSleep(conversationId, Date.now(), "replay")?.id).toBe(second.id);
+    const replay = interruptDeferredChronoSleep(conversationId, Date.now(), "replay")!;
+    expect(replay.id).toBe(second.id);
     expect(get(conversationId)!.messages.map(item => item.role)).toEqual(["assistant", "user", "assistant", "user"]);
     expect(waitResult(conversationId).content).toContain(mode === "wait" ? "user_replay" : "requested a replay");
     // A retry after refused admission sees the result attached on the first attempt.
-    expect(interruptDeferredChronoSleep(conversationId)?.id).toBe(second.id);
+    const retry = interruptDeferredChronoSleep(conversationId)!;
+    expect(retry.id).toBe(second.id);
     expect(get(conversationId)!.messages).toHaveLength(4);
-    completeDeferredChronoSleepResume(second.id);
+    completeDeferredChronoSleepResume(replay);
+    expect(listDeferredChronoSleeps(conversationId)).toEqual([retry]);
+    completeDeferredChronoSleepResume(retry);
+    expect(listDeferredChronoSleeps(conversationId)).toEqual([]);
   });
 
   for (const repeatedId of [false, true]) {
@@ -756,8 +764,9 @@ describe("Chrono scheduler", () => {
         resetConversationActivityForTest();
         await startChronoService({ deferWaitSubscriptions: true });
         if (action === "early") {
-          expect(interruptDeferredChronoSleep(conversationId)?.id).toBe(next.id);
-          completeDeferredChronoSleepResume(next.id);
+          const receipt = interruptDeferredChronoSleep(conversationId)!;
+          expect(receipt.id).toBe(next.id);
+          completeDeferredChronoSleepResume(receipt);
         } else if (action === "stop") {
           expect(cancelDeferredChronoSleep(conversationId)).toBe(true);
         } else {
@@ -834,7 +843,7 @@ describe("Chrono scheduler", () => {
     const resumed = Promise.withResolvers<void>();
     const done = Promise.withResolvers<void>();
     configureChronoService(null, async sleep => {
-      completeDeferredChronoSleepResume(sleep.id);
+      completeDeferredChronoSleepResume(sleep);
       resumed.resolve();
       await done.promise;
     });
@@ -870,7 +879,8 @@ describe("Chrono scheduler", () => {
       startedAt: Date.now() - 125_000,
       durationMs: 10 * 60_000,
     }).sleep!;
-    expect(interruptDeferredChronoSleep(owner)).toMatchObject({
+    const interrupted = interruptDeferredChronoSleep(owner)!;
+    expect(interrupted).toMatchObject({
       id: deferred.id,
       state: "resuming",
       resumeReason: "user_message",
@@ -890,7 +900,8 @@ describe("Chrono scheduler", () => {
       }),
     ]);
     clearActiveJob(owner);
-    completeDeferredChronoSleepResume(deferred.id);
+    completeDeferredChronoSleepResume(interrupted);
+    expect(listDeferredChronoSleeps(owner)).toHaveLength(0);
   });
 
   test("Stop closes a suspended sleep without an automatic replay", async () => {
@@ -1419,6 +1430,45 @@ describe("chrono persistence failures", () => {
 });
 
 describe("a long sleep that could not be saved", () => {
+  test.each(["refused", "replaced"])("a late %s save cannot release or confirm another reservation of the same call", async mode => {
+    const conversationId = makeConversation("sleep-reuse");
+    await startChronoService();
+    const input = { conversationId, toolCallId: "call_0", startedAt: Date.now(), durationMs: 600_000 };
+    const path = chronoInternalsForTest.statePath();
+    const rename = fs.rename;
+    const gate = Promise.withResolvers<void>();
+    let saving = false, refuse = mode === "refused";
+    const stall = spyOn(fs, "rename").mockImplementation(async (from, to) => {
+      if (to === path) {
+        saving = true;
+        await gate.promise;
+        if (refuse) throw new Error("sleep save refused");
+      }
+      return rename(from, to);
+    });
+    try {
+      const original = deferChronoSleep(input);
+      const savingFirst = savedSleep(original);
+      await waitUntil(() => saving);
+      // Stop arrives before tool_use. Simulate expiry of the task cache,
+      // then reuse even the same call ID, chat and start time.
+      expect(cancelDeferredChronoSleep(conversationId)).toBe(true);
+      resetConversationActivityForTest();
+      const fresh = deferChronoSleep(input).sleep!;
+      expect(fresh.id).toBe(original.sleep!.id);
+      gate.resolve();
+      expect((await savingFirst).error).toContain(refuse ? "sleep save refused" : "replaced");
+      expect(listDeferredChronoSleeps(conversationId)).toEqual([fresh]);
+      refuse = false;
+      await chronoSaved({ retryFailed: true });
+      expect(JSON.parse(readFileSync(path, "utf8")).sleeps).toEqual([fresh]);
+    } finally {
+      refuse = false;
+      gate.resolve();
+      stall.mockRestore();
+    }
+  });
+
   test("leaves nothing behind: no later wake, and the next sleep works", async () => {
     const owner = makeConversation("unsaved-sleep");
     await startChronoService();

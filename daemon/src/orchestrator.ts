@@ -291,7 +291,7 @@ interface AssistantTurnOptions {
   /** With resumesInterruptedRun: the gap was work (a suspended Chrono wait), so the timer counts it. */
   resumedRunChargesGap?: boolean;
   /** The suspended Chrono sleep/wait this replay resumes: the turn's end retires its record. */
-  resumesChronoSleepId?: string;
+  resumesChronoSleep?: DeferredChronoSleep;
   /** The immediate replay or compaction targets the reviewed conversation. */
   expectedLastUser?: UnwindConversationCommand["expectedLastUser"];
   /** Force one context compaction without requesting an assistant response. */
@@ -308,7 +308,7 @@ interface AssistantTurnOptions {
   onUserMessageCommitted?: () => void;
 }
 
-export type SubagentTurnPolicy = Pick<AssistantTurnOptions, "expectedLastUser" | "subagentMaxDepth" | "subagentNotificationId" | "directSendId" | "queueEntryId" | "replyTo" | "automation" | "replyAwaited" | "replayTurnId" | "resumesInterruptedRun" | "resumedRunChargesGap" | "resumesChronoSleepId" | "onUserMessageCommitted">;
+export type SubagentTurnPolicy = Pick<AssistantTurnOptions, "expectedLastUser" | "subagentMaxDepth" | "subagentNotificationId" | "directSendId" | "queueEntryId" | "replyTo" | "automation" | "replyAwaited" | "replayTurnId" | "resumesInterruptedRun" | "resumedRunChargesGap" | "resumesChronoSleep" | "onUserMessageCommitted">;
 
 export async function orchestrateSendMessage(
   server: DaemonServer,
@@ -897,7 +897,7 @@ async function orchestrateAdmittedAssistantTurn(
         if (!handoffLost()) return null;
         // Stop won after this turn ended a sleep: close the sleep the way Stop
         // does, rather than leaving chrono to replay it 30 s later.
-        if (interruptedSleep) completeDeferredChronoSleepResume(interruptedSleep.id);
+        if (interruptedSleep) completeDeferredChronoSleepResume(interruptedSleep);
         const message = "Turn handoff cancelled.";
         if (client) server.sendTo(client, { type: "error", reqId, convId, message });
         return buildErrorOutcome(message);
@@ -1094,7 +1094,7 @@ async function orchestrateAdmittedAssistantTurn(
   // and command removal succeed before ending its wait. Automatic recovery
   // and Chrono's own replays have their own wake records.
   if (replaying && !manualCompaction && (client || options.queueEntryId)
-      && !options.resumesInterruptedRun && !options.resumesChronoSleepId && hasPendingDeferredChronoSleep(convId)) {
+      && !options.resumesInterruptedRun && !options.resumesChronoSleep && hasPendingDeferredChronoSleep(convId)) {
     try {
       interruptedSleep = interruptDeferredChronoSleep(convId, startedAt, "replay");
     } catch (error) {
@@ -3000,9 +3000,9 @@ async function orchestrateAdmittedAssistantTurn(
     // the queued successors below: a restart can interrupt one of those, and
     // its record must stay running for the replay to report.
     if (outcome) outcome.notificationsSettled = true;
-    if (interruptedSleep) completeDeferredChronoSleepResume(interruptedSleep.id);
+    if (interruptedSleep) completeDeferredChronoSleepResume(interruptedSleep);
     // Before the successors below: a goal continuation doesn't start while a sleep is pending.
-    if (options.resumesChronoSleepId) completeDeferredChronoSleepResume(options.resumesChronoSleepId);
+    if (options.resumesChronoSleep) completeDeferredChronoSleepResume(options.resumesChronoSleep);
     // unwindTo persists a small truncation overlay after this finalizer stops.
     // Saving the interrupted suffix here would be both obsolete and a full-file
     // rewrite on the unwind critical path.

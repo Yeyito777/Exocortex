@@ -184,6 +184,9 @@ const unconfirmedCancellations = new Map<string, {
 }>();
 const restoredCommands = new WeakSet<PendingOccurrence>();
 const deferredSleeps = new Map<string, DeferredChronoSleep>();
+// A caller gets a copy, but only that copy can retire its reservation. A
+// provider can reuse the same call ID after Stop, even within the same tick.
+const sleepReceipts = new WeakMap<DeferredChronoSleep, DeferredChronoSleep>();
 const restoredSleepHandoffs = new Set<string>();
 const processing = new Set<string>();
 /** Start time of each command occurrence currently executing, by occurrence id. */
@@ -779,6 +782,12 @@ function deferredSleepOutput(sleep: DeferredChronoSleep): string {
     : `Sleep finished after ${elapsed} (requested ${requested}).`;
 }
 
+function sleepReceipt(sleep: DeferredChronoSleep): DeferredChronoSleep {
+  const copy = structuredClone(sleep);
+  sleepReceipts.set(copy, sleep);
+  return copy;
+}
+
 function removeDeferredSleep(sleep: DeferredChronoSleep): void {
   if (!deferredSleeps.delete(sleep.id)) return;
   stopDeferredWait(sleep.id);
@@ -897,7 +906,7 @@ export function deferChronoSleep(input: DeferChronoSleepInput): { sleep?: Deferr
   publishDeferredSleep(sleep, true);
   watchDeferredWait(sleep);
   armTimer();
-  return { sleep: structuredClone(sleep) };
+  return { sleep: sleepReceipt(sleep) };
 }
 
 export function listDeferredChronoSleeps(conversationId?: string): DeferredChronoSleep[] {
@@ -919,12 +928,10 @@ function prepareDeferredSleepResume(
     removeDeferredSleep(sleep);
     return null;
   }
-  const resuming: DeferredChronoSleep = {
-    ...sleep,
-    state: "resuming",
-    resumedAt,
-    resumeReason: reason,
-  };
+  // Polling an active owner must not invalidate its receipt. An actual
+  // takeover (interruptDeferredChronoSleep) always replaces the record.
+  const resuming: DeferredChronoSleep = sleep.state === "resuming" && sleep.resumeReason === reason && sleep.resumedAt === resumedAt
+    ? sleep : { ...sleep, state: "resuming", resumedAt, resumeReason: reason };
   if (reason === "user_message") resuming.retryAt = resumedAt + 30_000;
   else delete resuming.retryAt;
   deferredSleeps.set(resuming.id, resuming);
@@ -947,7 +954,7 @@ function prepareDeferredSleepResume(
   }
   publishDeferredSleep(resuming, false);
   armTimer();
-  return structuredClone(resuming);
+  return sleepReceipt(resuming);
 }
 
 /** Whether a conversation's turn is suspended in a long sleep or wait that has yet to resume it. A stopped one has ended. */
@@ -968,8 +975,8 @@ export function interruptDeferredChronoSleep(
   // A cancel recorded while the conversation was cold, its result still unattached.
   for (const stopped of listDeferredChronoSleeps(conversationId)) {
     if (stopped.state !== "resuming" || stopped.resumeReason !== "user_stop") continue;
-    prepareDeferredSleepResume(stopped, "user_stop", stopped.resumedAt ?? resumedAt);
-    completeDeferredChronoSleepResume(stopped.id);
+    const prepared = prepareDeferredSleepResume(stopped, "user_stop", stopped.resumedAt ?? resumedAt);
+    if (prepared) completeDeferredChronoSleepResume(prepared);
   }
   // A sleep that already ended, whose turn then never started (an earlier user
   // turn's preflight, or a replay refused while logged out), is waiting for its
@@ -987,7 +994,7 @@ export function interruptDeferredChronoSleep(
     deferredSleeps.set(owned.id, owned);
     persist();
     armTimer();
-    return structuredClone(owned);
+    return sleepReceipt(owned);
   }
   for (const sleep of [...deferredSleeps.values()]
     .filter((candidate) => candidate.conversationId === conversationId && candidate.state === "sleeping")
@@ -998,10 +1005,10 @@ export function interruptDeferredChronoSleep(
   return null;
 }
 
-/** The caller invokes this after it has started the replay that consumed an early wake. */
-export function completeDeferredChronoSleepResume(sleepId: string): void {
-  const sleep = deferredSleeps.get(sleepId);
-  if (sleep) removeDeferredSleep(sleep);
+/** Retire the exact reservation delivered to this owner, never a successor. */
+export function completeDeferredChronoSleepResume(receipt: DeferredChronoSleep): void {
+  const sleep = sleepReceipts.get(receipt);
+  if (sleep && deferredSleeps.get(sleep.id) === sleep) removeDeferredSleep(sleep);
 }
 
 /** User Stop closes the pending tool call without scheduling another model turn. */
@@ -1023,8 +1030,8 @@ export function cancelDeferredChronoSleep(conversationId: string): boolean {
     }
     // Persist cancellation before attaching the result. Recovery may repair the
     // result after a crash, but must never replay the cancelled model turn.
-    prepareDeferredSleepResume(sleep, "user_stop", Date.now());
-    completeDeferredChronoSleepResume(sleep.id);
+    const prepared = prepareDeferredSleepResume(sleep, "user_stop", Date.now());
+    if (prepared) completeDeferredChronoSleepResume(prepared);
   }
   return sleeps.length > 0;
 }
@@ -1100,9 +1107,11 @@ export async function savedSleep(created: { sleep?: DeferredChronoSleep; error?:
   if (!created.sleep) return created;
   try {
     await chronoSaved();
+    const sleep = sleepReceipts.get(created.sleep);
+    if (!sleep || deferredSleeps.get(sleep.id) !== sleep) return { error: "The Chrono sleep was cancelled or replaced before it was saved." };
     return created;
   } catch (err) {
-    completeDeferredChronoSleepResume(created.sleep.id);
+    completeDeferredChronoSleepResume(created.sleep);
     return { error: `Could not save the Chrono sleep: ${err instanceof Error ? err.message : String(err)}` };
   }
 }

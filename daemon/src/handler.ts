@@ -446,7 +446,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           buildOrchestrationCallbacks(sleep.conversationId),
           // A wait is work: the run goes on and counts it. A sleep past five minutes starts a new timer.
           {
-            resumesChronoSleepId: sleep.id,
+            resumesChronoSleep: sleep,
             ...(sleep.wait
               ? { resumesInterruptedRun: true, resumedRunChargesGap: true }
               : { resumesInterruptedRun: !sleptLong(sleep.startedAt, sleep.resumedAt ?? Date.now()) }),

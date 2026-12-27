@@ -7,11 +7,12 @@ import { isSqliteConversationStore, latestArchivedToolBlock, load as loadPersist
 import { withoutChatId } from "./chat-id-test-helpers";
 import { orchestrateCompactConversation, orchestrateGoalCycle, orchestrateReplayConversation, orchestrateSendMessage, type OrchestrationCallbacks } from "./orchestrator";
 import { streamMessage } from "./api";
-import { chronoInternalsForTest, configureChronoService, interruptDeferredChronoSleep, listDeferredChronoSleeps, startChronoService, stopChronoService } from "./chrono-service";
+import { getExocortexToolRuntime } from "./exocortex-tool-runtime";
+import { chronoInternalsForTest, chronoSaved, configureChronoService, interruptDeferredChronoSleep, listDeferredChronoSleeps, startChronoService, stopChronoService } from "./chrono-service";
 import { beginDaemonShutdown, resetDaemonShutdownModeForTest } from "./daemon-lifecycle";
 import { createHandler } from "./handler";
 import { USER_MESSAGE_AUTOMATION_KINDS, createStoredUserMessage } from "./messages";
-import { setBackgroundTaskActive } from "./conversation-activity";
+import { resetConversationActivityForTest, setBackgroundTaskActive } from "./conversation-activity";
 import { getProviderAdapter } from "./providers/catalog";
 import { invalidateCredentialsCache } from "./auth";
 import { clearProviderAuth, saveProviderAuth } from "./store";
@@ -2502,6 +2503,60 @@ describe("DB-first orchestrator persistence", () => {
       adapter.createTurnSession = originalSession;
       adapter.auth.hasConfiguredCredentials = originalCredentials;
       invalidateCredentialsCache("openai");
+    }
+  });
+
+  test.each(["message", "replay"])("a late %s finalizer after native abort leaves another sleep using that provider id", async mode => {
+    const owner = id("sleep-owner"), first = id("aborted"), next = id("replacement");
+    for (const chat of [owner, first, next]) create(chat, "openai", "gpt-5.6-sol");
+    setSubagentPolicy(first, { parentConversationId: owner, allowEdits: true, parentSystemInstructions: "", depth: 1 });
+    const s = server() as never;
+    await startChronoService();
+    const call = "same-id-" + mode;
+    const sleeping = callbacks((async () => ({
+      text: "", thinking: "", stopReason: "tool_use", blocks: [],
+      toolCalls: [{ id: call, name: "chrono", input: { action: "sleep", duration: "10m" } }],
+      inputTokens: 10, outputTokens: 2,
+    })) as typeof streamMessage);
+    const sleep = (convId: string) => orchestrateSendMessage(s, null, undefined, convId, "sleep", Date.now(), sleeping);
+    expect(await sleep(first)).toMatchObject({ ok: true, suspended: true });
+    const [old] = listDeferredChronoSleeps(first);
+    expect(interruptDeferredChronoSleep(first, Date.now())?.id).toBe(old.id);
+    // An early wake reached disk before the turn that would own it.
+    stopChronoService();
+    await chronoSaved();
+    resetConversationActivityForTest();
+    await startChronoService();
+    const handle = createHandler(s);
+    const gate = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>();
+    const wake = callbacks((async () => {
+      entered.resolve();
+      await gate.promise;
+      return { text: "", thinking: "", stopReason: "stop", blocks: [], toolCalls: [], inputTokens: 1, outputTokens: 1 };
+    }) as typeof streamMessage);
+    const turn = mode === "message"
+      ? orchestrateSendMessage(s, null, undefined, first, "wake", Date.now(), wake)
+      : orchestrateReplayConversation(s, {} as never, undefined, first, Date.now(), wake);
+    try {
+      await Promise.race([entered.promise, turn]);
+      expect(getActiveJob(first)).toBeDefined();
+      const result = await getExocortexToolRuntime(s)!.execute({ abort: first }, owner);
+      expect(result.isError, result.output).not.toBe(true);
+      expect(listDeferredChronoSleeps(first)).toEqual([]);
+      expect(await sleep(next)).toMatchObject({ ok: true, suspended: true });
+      const [fresh] = listDeferredChronoSleeps(next);
+      expect(fresh.id).toBe(old.id);
+      gate.resolve();
+      await turn;
+      expect(listDeferredChronoSleeps(next)).toEqual([fresh]);
+      stopChronoService();
+      await chronoSaved();
+      await startChronoService();
+      expect(listDeferredChronoSleeps(next)).toEqual([fresh]);
+    } finally {
+      gate.resolve();
+      await turn;
+      await handle.stop();
     }
   });
 
