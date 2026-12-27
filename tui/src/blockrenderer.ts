@@ -24,14 +24,9 @@ import { chronoCallLine, formatChronoProgress, type ChronoCallProgress } from "@
 import { CODE_GUTTER, type StreamingFence } from "./markdown/codeblocks";
 import { formatMarkdownChunks } from "./markdown/formatting";
 import type { StreamingTable } from "./markdown/tables";
-import { mayContainDisplayMath } from "./markdown/math";
+import type { MarkdownPrefix } from "./markdown/wordwrap";
 import { highlightLine } from "./markdown/highlight";
 import { RehydratedRenderCache } from "./rehydrated-render-cache";
-
-interface MarkdownPrefix {
-  text: string;
-  rows: number;
-}
 
 interface MarkdownStream {
   previous?: BlockCacheEntry;
@@ -607,17 +602,20 @@ function renderBlock(
         // Assistant text blocks: full markdown rendering.
         // markdownWordWrap handles code blocks, tables, HRs, inline
         // formatting, and word wrapping — output is fully formatted.
-        // Display math is extracted across paragraph boundaries before wrapping.
-        // Only a display opener can tie two paragraphs together. A price,
-        // file path or inline expression still leaves earlier paragraphs final.
-        const incremental = stream && !mayContainDisplayMath(text) ? stream : undefined;
-        const previous = incremental?.previous;
-        let offset = 0;
-        if (incremental && previous?.prefix && text.startsWith(previous.prefix.text)) {
-          incremental.prefix = previous.prefix;
-          offset = previous.prefix.text.length;
-          const prior = previous.result;
-          for (let row = 0; row < previous.prefix.rows; row++) {
+        const md = markdownWordWrap(text, contentWidth, theme.reset, {
+          displayMath: math?.render,
+          titles,
+          trackPrefix: !!stream,
+          previousPrefix: stream?.previous?.prefix,
+          previousFence: stream?.previous?.fence,
+          onStreamingFence: stream ? fence => { stream.fence = fence; } : undefined,
+          previousTable: stream?.previous?.table,
+          onStreamingTable: stream ? table => { stream.table = table; } : undefined,
+        });
+        if (stream) stream.prefix = md.prefix;
+        if (md.reusedRows && stream?.previous) {
+          const prior = stream.previous.result;
+          for (let row = 0; row < md.reusedRows; row++) {
             lines.push(prior.lines[row]);
             cont.push(prior.cont[row]);
             join.push(prior.join[row]);
@@ -625,17 +623,6 @@ function renderBlock(
             links.push(prior.links?.[row] ?? []);
           }
         }
-        const md = markdownWordWrap(text.slice(offset), contentWidth, theme.reset, {
-          displayMath: math?.render,
-          titles,
-          previousFence: stream?.previous?.fence,
-          onStreamingFence: stream ? fence => { stream.fence = fence; } : undefined,
-          previousTable: stream?.previous?.table,
-          onStreamingTable: stream ? table => { stream.table = table; } : undefined,
-          onStablePrefix: incremental ? (end, rows) => {
-            incremental.prefix = { text: text.slice(0, offset + end), rows: lines.length + rows };
-          } : undefined,
-        });
         const indented = new Map<WrapImage, WrapImage>();
         for (let i = 0; i < md.lines.length; i++) {
           const imageRow = md.images?.[i];

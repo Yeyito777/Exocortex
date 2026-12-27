@@ -8,6 +8,25 @@ import type { WrapCopyLine, WrapImage, WrapImageRow } from "../textwrap";
 import type { LinkSpan } from "../links";
 import { wrapLinkedParagraphs } from "./linkwrap";
 
+/** Settled rows are keyed on Markdown *after* display math extraction. */
+export interface MarkdownPrefix {
+  text: string;
+  rows: number;
+  blocks?: ExtractedDisplayMath["blocks"];
+}
+
+function matchesPrefix(prefix: MarkdownPrefix, text: string, display: ExtractedDisplayMath | null): boolean {
+  if (!text.startsWith(prefix.text)) return false;
+  // Identical placeholder lines can now refer to different expressions.
+  // Literal placeholder characters also disable extraction for the whole text.
+  if (!display || !prefix.blocks) return !display && !prefix.blocks;
+  return prefix.blocks.every((old, i) => {
+    const block = display.blocks[i];
+    return block && old.tex === block.tex && old.source === block.source
+      && old.prefix === block.prefix && old.trailing === block.trailing;
+  });
+}
+
 export interface MarkdownWrapResult {
   lines: string[];
   links?: LinkSpan[][];
@@ -19,12 +38,17 @@ export interface MarkdownWrapResult {
   copy?: Array<WrapCopyLine | null>;
   /** Rows covered by a display-math image (see MarkdownWrapOptions.displayMath). */
   images?: Array<WrapImageRow | undefined>;
+  /** When streaming, the caller prepends these rows from the previous result. */
+  reusedRows?: number;
+  prefix?: MarkdownPrefix;
 }
 
 export interface MarkdownWrapOptions {
   titles?: ChatTitles;
-  /** A complete blank line or closing fence ends all paragraph-level formatting. */
-  onStablePrefix?: (offset: number, rows: number) => void;
+  /** Track rows through the last complete blank line or closing fence. */
+  trackPrefix?: boolean;
+  /** Supply only when retaining the old rows for the same layout and theme. */
+  previousPrefix?: MarkdownPrefix;
   previousFence?: StreamingFence;
   onStreamingFence?: (fence: StreamingFence) => void;
   previousTable?: StreamingTable;
@@ -80,7 +104,15 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
   // Display math becomes placeholder lines first, so a display expression in
   // the middle of a paragraph (or list item, or blockquote) renders as a block.
   const displayMath = bgRestore != null ? extractDisplayMath(text, isTableLine) : null;
-  const inputLines = (displayMath?.text ?? text).split("\n");
+  const input = displayMath?.text ?? text;
+  // A closer can span blank lines and replace previously rendered text.
+  // Compare *after* extraction so these replacements invalidate old rows.
+  // Image indices and pending rasterizations require visiting every display.
+  const trackPrefix = options.trackPrefix && !(displayMath && options.displayMath);
+  let prefix = trackPrefix && options.previousPrefix && matchesPrefix(options.previousPrefix, input, displayMath)
+    ? options.previousPrefix : undefined;
+  const reusedRows = prefix?.rows ?? 0;
+  const inputLines = input.slice(prefix?.text.length ?? 0).split("\n");
   const result: string[] = [];
   const cont: boolean[] = [];
   const join: string[] = [];
@@ -118,7 +150,7 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
 
   let stableEnd = 0;
   let stableRows = 0;
-  let sawMathFence = false;
+  let sawImageMathFence = false;
   let i = 0;
   while (i < inputLines.length) {
     // Detect fenced code blocks: ```language ... ```
@@ -139,7 +171,7 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
       // A closed ```math fence is display math (an unclosed one is still streaming).
       const tex = closed ? mathFenceTex(language, codeLines) : null;
       if (tex) {
-        sawMathFence = true;
+        sawImageMathFence = !!options.displayMath;
         const fence = "`".repeat(fenceLen);
         pushDisplayMath({ tex, source: [fence + language, ...codeLines, fence].join("\n"), prefix: openingIndent, trailing: "" });
         continue;
@@ -154,7 +186,7 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
       // Until a newline follows the closing ticks they could become code again.
       if (!closed || i === inputLines.length) {
         options.onStreamingFence?.({ language, lines: rendered.lines, copy: rendered.copy });
-      } else if (!sawMathFence) {
+      } else if (!sawImageMathFence) {
         stableEnd = i;
         stableRows = result.length;
       }
@@ -221,20 +253,24 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
     wrapParagraphBlock([inputLines[i]], width, result, cont, join, copy, bgRestore, links, options.titles);
     i++;
     // The final empty split item can still grow into a nonempty line.
-    if (i < inputLines.length && !sawMathFence) {
+    if (i < inputLines.length && !sawImageMathFence) {
       stableEnd = i;
       stableRows = result.length;
     }
   }
 
-  if (options.onStablePrefix && stableEnd && !displayMath) {
-    let offset = text.length;
+  if (trackPrefix && stableEnd) {
+    let offset = input.length;
     for (let line = inputLines.length - 1; line >= stableEnd; line--) {
       offset -= inputLines[line].length + (line === stableEnd ? 0 : 1);
     }
-    options.onStablePrefix(offset, stableRows);
+    prefix = { text: input.slice(0, offset), rows: reusedRows + stableRows, blocks: displayMath?.blocks };
   }
-  return { lines: result, cont, join, copy, links, ...(images.length > 0 ? { images } : {}) };
+  return {
+    lines: result, cont, join, copy, links,
+    ...(images.length > 0 ? { images } : {}),
+    ...(prefix ? { prefix, reusedRows } : {}),
+  };
 }
 
 function displayMathBlock(line: string, extracted: ExtractedDisplayMath): { block: ExtractedDisplayMath["blocks"][number] } | null {

@@ -130,6 +130,32 @@ describe("rehydrated block render caching", () => {
     }
   });
 
+  test("display math reuses settled text rows until a placeholder or its formula changes", () => {
+    const block: Block = { type: "text", text: "" };
+    paint(block);
+    const update = (text: string) => {
+      block.text = text;
+      const live = paint(block);
+      expect(live).toEqual(renderBlockCached({ ...block }, 80, [], [], false));
+      return live;
+    };
+    for (const source of ["$$x^2$$.", "> \\[x^2\\]", "\\begin{align}\nx^2\n\\end{align}", "```math\nx^2\n```"]) {
+      const lead = source + "\n\n[Link](https://example.com)\n\n";
+      const first = update(lead + "text");
+      const next = update(block.text + " after");
+      expect(first.copy?.[0]?.source).toContain("x^2");
+      expect(next.copy?.[0]).toBe(first.copy?.[0]);
+      expect(next.links?.[2]).toBe(first.links?.[2]);
+      update(block.text.replace("x^2", "y^3"));
+      update(block.text.replace("$$.", "$$!"));
+      update(lead + "\\[\nx\n\ny");
+      update(block.text + "\n\\]\n\nend");
+    }
+    update("\uE0F00\uE0F1\n\nliteral");
+    update("$$x^2$$\n\nmath");
+    update("\uE0F00\uE0F1\n\nliteral");
+  });
+
   test("a streaming fence highlights only changed chunks and settles at its closing newline", () => {
     const block: Block = { type: "text", text: "\n" };
     paint(block, 36);

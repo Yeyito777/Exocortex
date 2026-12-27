@@ -579,7 +579,7 @@ function blockSource(source: string, prefix: string): string {
 export const DISPLAY_PLACEHOLDER = /^(\d+)$/;
 
 /** The openers scanMath can match across paragraphs, even if not yet closed. */
-export function mayContainDisplayMath(text: string): boolean {
+function mayContainDisplayMath(text: string): boolean {
   return text.includes("$$") || text.includes("\\[") || text.includes("\\begin{");
 }
 

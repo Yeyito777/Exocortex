@@ -9,6 +9,24 @@ function stripAnsi(s: string): string {
 }
 
 describe("markdown inline formatting across wraps", () => {
+  test("streaming rechecks image renderers for pending display blocks and math fences", () => {
+    const source = "Intro\n\n$$x=1$$\n\n```math\ny=2\n```\n\nMore";
+    const checked: string[] = [];
+    const options = {
+      trackPrefix: true,
+      displayMath: (tex: string) => { checked.push(tex); return null; },
+    };
+    for (const text of [source, source.slice(source.indexOf("`"))]) {
+      checked.length = 0;
+      const first = markdownWordWrap(text, 60, "", options);
+      const observed = checked.slice();
+      checked.length = 0;
+      markdownWordWrap(text + " text", 60, "", { ...options, previousPrefix: first.prefix });
+      expect(observed.length).toBeGreaterThan(0);
+      expect(checked).toEqual(observed);
+    }
+  });
+
   test("a one-column hard wrap keeps a wide glyph intact in prose and code", () => {
     const text = "a 🦋🇵🇦中\u0301b";
     const result = markdownWordWrap(text, 1, "\x1b[0m");
