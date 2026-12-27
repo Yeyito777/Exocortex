@@ -146,9 +146,13 @@ describe("slash shorthand resolution", () => {
       const byId = completions(state, "/q JOB-24");
       expect(byId.map(item => item.name)).toEqual(["/queue Build task 24"]);
       expect(byId[0]?.matchRanges).toBeUndefined();
+      // A final space rules out partial words before sorting the sidebar.
+      expect(completions(state, "/queue bui ")).toEqual([]);
+      expect(completions(state, "/q build ta  ")).toEqual([]);
       expect(completions(state, "/q ").some(item => item.name.startsWith("/queue "))).toBe(false);
     }
     expect(reads).toBe(0);
+    expect(commandCompletions(state, "/q build  task ")[0]?.name).toBe("/queue Build task 99");
     // A suffix ending at the root's space can still introduce every target.
     expect(commandCompletions(state, "/ue ").filter(item => item.name.startsWith("/queue "))).toHaveLength(100);
   });
