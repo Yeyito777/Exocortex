@@ -2378,7 +2378,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       const directSendId = directId(cmd);
       if (directSendId && cmd.deliveryEpoch === deliveryEpoch) return null;
       return (cmd.acceptAck === true || (cmd.awaitResult === true && isAppConversation(convId)))
-          && Number.isFinite(startedAt) && !directSendStored(convId, startedAt, directSendId)
+          && Number.isFinite(startedAt) && directSendStored(convId, startedAt, directSendId) === undefined
         ? () => convStore.askOffThread("hasMessageMetadata", convId, directSendId ? { startedAt, directSendId } : { startedAt }, { since: startedAt }) : null;
     }
     return null;
@@ -3728,7 +3728,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         };
         const outcome = cmd.acceptAck === true && !awaited
           ? runDirectSendOnce(server, client, { reqId: cmd.reqId, convId: cmd.convId, startedAt, directSendId },
-              directSendStored(cmd.convId, startedAt, directSendId) || storedBefore, run)
+              storedBefore, run)
           : run();
         try {
           const settled = await outcome;

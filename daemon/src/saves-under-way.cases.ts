@@ -59,10 +59,12 @@ beforeAll(async () => {
   convStore.loadFromDisk();
   dir = mkdtempSync(join(tmpdir(), "exo-saves-"));
   server = new DaemonServer(join(dir, "daemon.sock"), (client: ConnectedClient, cmd: Command) => {
-    if (cmd.type !== "send_message") return handle(client, cmd);
+    if (cmd.type !== "send_message" || cmd.acceptAck) return handle(client, cmd);
     // The handler's own path for a direct send, with the scripted model.
-    void runDirectSendOnce(server, client, { reqId: cmd.reqId, convId: cmd.convId, startedAt: cmd.startedAt! }, false, onUserMessageCommitted =>
-      orchestrator.orchestrateSendMessage(server, client, cmd.reqId, cmd.convId, cmd.text, cmd.startedAt!, callbacks, undefined, { subagentMaxDepth: null, onUserMessageCommitted }))
+    const { reqId, convId, text, startedAt, directSendId } = cmd;
+    void runDirectSendOnce(server, client, { reqId, convId, startedAt, directSendId }, false, onUserMessageCommitted =>
+      orchestrator.orchestrateSendMessage(server, client, reqId, convId, text, startedAt, callbacks, undefined,
+        { subagentMaxDepth: null, directSendId, onUserMessageCommitted }))
       .catch(error => server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: (error as Error).message }));
   });
   handle = createHandler(server);
@@ -356,6 +358,36 @@ test("two clients sending at once: one prompt runs, the other is refused or queu
   await idle(id);
   expect(prompts(id)).toEqual(["first", "from one", "from two, queued"]);
   expect(stored(id)).toEqual(convStore.get(id)!.messages.map(text));
+});
+
+test.each(["clock", "id"])("reconnecting during a refused prompt write also gets the refusal (%s)", async mode => {
+  const { id, client } = await opened();
+  const peer = await connect();
+  const prompt = {
+    type: "send_message", convId: id, text: "unlucky", startedAt: ++clock,
+    ...(mode === "id" ? { directSendId: crypto.randomUUID(), deliveryEpoch: "previous" } : {}),
+  };
+  const allow = refuseMessages(path, "unlucky");
+  const disk = await stopDisk(path);
+  try {
+    client.send({ ...prompt, reqId: "original" });
+    await underWay(id);
+    // The first send uses the scripted model. Its replay goes through the full handler.
+    peer.send({ ...prompt, acceptAck: true, reqId: "duplicate" });
+    peer.send({ type: "ping", reqId: "seen" });
+    await peer.wait(e => e.reqId === "seen", "the retry to reach the handler");
+    expect(peer.events.some(e => e.reqId === "duplicate")).toBe(false);
+    disk.release();
+    const one = await client.wait(e => e.reqId === "original", "original refusal");
+    const two = await peer.wait(e => e.reqId === "duplicate", "duplicate refusal");
+    await idle(id);
+    expect(one.message).toContain("the disk is full");
+    expect([one.type, two.type, prompts(id), stored(id)]).toEqual(["error", "error", ["first"], ["first", "hello"]]);
+    expect(two.message).toBe(one.message);
+  } finally {
+    disk.release();
+    allow();
+  }
 });
 
 test("a prompt that cannot be stored comes back to its sender, and the conversation goes on", async () => {

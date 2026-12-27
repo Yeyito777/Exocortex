@@ -43,9 +43,10 @@ export function noteDirectSendStored(convId: string, startedAt: number, directSe
   stored.add(admissionKey({ convId, startedAt, directSendId }));
 }
 
-/** A receipt issued by this process. Clients can have arbitrary clocks. */
-export function directSendStored(convId: string, startedAt: number, directSendId?: string): boolean {
-  return stored.has(admissionKey({ convId, startedAt, directSendId }));
+/** True after commit, false while a copy is being admitted, unknown for an older receipt. */
+export function directSendStored(convId: string, startedAt: number, directSendId?: string): boolean | undefined {
+  const key = admissionKey({ convId, startedAt, directSendId });
+  return stored.has(key) ? true : admissions.has(key) ? false : undefined;
 }
 
 function ack(server: DaemonServer, client: ConnectedClient, send: DirectSend): void {
@@ -66,11 +67,11 @@ export async function runDirectSendOnce(
   run: (onCommitted: () => void) => Promise<AssistantTurnOutcome>,
 ): Promise<AssistantTurnOutcome | null> {
   const key = admissionKey(send);
-  const isStored = () => alreadyStored || stored.has(key);
   const earlier = admissions.get(key);
   if (earlier) {
     const refusal = await earlier;
-    if (refusal === null || isStored()) ack(server, client, send);
+    // The cache can already show the prompt while the writer can still refuse it.
+    if (refusal === null) ack(server, client, send);
     else {
       server.sendTo(client, {
         type: "error", reqId: send.reqId, convId: send.convId, message: refusal,
@@ -79,7 +80,7 @@ export async function runDirectSendOnce(
     }
     return null;
   }
-  if (isStored()) {
+  if (alreadyStored || stored.has(key)) {
     ack(server, client, send);
     return null;
   }
