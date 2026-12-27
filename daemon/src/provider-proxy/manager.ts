@@ -57,6 +57,8 @@ const RETIRE_GRACE_MS = 15 * 60_000;
 /** A remote that was not logged in is asked again at most this often. */
 const REMOTE_RECHECK_MS = 30_000;
 
+interface PendingSwitch { alias: string; controller: AbortController }
+
 export interface ProviderProxyManagerOptions {
   spawnProcess?: SpawnSshProcess;
   probeGeminiProxy?: typeof probeGeminiProxy;
@@ -121,7 +123,7 @@ export class ProviderProxyManager {
   private geminiRevision = 0;
   private readonly proxies = new Map<ProxyableProviderId, string>();
   /** Each pending switch owns its link until it fails, commits or is superseded. */
-  private readonly pending = new Map<ProxyableProviderId, { alias: string }>();
+  private readonly pending = new Map<ProxyableProviderId, PendingSwitch>();
   private readonly links = new Map<string, ProviderProxyLink>();
   private readonly retiring = new Map<string, ReturnType<typeof setInterval>>();
   private readonly forwarder: ProviderProxyForwarder;
@@ -310,7 +312,7 @@ export class ProviderProxyManager {
     const label = PROVIDER_LABELS[provider];
     const previous = this.proxies.get(provider);
 
-    const change = { alias };
+    const change = { alias, controller: new AbortController() };
     this.setPending(provider, change);
     const link = this.ensureLink(alias);
     const checkCurrent = () => {
@@ -318,9 +320,9 @@ export class ProviderProxyManager {
     };
     let status: ProviderProxyRemoteStatus;
     try {
-      await link.waitReady(SET_TIMEOUT_MS);
+      await link.waitReady(SET_TIMEOUT_MS, change.controller.signal);
       checkCurrent();
-      status = await link.status(provider);
+      status = await link.status(provider, false, change.controller.signal);
       checkCurrent();
       if (!status.loggedIn) {
         throw new Error(`${alias} cannot serve ${label}: ${status.error ?? "it is not logged in."}`);
@@ -397,7 +399,7 @@ export class ProviderProxyManager {
     let status = link.remote[provider];
     // A remote that was not logged in may have been since: ask again rather than trusting the hello.
     if (!status || !status.loggedIn) {
-      status = await link.status(provider);
+      status = await link.status(provider, false, signal);
       this.requireCurrent(provider, link);
     }
     if (!status.loggedIn) {
@@ -472,10 +474,12 @@ export class ProviderProxyManager {
     setProviderProxyRoute(provider, { provider, alias, baseUrl: this.forwarder.baseUrl(provider), token: this.forwarder.secret });
   }
 
-  private setPending(provider: ProxyableProviderId, change: { alias: string } | null): void {
+  private setPending(provider: ProxyableProviderId, change: PendingSwitch | null): void {
     const previous = this.pending.get(provider);
     if (change) this.pending.set(provider, change);
     else this.pending.delete(provider);
+    // A shared link will stay up, so closing the link cannot cancel this probe.
+    previous?.controller.abort();
     if (!previous || previous.alias === change?.alias || previous.alias === this.proxies.get(provider)) return;
     if (provider === "anthropic") this.links.get(previous.alias)?.watchAccounts(false);
     this.retireIfUnused(previous.alias);

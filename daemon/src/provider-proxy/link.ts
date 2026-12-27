@@ -251,9 +251,9 @@ export class ProviderProxyLink {
    * a failed attempt rejects with its reason instead of waiting for the next.
    */
   waitReady(timeoutMs: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.reject(createAbortError());
     if (this.state === "connected") return Promise.resolve();
     if (this.closed) return Promise.reject(new ProviderProxyUnavailableError(`The /proxy link to ${this.alias} is closed.`, false));
-    if (signal?.aborted) return Promise.reject(createAbortError());
     const ready = new Promise<void>((resolve, reject) => {
       const waiter = {
         resolve: () => { cleanup(); resolve(); },
@@ -477,10 +477,10 @@ export class ProviderProxyLink {
   }
 
   /** The remote's login and usage for `provider` (and refresh the cached copy). */
-  async status(provider: ProxyableProviderId, refreshUsage = false): Promise<ProviderProxyRemoteStatus> {
+  async status(provider: ProxyableProviderId, refreshUsage = false, signal?: AbortSignal): Promise<ProviderProxyRemoteStatus> {
     const generation = this.generation;
     const sequence = ++this.statusSequence;
-    const event = await this.request({ type: "provider_proxy_status", reqId: randomUUID(), provider, refreshUsage }, "provider_proxy_status_result");
+    const event = await this.request({ type: "provider_proxy_status", reqId: randomUUID(), provider, refreshUsage }, "provider_proxy_status_result", signal);
     if (this.generation !== generation) {
       throw new ProviderProxyUnavailableError(`The SSH connection to ${this.alias} changed while checking ${provider}.`, this.downTransient);
     }
@@ -853,17 +853,25 @@ export class ProviderProxyLink {
     }
   }
 
-  private request(command: ProviderProxyLinkCommand & { reqId: string }, resultType: string): Promise<Record<string, unknown>> {
+  private request(command: ProviderProxyLinkCommand & { reqId: string }, resultType: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    if (signal?.aborted) return Promise.reject(createAbortError());
     if (!this.isConnected()) return Promise.reject(this.unavailable());
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.requests.delete(command.reqId);
-        this.withdrawUnsent(command.reqId);
-        reject(new Error(`${this.alias} did not answer within ${REQUEST_TIMEOUT_MS / 1000}s.`));
-      }, REQUEST_TIMEOUT_MS);
-      this.requests.set(command.reqId, (event) => {
+      const cleanup = () => {
         clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
         this.requests.delete(command.reqId);
+      };
+      const cancel = (error: Error) => {
+        cleanup();
+        this.withdrawUnsent(command.reqId);
+        reject(error);
+      };
+      const onAbort = () => cancel(createAbortError());
+      const timer = setTimeout(() => cancel(new Error(`${this.alias} did not answer within ${REQUEST_TIMEOUT_MS / 1000}s.`)), REQUEST_TIMEOUT_MS);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.requests.set(command.reqId, (event) => {
+        cleanup();
         if (event.type === resultType) resolve(event);
         else reject(new Error(event.message ?? `${this.alias} refused the request.`));
       });

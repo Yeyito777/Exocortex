@@ -131,6 +131,42 @@ describe("/proxy manager", () => {
     expect(manager.linkForAlias("next")).toBeNull();
   });
 
+  test.each(["stop", "switch"] as const)("a %s does not wait for a stalled login check on a shared link", async action => {
+    const checking = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let hold = false;
+    const ssh = fakeSsh({ deps: { auth: stubAuth({ async status(provider) {
+      if (hold && provider === "anthropic") {
+        checking.resolve();
+        await release.promise;
+        return { ...loggedIn, loggedIn: false };
+      }
+      return loggedIn;
+    } }) } });
+    const { manager } = makeManager(ssh.spawn);
+    await manager.set("openai", "box");
+    if (action === "stop") {
+      await manager.set("anthropic", "box");
+      manager.linkFor("anthropic")!.remote.anthropic = { ...loggedIn, loggedIn: false };
+    }
+    const controller = new AbortController();
+    hold = true;
+    const result = (action === "stop"
+      ? requireSubscriptionAuth(controller.signal)
+      : manager.set("anthropic", "box")).then(() => "accepted", error => error.message);
+    try {
+      await checking.promise;
+      if (action === "stop") controller.abort();
+      else manager.off("anthropic");
+      const outcome = await Promise.race([result, new Promise(resolve => setImmediate(() => resolve("waiting")))]);
+      expect(outcome).toMatch(action === "stop" ? /Aborted/ : /superseded/);
+      expect(await manager.ready("openai")).toEqual(loggedIn);
+    } finally {
+      release.resolve();
+      await result;
+    }
+  });
+
   test("a slow probe cannot overwrite a later switch", async () => {
     const slow = Promise.withResolvers<void>();
     const first = fakeSsh({ deps: { auth: stubAuth({ status: async () => { await slow.promise; return loggedIn; } }) } });
