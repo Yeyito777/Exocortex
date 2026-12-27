@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { appendFileSync, mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1507,21 +1507,39 @@ describe("Claude Code processes outliving the daemon", () => {
     expect(session.isClosed).toBe(true);
   });
 
+  /** The adopted result arrives first. It must stay open for the full
+   * receipt grace period, then finish without accepting the queued input. */
+  async function finishWithoutReceipt(session: ClaudeCodeSession, runtime: FakeRuntime, queue: FakeQueue) {
+    jest.useFakeTimers({ now: Date.now() });
+    try {
+      let finished = false;
+      const turn = session.run(createClaudeStreamState(callbacks(), "/work"), null, undefined, undefined, [], queue)
+        .then(result => { finished = true; return result; });
+      runtime.emit(text("a2", "Built."), result("p1"));
+      await runtime.flush();
+      jest.advanceTimersByTime(99);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(finished).toBe(false);
+      jest.advanceTimersByTime(1);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(finished).toBe(true);
+      expect((await turn).text).toBe("Built.");
+    } finally {
+      jest.useRealTimers();
+    }
+  }
+
   test("an adopted turn stops waiting for a send Claude Code never acknowledged without advancing the queue", async () => {
     const { session, runtime, queue } = await detachWithQueue("sent");
     queue.set(...queue.pending(), { id: "q2", text: "then publish" });
-    const turn = session.run(createClaudeStreamState(callbacks(), "/work"), null, undefined, undefined, [], queue);
-    runtime().emit(text("a2", "Built."), result("p1"));
-    expect((await turn).text).toBe("Built.");
+    await finishWithoutReceipt(session, runtime(), queue);
     expect(queue.pending().map(input => input.id)).toEqual(["q1", "q2"]);
     expect(sentInput(runtime())).toHaveLength(0);
   });
 
   test.each(["alone", "with a follow-up"] as const)("a late buffered result answers only its admitted queue entry (%s)", async mode => {
     const { session, runtime, queue, uuid } = await detachWithQueue("sent");
-    const turn = session.run(createClaudeStreamState(callbacks(), "/work"), null, undefined, undefined, [], queue);
-    runtime().emit(text("a2", "Built."), result("p1"));
-    expect((await turn).text).toBe("Built.");
+    await finishWithoutReceipt(session, runtime(), queue);
     // The successor has stored q1 and taken it out of the queue. Before
     // sending, it can see the answer to the old send in a newly queued wake.
     queue.set();
@@ -1544,9 +1562,7 @@ describe("Claude Code processes outliving the daemon", () => {
 
   test.each(["unrelated", "cancelled", "failed", "subagent"] as const)("a late %s wake cannot acknowledge a queue entry", async kind => {
     const { session, runtime, queue, uuid } = await detachWithQueue("sent");
-    const turn = session.run(createClaudeStreamState(callbacks(), "/work"), null, undefined, undefined, [], queue);
-    runtime().emit(text("a2", "Built."), result("p1"));
-    await turn;
+    await finishWithoutReceipt(session, runtime(), queue);
     queue.set();
     if (kind === "cancelled") runtime().emit(lifecycle(uuid, "cancelled"));
     const answer = kind === "unrelated" ? result("other") : kind === "failed" ? { ...result(uuid), is_error: true }
@@ -1561,9 +1577,7 @@ describe("Claude Code processes outliving the daemon", () => {
   test.each(["pair", "fresh", "trailing", "reversed", "gap", "partial", "duplicate", "cancelled", "failed", "subagent",
     "task", "malformed", "bad first", "conflict", "empty", "mixed", "edited"] as const)("separate late answers (%s)", async mode => {
     const { session, runtime, queue, uuids } = await detachWithQueue("sent", undefined, [{ id: "q2", text: "publish" }]);
-    const turn = session.run(createClaudeStreamState(callbacks(), "/work"), null, undefined, undefined, [], queue);
-    runtime().emit(text("a2", "Built."), result("p1"));
-    await turn;
+    await finishWithoutReceipt(session, runtime(), queue);
     queue.set();
     const [u, v] = uuids;
     const first = mode === "reversed" ? v : u;
