@@ -215,6 +215,15 @@ describe("/proxy manager", () => {
     expect(link.hasActiveWork).toBe(false);
   });
 
+  test("a disconnect while obtaining a session invalidates even a cached login", async () => {
+    const ssh = fakeSsh({ deps: { auth: stubAuth() } });
+    const { manager } = makeManager(ssh.spawn);
+    await manager.set("openai", "box");
+    const session = getVerifiedSession();
+    ssh.spawned[0].kill();
+    await expect(session).rejects.toThrow(/connection to box was lost/);
+  });
+
   test("a delayed account check cannot supply a session for a superseded proxy", async () => {
     const checking = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
@@ -356,6 +365,37 @@ describe("provider wiring under /proxy", () => {
     expect(getCurrentAccountKey()).toBe("proxy:sha256:remote");
     expect(hasConfiguredCredentials("openai")).toBe(true);
     expect(getAuthInfo("openai")).toMatchObject({ configured: true, authenticated: true, source: "proxy:whale" });
+  });
+
+  test("a remote logout clears the previous account's usage and a new login publishes its own", async () => {
+    let status = loggedIn;
+    const ssh = fakeSsh({ deps: { auth: stubAuth({ status: async () => status }) } });
+    const { manager, changes } = makeManager(ssh.spawn);
+    await manager.set("openai", "box");
+    changes.length = 0;
+    status = { ...loggedIn, usage: null };
+    expect(await manager.refreshUsage("openai")).toEqual(loggedIn.usage);
+    status = { loggedIn: false, authInfo: null, accountScope: null, usage: null };
+    expect(await manager.refreshUsage("openai")).toBeNull();
+    expect(getLastUsage("openai")).toBeNull();
+    expect(changes).toEqual(["change"]);
+
+    status = { ...loggedIn, accountScope: "second", usage: { fiveHour: { utilization: 45, resetsAt: null }, sevenDay: null } };
+    expect(await manager.ready("openai")).toEqual(status);
+    expect(getLastUsage("openai")?.fiveHour?.utilization).toBe(45);
+    expect(changes).toEqual(["change", "change"]);
+  });
+
+  test("a new remote account without usage cannot inherit the last one's bars on reconnect", async () => {
+    let status = loggedIn;
+    const ssh = fakeSsh({ deps: { auth: stubAuth({ status: async () => status }) } });
+    const { manager } = makeManager(ssh.spawn);
+    await manager.set("openai", "box");
+    expect(getLastUsage("openai")?.fiveHour?.utilization).toBe(12);
+    status = { ...loggedIn, accountScope: "second", usage: null };
+    ssh.spawned[0].kill();
+    expect(await manager.ready("openai")).toEqual(status);
+    expect(getLastUsage("openai")).toBeNull();
   });
 
   test("usage shown for a proxied provider is the remote account's", async () => {

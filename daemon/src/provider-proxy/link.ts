@@ -29,6 +29,7 @@ import { appendSshStderr, spawnSshProxy, sshStderrSuffix, type SpawnSshProcess, 
 import {
   PROVIDER_PROXY_MAX_REQUEST_BYTES,
   PROVIDER_PROXY_PROTOCOL_VERSION,
+  PROXYABLE_PROVIDERS,
   type ProviderProxyDataEvent,
   type ProviderProxyEndEvent,
   type ProviderProxyExecResultEvent,
@@ -134,6 +135,8 @@ export interface ProviderProxyLinkOptions {
   /** Providers to ask the remote about in the hello. */
   providers: () => ProxyableProviderId[];
   onChange?: () => void;
+  /** A fresh login and usage snapshot from hello or a status check. */
+  onStatus?: (provider: ProxyableProviderId, status: ProviderProxyRemoteStatus, loginChanged: boolean) => void;
   /** `remoteAccounts` changed. */
   onAccounts?: () => void;
   spawnProcess?: SpawnSshProcess;
@@ -488,7 +491,15 @@ export class ProviderProxyLink {
     const status = event.status as ProviderProxyRemoteStatus;
     this.lastAppliedStatus.set(provider, sequence);
     this.remote[provider] = status;
+    if (this.reportStatus(provider, status, current) || current?.error !== status.error) this.options.onChange?.();
     return status;
+  }
+
+  private reportStatus(provider: ProxyableProviderId, status: ProviderProxyRemoteStatus, previous?: ProviderProxyRemoteStatus): boolean {
+    const loginChanged = !previous || previous.loggedIn !== status.loggedIn || previous.accountScope !== status.accountScope
+      || previous.authInfo?.email !== status.authInfo?.email;
+    this.options.onStatus?.(provider, status, loginChanged);
+    return loginChanged;
   }
 
   async consumeReset(provider: ProxyableProviderId): Promise<{ outcome: string; windowsReset: number; remainingResets?: number }> {
@@ -684,7 +695,12 @@ export class ProviderProxyLink {
       this.failedAttempts = 0;
       this.failureTransient = true;
       this.host = (event.host as ClientHostInfo | undefined) ?? null;
+      const previous = this.remote;
       this.remote = (event.providers as ProviderProxyLink["remote"] | undefined) ?? {};
+      for (const provider of PROXYABLE_PROVIDERS) {
+        const status = this.remote[provider];
+        if (status) this.reportStatus(provider, status, previous[provider]);
+      }
       this.features = Array.isArray(event.features) ? event.features.filter((feature): feature is string => typeof feature === "string") : [];
       this.state = "connected";
       this.message = undefined;

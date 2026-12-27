@@ -384,6 +384,7 @@ export class ProviderProxyManager {
     if (this.linkFor(provider) !== link) {
       throw new ProviderProxyUnavailableError(`The ${PROVIDER_LABELS[provider]} proxy changed while waiting for ${link.alias}.`, false);
     }
+    if (link.state !== "connected") throw new ProviderProxyUnavailableError(link.downMessage(), link.state === "connecting" || link.downTransient);
   }
 
   async ready(provider: ProxyableProviderId, signal?: AbortSignal): Promise<ProviderProxyRemoteStatus> {
@@ -420,7 +421,7 @@ export class ProviderProxyManager {
     // It may have logged in since: nothing else asks while turns go elsewhere.
     if (Date.now() - this.remoteCheckedAt >= (this.options.remoteRecheckMs ?? REMOTE_RECHECK_MS)) {
       this.remoteCheckedAt = Date.now();
-      void link.status(provider).then(() => this.notify(), () => {});
+      void link.status(provider).catch(() => {});
     }
     return { since: Date.now(), settled: true, reason: remote.error ?? `${link.alias} is not logged in to ${PROVIDER_LABELS[provider]}.` };
   }
@@ -453,8 +454,7 @@ export class ProviderProxyManager {
   async refreshUsage(provider: ProxyableProviderId): Promise<UsageData | null> {
     const link = this.linkFor(provider);
     if (!link || link.state !== "connected") return getProxiedUsage(provider);
-    const status = await link.status(provider, true);
-    if (this.linkFor(provider) === link && status.usage) setProxiedUsage(provider, status.usage);
+    await link.status(provider, true);
     return getProxiedUsage(provider);
   }
 
@@ -500,16 +500,13 @@ export class ProviderProxyManager {
       onAccounts: () => {
         if (this.proxies.get("anthropic") === alias) this.listeners.onAccountsChange?.();
       },
-      onChange: () => {
-        // A (re)connected link brings the remote's current usage for its providers.
-        if (link?.state === "connected") {
-          for (const [provider, value] of this.proxies) {
-            const usage = value === alias ? link.remote[provider]?.usage : undefined;
-            if (usage) setProxiedUsage(provider, usage);
-          }
-        }
-        this.notify();
+      onStatus: (provider, status, loginChanged) => {
+        if (this.linkFor(provider) !== link) return;
+        // A missing usage sample can keep the last response headers only
+        // while the remote still serves the same login.
+        if (loginChanged || status.usage) setProxiedUsage(provider, status.usage);
       },
+      onChange: () => this.notify(),
       ...(this.options.spawnProcess ? { spawnProcess: this.options.spawnProcess } : {}),
       ...(this.options.reconnectDelaysMs ? { reconnectDelaysMs: this.options.reconnectDelaysMs } : {}),
       ...(this.options.helloTimeoutMs ? { helloTimeoutMs: this.options.helloTimeoutMs } : {}),
