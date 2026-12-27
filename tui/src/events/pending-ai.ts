@@ -1,4 +1,4 @@
-import { splitPendingAI, type AIMessage } from "../messages";
+import { splitPendingAI, type AIMessage, type Block } from "../messages";
 import type { RenderState } from "../state";
 import { clonePendingAI } from "./streaming-snapshot";
 
@@ -24,14 +24,35 @@ export function hydratePendingAIFromSnapshot(
 export function commitPendingAISegment(state: RenderState): AIMessage | null {
   if (!state.pendingAI) return null;
   const finalized = splitPendingAI(state.pendingAI);
-  if (finalized) state.pendingAIPartialCommittedBlocks.push(...structuredClone(finalized.blocks));
+  // splitPendingAI moves these blocks out of the stream. Keep their identity
+  // so a later repair can only touch the segment that actually displayed them.
+  if (finalized) state.pendingAIPartialCommittedBlocks.push(...finalized.blocks);
   return finalized;
 }
 
-function sameCanonicalBlock(committed: AIMessage["blocks"][number], canonical: AIMessage["blocks"][number]): boolean {
+function sameCanonicalBlock(committed: Block, canonical: Block): boolean {
   if (committed.type !== canonical.type) return false;
   if (committed.type === "tool_call" && canonical.type === "tool_call") return committed.toolCallId === canonical.toolCallId;
   if (committed.type === "tool_result" && canonical.type === "tool_result") return committed.toolCallId === canonical.toolCallId;
+  return true;
+}
+
+/** Insert missing tool events only if every anchor is still in this display. */
+function repairToolGaps(state: RenderState, gaps: Map<Block, Block[]>): boolean {
+  const edits = new Map<number, AIMessage>();
+  for (let i = state.messages.length - 1; i >= 0 && gaps.size; i--) {
+    const message = state.messages[i];
+    if (message.role !== "assistant" || !message.blocks.some(block => gaps.has(block))) continue;
+    const blocks = message.blocks.flatMap(block => {
+      const before = gaps.get(block);
+      if (!before) return [block];
+      gaps.delete(block);
+      return [...before, block];
+    });
+    edits.set(i, { ...message, blocks });
+  }
+  if (gaps.size) return false;
+  for (const [index, message] of edits) state.messages[index] = message;
   return true;
 }
 
@@ -46,6 +67,7 @@ export function subtractPartialCommittedBlocks(
   committedBlocks: AIMessage["blocks"] = state.pendingAIPartialCommittedBlocks,
 ): AIMessage["blocks"] {
   const remaining = structuredClone(canonicalBlocks);
+  const gaps = new Map<Block, Block[]>();
   let canonicalIndex = 0;
 
   for (const block of committedBlocks) {
@@ -53,8 +75,14 @@ export function subtractPartialCommittedBlocks(
     // has no canonical counterpart; the daemon drops it when it commits a
     // preempted or interrupted partial reply.
     if ((block.type === "text" || block.type === "thinking") && block.text.length === 0) continue;
-    const canonical = remaining[canonicalIndex];
+    // A lost tool event before a retry/notice belongs in its original
+    // segment. Wait for the whole prefix to match before changing history.
+    const start = canonicalIndex;
+    let canonical = remaining[canonicalIndex];
+    while ((canonical?.type === "tool_call" || canonical?.type === "tool_result")
+      && !sameCanonicalBlock(block, canonical)) canonical = remaining[++canonicalIndex];
     if (!canonical || !sameCanonicalBlock(block, canonical)) return structuredClone(canonicalBlocks);
+    if (canonicalIndex > start) gaps.set(block, remaining.slice(start, canonicalIndex));
     if ((block.type === "text" || block.type === "thinking")
         && (canonical.type === "text" || canonical.type === "thinking")) {
       if (!canonical.text.startsWith(block.text)) return structuredClone(canonicalBlocks);
@@ -66,6 +94,7 @@ export function subtractPartialCommittedBlocks(
     }
   }
 
+  if (gaps.size && !repairToolGaps(state, gaps)) return structuredClone(canonicalBlocks);
   return remaining.slice(canonicalIndex).filter((block) =>
     (block.type !== "text" && block.type !== "thinking") || block.text.length > 0
   );
