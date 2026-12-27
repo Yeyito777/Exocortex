@@ -335,6 +335,7 @@ describe("edit message modal", () => {
       action: "edit_sent",
       text: "editable tail",
       userMessageIndex: 1,
+      expectedLastUser: { index: 1 },
     });
     expect(state.contextTokens).toBe(42_123);
   });
@@ -597,6 +598,41 @@ describe("confirming an edit replaces the draft", () => {
     expect(state.pendingImages).toEqual([draftImage]);
   });
 
+  test.each(["appended", "replaced", "removed", "unconfirmed"])("a later prompt was %s while choosing an earlier edit", change => {
+    const state = editing([]);
+    const later: UserMessage = { role: "user", text: "later", metadata: {
+      startedAt: 2, endedAt: 2, model: "gpt-5.5", tokens: 0, messageId: "later",
+    }, unwindFingerprint: "same-content" };
+    state.messages = [{ role: "user", text: "selected", metadata: null }, later];
+    openEditMessageModal(state);
+    state.editMessagePrompt!.selection = 0;
+    if (change === "appended") state.messages.push({ ...later, text: "another device" });
+    if (change === "replaced") state.messages[1] = { ...later, metadata: { ...later.metadata!, messageId: "peer" } };
+    if (change === "removed") state.messages.pop();
+    if (change === "unconfirmed") state.unconfirmedSends.push({ convId: "c", startedAt: 2, message: later, sentAt: 2 });
+    expect(confirmEditMessage(state).action).toBe("stale_message");
+    expect(state.inputBuffer).toBe("my draft");
+    expect(state.pendingImages).toEqual([draftImage]);
+  });
+
+  test("reports the last reviewed prompt after a backfill and new progress", () => {
+    const state = editing([]);
+    state.historyStartUserIndex = 4;
+    const last: UserMessage = { role: "user", text: "last", metadata: {
+      startedAt: 4, endedAt: 4, model: "gpt-5.5", tokens: 0, messageId: "four",
+    }, unwindFingerprint: "current" };
+    state.messages = [{ role: "user", text: "selected", metadata: null }, last];
+    openEditMessageModal(state);
+    state.editMessagePrompt!.selection = 0;
+    state.historyStartUserIndex = 3;
+    state.messages.unshift({ role: "user", text: "older", metadata: null });
+    state.messages.push({ role: "system", text: "local", metadata: null, localOnly: true });
+    expect(confirmEditMessage(state)).toMatchObject({
+      action: "edit_sent", userMessageIndex: 4,
+      expectedLastUser: { index: 5, startedAt: 4, messageId: "four", fingerprint: "current" },
+    });
+  });
+
   test("edits the same live prompt after a backfill and uses its refreshed fingerprint", () => {
     const state = editing([]);
     state.historyStartUserIndex = 1;
@@ -609,6 +645,7 @@ describe("confirming an edit replaces the draft", () => {
     state.messages = [{ role: "user", text: "older", metadata: null }, { ...local, unwindFingerprint: "current" }];
     expect(confirmEditMessage(state)).toEqual({
       action: "edit_sent", text: "local", userMessageIndex: 1, expectedStartedAt: 2, targetFingerprint: "current",
+      expectedLastUser: { index: 1, startedAt: 2, messageId: "same", fingerprint: "current" },
     });
   });
 

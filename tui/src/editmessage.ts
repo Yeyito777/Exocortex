@@ -15,7 +15,7 @@ import { samePendingVoiceEcho } from "./pendingvoice";
 import { waitingQuote } from "./chatreply";
 import type { KeyEvent } from "./input";
 import type { UserMessage } from "./messages";
-import type { Event } from "./protocol";
+import type { Event, UnwindConversationCommand } from "./protocol";
 import type { RenderState, EditMessageItem } from "./state";
 import {
   EDIT_INDEX_QUEUED,
@@ -36,6 +36,7 @@ export function openEditMessageModal(state: RenderState): void {
   const submittedVoiceMessage = state.voiceMessage?.message;
 
   // Collect sent user messages
+  const prompts: UserMessage[] = [];
   let userIdx = state.historyStartUserIndex;
   for (const msg of state.messages) {
     if (msg.role === "user") {
@@ -43,7 +44,10 @@ export function openEditMessageModal(state: RenderState): void {
       const absoluteUserIdx = userIdx;
       const waiting = isPendingAuthEcho(state, msg);
       const voice = !waiting && submittedVoiceMessage && samePendingVoiceEcho(msg, submittedVoiceMessage);
-      if (!waiting && !voice && !isOfflineSend(state, msg)) userIdx += 1;
+      if (!waiting && !voice && !isOfflineSend(state, msg)) {
+        userIdx++;
+        prompts.push(msg);
+      }
       // Native/plaintext compaction is irreversible. The daemon exposes only
       // post-checkpoint user messages as rewindable and enforces the same rule.
       if (msg.contextCheckpoint?.editable === false) {
@@ -121,6 +125,7 @@ export function openEditMessageModal(state: RenderState): void {
 
   state.editMessagePrompt = {
     items,
+    reviewedPrompts: { firstIndex: state.historyStartUserIndex, messages: prompts },
     selection: mostRecentQueuedIndex === -1 ? items.length - 1 : mostRecentQueuedIndex,
     scrollOffset: 0,
   };
@@ -202,16 +207,40 @@ function userRowIndex(state: RenderState, userMessageIndex: number): number {
 /** A refresh can replace a row without changing the selected prompt. */
 function samePrompt(original: UserMessage, current: UserMessage): boolean {
   if (original === current) return true;
-  if (original.unwindFingerprint && current.unwindFingerprint) return original.unwindFingerprint === current.unwindFingerprint;
   const prior = original.metadata, next = current.metadata;
+  // Paged fingerprints bind the content. Two distinct sends can have the same text.
+  if (prior && next && (prior.startedAt !== next.startedAt
+      || (prior.messageId && next.messageId && prior.messageId !== next.messageId)
+      || (prior.directSendId && next.directSendId && prior.directSendId !== next.directSendId)
+      || (prior.queueEntryId && next.queueEntryId && prior.queueEntryId !== next.queueEntryId))) return false;
+  if (original.unwindFingerprint && current.unwindFingerprint) return original.unwindFingerprint === current.unwindFingerprint;
   if (!prior || !next || prior.startedAt !== next.startedAt) return false;
   if (prior.directSendId) return prior.directSendId === next.directSendId;
   if (prior.queueEntryId) return prior.queueEntryId === next.queueEntryId;
   return !!prior.messageId && prior.messageId === next.messageId;
 }
 
+type ReviewedTail = NonNullable<UnwindConversationCommand["expectedLastUser"]>;
+
+/** A rewind removes every later prompt. Check all of them, allowing earlier pages to arrive. */
+function reviewedTail(state: RenderState, em: NonNullable<RenderState["editMessagePrompt"]>, row: number, index: number): ReviewedTail | null {
+  const reviewed = em.reviewedPrompts;
+  if (!reviewed) return null;
+  let last: UserMessage | undefined;
+  for (let i = row; i < state.messages.length; i++) {
+    const message = state.messages[i];
+    if (message.role !== "user" || isClientOnlyHistoryRow(state, message)) continue;
+    const prior = reviewed.messages[index++ - reviewed.firstIndex];
+    if (!prior || !samePrompt(prior, message) || state.unconfirmedSends.some(send => send.message === message)) return null;
+    last = message;
+  }
+  if (!last || index !== reviewed.firstIndex + reviewed.messages.length) return null;
+  return { index: index - 1, startedAt: last.metadata?.startedAt, messageId: last.metadata?.messageId,
+    fingerprint: last.unwindFingerprint };
+}
+
 export type EditConfirmResult =
-  | { action: "edit_sent"; text: string; userMessageIndex: number; expectedStartedAt?: number; targetFingerprint?: string }
+  | { action: "edit_sent"; text: string; userMessageIndex: number; expectedStartedAt?: number; targetFingerprint?: string; expectedLastUser: ReviewedTail }
   | { action: "edit_queued"; text: string; queuedMessage: NonNullable<EditMessageItem["queuedMessage"]> }
   | { action: "edit_waiting" }
   | { action: "stale_queue" }
@@ -249,6 +278,7 @@ export function confirmEditMessage(state: RenderState): EditConfirmResult {
   // A peer prompt can take the slot of an optimistic send while Ctrl+W
   // stays open. Never cut at that slot on the strength of its clock alone.
   let target: UserMessage | undefined;
+  let expectedLastUser: ReviewedTail | null = null;
   if (item.keptDraft) {
     if (!item.message || state.keptDrafts.get(item.message) !== state.convId || !state.keptDrafts.delete(item.message)) return { action: "stale_message" };
     target = item.message;
@@ -257,12 +287,12 @@ export function confirmEditMessage(state: RenderState): EditConfirmResult {
     if (!item.sourceMessage || !recallWaitingMessage(state, item.sourceMessage)) return { action: "stale_message" };
     target = item.sourceMessage;
   } else if (!item.isQueued) {
-    const row = state.messages[userRowIndex(state, item.userMessageIndex)];
+    const at = userRowIndex(state, item.userMessageIndex);
+    const row = state.messages[at];
     if (row?.role !== "user" || !item.sourceMessage || isClientOnlyHistoryRow(state, item.sourceMessage)
-        || !samePrompt(item.sourceMessage, row)
-        || row.contextCheckpoint?.editable === false || state.unconfirmedSends.some(send => send.message === row)) {
-      return { action: "stale_message" };
-    }
+        || row.contextCheckpoint?.editable === false) return { action: "stale_message" };
+    expectedLastUser = reviewedTail(state, em, at, item.userMessageIndex);
+    if (!expectedLastUser) return { action: "stale_message" };
     target = row;
   }
 
@@ -300,6 +330,7 @@ export function confirmEditMessage(state: RenderState): EditConfirmResult {
     action: "edit_sent",
     text: item.text,
     userMessageIndex: item.userMessageIndex,
+    expectedLastUser: expectedLastUser!,
     ...(typeof expectedStartedAt === "number" ? { expectedStartedAt } : {}),
     ...(targetFingerprint ? { targetFingerprint } : {}),
   };

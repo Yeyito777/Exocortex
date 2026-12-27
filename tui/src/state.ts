@@ -137,6 +137,8 @@ export interface EditMessageItem {
 
 export interface EditMessageState {
   items: EditMessageItem[];
+  /** Includes compact prompts that cannot themselves be chosen for editing. */
+  reviewedPrompts?: { firstIndex: number; messages: UserMessage[] };
   selection: number;        // index into items[]
   scrollOffset: number;     // for scrolling long lists
 }

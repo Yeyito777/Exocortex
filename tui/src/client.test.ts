@@ -533,7 +533,8 @@ describe("DaemonClient commands", () => {
     internal.socket = { write: (value: string) => { writes.push(value); } };
     internal._connected = true;
 
-    const reqId = client.unwindConversation("conv-1", 1, 123);
+    const expectedLastUser = { index: 3, startedAt: 456, messageId: "seen", fingerprint: "row" };
+    const reqId = client.unwindConversation("conv-1", 1, 123, "target", expectedLastUser);
     const original = JSON.parse(writes[0]) as Extract<Command, { type: "unwind_conversation" }>;
     expect(internal.unresolvedUnwindCommands.size).toBe(1);
 
@@ -543,7 +544,7 @@ describe("DaemonClient commands", () => {
     expect(replayed[0]).toMatchObject({
       type: "unwind_conversation",
       reqId,
-      operationId: original.operationId,
+      operationId: original.operationId, expectedLastUser,
     });
 
     internal.onData(Buffer.from(`${JSON.stringify({
