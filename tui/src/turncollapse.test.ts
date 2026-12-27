@@ -1023,6 +1023,19 @@ describe("search reaches folded work by switching to Ctrl+I", () => {
     expect(cursorLine(state)).toContain(direction === "forward" ? "needle-after" : "needle-before");
   });
 
+  test.each([
+    { message: assistant(call("only", "hidden-only")), query: "hidden-only" },
+    { message: notice("✗ Daemon restarted"), query: "Daemon restarted" },
+  ])("a prompt search can reach $query when the whole loaded page is folded away", ({ message, query }) => {
+    const state = searchable([message]);
+    state.layout.messageAreaHeight = 12;
+    state.chatFocus = "prompt";
+    expect(state.historyLines).toHaveLength(0);
+    search(state, query);
+    expect(state.showTurnWork).toBe(true);
+    expect(cursorLine(state)).toContain(query);
+  });
+
   test("a folded notification or notice is found the same way", () => {
     const state = searchable([user("go"), assistant([...call("a", "ls")]), notice("✗ Daemon restarted"), assistant([{ type: "text", text: "Back." }])]);
     search(state, "Daemon restarted");

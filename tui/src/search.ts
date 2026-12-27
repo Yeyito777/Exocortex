@@ -85,23 +85,25 @@ function findNextMatch(
 
 /**
  * Folded, the nearest match in `direction` may be in work the view hides (a
- * turn's tool calls, a notification): then switch to the Ctrl+O view, as if
- * Ctrl+O were pressed (it stays on), so the search lands on it. Returns
+ * turn's tool calls, a notification): then switch to the Ctrl+I view, as if
+ * Ctrl+I were pressed (it stays on), so the search lands on it. Returns
  * whether it switched.
  */
-function showFoldedMatch(state: RenderState, query: string, cursor: { row: number; col: number }, direction: SearchDirection): boolean {
+function showFoldedMatch(
+  state: RenderState, query: string, cursor: { row: number; col: number }, direction: SearchDirection, shownMatches: number,
+): boolean {
   if (state.chatFocus === "btw" || state.showTurnWork || state.showToolOutput) return false;
   const folded = { lines: state.historyLines, lineAnchors: state.historyLineAnchors };
-  if (folded.lines.length === 0) return false;
   const full = historyWithTurnWork(state);
   const fullIndex = indexOf(full.lines);
-  // Every match already in view: nothing is folded away.
-  const shownMatches = findAllCaseInsensitiveMatchStarts(indexOf(folded.lines).buffer, query).length;
-  if (findAllCaseInsensitiveMatchStarts(fullIndex.buffer, query).length <= shownMatches) return false;
-  const from = mapHistoryRow(folded, full, Math.max(0, Math.min(cursor.row, folded.lines.length - 1))).row;
-  const match = findNextMatch(fullIndex.buffer, query, rowColToPos(fullIndex, from, cursor.col), direction);
-  if (match == null) return false;
-  if (mapHistoryRow(full, folded, posToRowCol(fullIndex, match).row).exact) return false;
+  const matches = findAllCaseInsensitiveMatchStarts(fullIndex.buffer, query);
+  if (matches.length <= shownMatches) return false;
+  // A page of just tools or notices has no visible row to map from.
+  if (folded.lines.length) {
+    const from = mapHistoryRow(folded, full, Math.max(0, Math.min(cursor.row, folded.lines.length - 1))).row;
+    const match = findNextSortedMatch(matches, rowColToPos(fullIndex, from, cursor.col), direction);
+    if (match == null || mapHistoryRow(full, folded, posToRowCol(fullIndex, match).row).exact) return false;
+  }
   preserveViewportAcrossViewChange(state, () => {
     state.showTurnWork = true;
   });
@@ -251,7 +253,7 @@ export function jumpToSearchMatch(state: RenderState, direction: SearchDirection
 
   if (state.chatFocus !== "btw") completeHistoryForNavigation(state);
   let index = buildSearchIndex(state);
-  if (!index.buffer.length) return false;
+  let matches = findAllCaseInsensitiveMatchStarts(index.buffer, search.query);
 
   const startPos = () => {
     if (fromPrompt) return Math.max(0, index.buffer.length - 1);
@@ -260,9 +262,11 @@ export function jumpToSearchMatch(state: RenderState, direction: SearchDirection
     return rowColToPos(index, cursor.row, cursor.col);
   };
   const cursor = posToRowCol(index, startPos());
-  if (showFoldedMatch(state, search.query, cursor, direction)) index = buildSearchIndex(state);
-  const fromPos = startPos();
-  const matchPos = findNextMatch(index.buffer, search.query, fromPos, direction);
+  if (showFoldedMatch(state, search.query, cursor, direction, matches.length)) {
+    index = buildSearchIndex(state);
+    matches = findAllCaseInsensitiveMatchStarts(index.buffer, search.query);
+  }
+  const matchPos = findNextSortedMatch(matches, startPos(), direction);
   if (matchPos == null) return false;
 
   search.highlightsVisible = true;
