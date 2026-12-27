@@ -1,8 +1,10 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import type { ApiMessage, StoredMessage } from "./messages";
+import { createModelVisibleSystemNotice } from "./messages";
 import {
   annotateApiMessagesContextTokens,
   contextMessageCharBreakdown,
+  contextMessageChars,
   contextMessageSignature,
   copyContextTokenAttributionsToStoredHistory,
   emptyContextTokenBreakdown,
@@ -15,6 +17,24 @@ describe("context token attribution", () => {
     const empty = emptyContextTokenBreakdown();
     for (const key of Object.keys(empty)) {
       expect(sumContextTokenBreakdown({ ...empty, [key]: 1 })).toBe(1);
+    }
+  });
+
+  test("replay budget matches attribution for plain messages, notices and tool outputs", () => {
+    const messages: StoredMessage[] = [
+      { role: "user", content: "🎨", metadata: null },
+      { role: "assistant", content: "reply", metadata: null },
+      { role: "system", content: "private", metadata: null },
+      createModelVisibleSystemNotice("notice", "gpt-5.5", "test", 123),
+      { role: "user", content: [{ type: "text", text: "🕰" }], metadata: null },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "id", content: "output" }], metadata: null },
+      { role: "user", content: [{ type: "text", text: "a" }, { type: "text", text: "b" }], metadata: null },
+    ];
+    for (const message of messages) {
+      for (const providerData of [undefined, { openai: { compactionItems: [{ encryptedContent: "opaque" }] } }]) {
+        const candidate = { ...message, providerData };
+        expect(contextMessageChars(candidate, "openai")).toBe(sumContextTokenBreakdown(contextMessageCharBreakdown(candidate, "openai")));
+      }
     }
   });
 

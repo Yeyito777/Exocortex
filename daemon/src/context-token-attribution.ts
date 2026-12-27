@@ -278,6 +278,17 @@ export function contextMessageChars(
   msg: Pick<StoredMessage, "role" | "content" | "metadata" | "providerData">,
   provider?: ProviderId,
 ): number {
+  // A replay budget only needs the total. Plain messages and single text
+  // outputs have one category, even when attributed to a system notice.
+  if (!msg.providerData) {
+    const content = msg.content;
+    if (typeof content === "string") return msg.role === "user" || msg.role === "assistant" ? content.length : 0;
+    if (Array.isArray(content) && content.length === 1) {
+      const block = content[0];
+      if (block?.type === "text" && typeof block.text === "string") return block.text.length;
+      if (block?.type === "tool_result" && typeof block.content === "string") return block.content.length;
+    }
+  }
   return sumContextTokenBreakdown(contextMessageCharBreakdown(msg, provider));
 }
 
