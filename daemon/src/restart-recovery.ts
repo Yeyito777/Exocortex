@@ -1,4 +1,5 @@
 import { log } from "./log";
+import { journalReplayHandoffs } from "./streaming";
 import { flushDiskSync } from "./disk-queue";
 import { getDaemonShutdownMode } from "./daemon-lifecycle";
 import type { AbortCommand } from "./protocol";
@@ -492,13 +493,13 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
     })) broadcastConversationUpdated(server, record.parentConvId);
   }
 
-  // Consume the captured work before starting it, so a crashing replay
-  // cannot loop. Leave only the turns we could not safely identify. A
-  // restart during a cold handoff records that turn anew (trackReplay).
+  // Keep only unresolved checks in this file. The reserved replays below
+  // go into the live journal until they start or lose admission.
   writeInterruptedTurns(deferred);
   unconsumedRecovery = deferred.size > 0;
 
   const scheduled: string[] = [];
+  const replays: string[] = [];
   for (const convId of convIds) {
     if (!convStore.hasConversation(convId)) {
       log("warn", `restart-recovery: interrupted conversation ${convId} no longer exists; skipping`);
@@ -545,6 +546,7 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
     if (pendingNotification) {
       const taskAlreadyStarted = checked.get(pendingNotification.id)?.started ?? alsoReplay.includes(convId);
       log("info", `restart-recovery: ${taskAlreadyStarted ? "replaying" : "restoring"} interrupted subagent ${convId} for parent ${pendingNotification.parentConvId}`);
+      if (taskAlreadyStarted) replays.push(convId);
       const turn = taskAlreadyStarted
         ? orchestrateReplayConversation(
             server,
@@ -601,6 +603,7 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
     // Starting with a fresh goal continuation here would instead skip the interrupted
     // worker turn entirely.
     log("info", `restart-recovery: replaying interrupted conversation ${convId}`);
+    replays.push(convId);
     void trackReplay(convId, orchestrateReplayConversation(
       server,
       null,
@@ -621,6 +624,7 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
     });
   }
 
+  journalReplayHandoffs(replays);
   if (scheduled.length > 0) {
     log("info", `restart-recovery: scheduled ${scheduled.length} interrupted conversation replay(s): ${scheduled.join(", ")}`);
   }

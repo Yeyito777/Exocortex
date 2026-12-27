@@ -273,6 +273,33 @@ test.each(["readFileSync", "unlinkSync"] as const)("Stop released by the startup
   }
 });
 
+test("a crash while replay is loading preserves the original turn but not cancelled or new admissions", async () => {
+  const cold = crypto.randomUUID(), stopped = crypto.randomUUID(), fresh = crypto.randomUUID(), active = crypto.randomUUID();
+  const server = { broadcast() {}, sendToSubscribers() {} } as never;
+  const replay = spyOn(orchestrator, "orchestrateReplayConversation");
+  try {
+    for (const id of [cold, stopped, fresh, active]) convStore.create(id, "openai", "gpt-5.5");
+    writeInterruptedTurns(new Map([[cold, { turnId: "accepted" }], [stopped, { turnId: "cancelled" }]]));
+    setRestartRecoverableJobsListener(journalLiveTurns);
+    expect(recoverInterruptedStreams(server)).toEqual([cold, stopped]);
+    // Both replays are still awaiting getAsync. Stop one, reserve a new
+    // send, and let another chat replace the live journal with its own start.
+    convStore.clearStreamHandoff(stopped);
+    convStore.tryBeginStreamHandoff(fresh);
+    convStore.setActiveJob(active, new AbortController(), 1000);
+    expect(takeLiveTurnsLeftByUncleanExit().sort()).toEqual([cold, active].sort());
+    expect(readInterruptedTurns().get(cold)?.turnId).toBe("accepted");
+  } finally {
+    setRestartRecoverableJobsListener(null);
+    convStore.clearActiveJob(active);
+    for (const id of [cold, stopped, fresh]) convStore.clearStreamHandoff(id);
+    await Promise.all(replay.mock.results.map(result => result.value));
+    replay.mockRestore();
+    clearInterruptedStreamIds();
+    for (const id of [cold, stopped, fresh, active]) convStore.remove(id);
+  }
+});
+
 test("Stop in cold replay closes only the matching adopted turn, before it binds", async () => {
   const id = crypto.randomUUID();
   const server = { broadcast() {}, sendToSubscribers() {}, sendTo() {} } as never;

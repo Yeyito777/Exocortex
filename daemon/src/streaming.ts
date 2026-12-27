@@ -23,7 +23,7 @@ const streamHandoffs = new Map<string, { token: symbol; turnId: string; startedA
 const streamTurnIds = new Map<string, string>();
 /** Conversations whose current turn chain took in a message the owner wrote themselves. */
 const ownerTurnChains = new Set<string>();
-/** Whether an active job represents a model turn that should replay after restart. */
+/** Active model turns, including the cold handoffs of previously interrupted turns. */
 const restartRecoverableJobs = new Set<string>();
 const chunkCounters = new Map<string, number>();
 /** Current in-flight assistant blocks for late-joining clients. */
@@ -177,6 +177,7 @@ export function tryBeginStreamHandoff(convId: string, startedAt?: number, replay
 export function clearStreamHandoff(convId: string): void {
   const wasBusy = streamHandoffs.delete(convId);
   if (!isStreaming(convId)) endTurnChain(convId);
+  if (wasBusy && !activeJobs.has(convId)) cancelRestartRecovery(convId);
   if (wasBusy) runStateListener?.(convId);
   notifyIfIdle(convId, wasBusy);
 }
@@ -200,6 +201,14 @@ let restartRecoverableJobsListener: ((convIds: string[]) => void) | null = null;
 /** Told whenever the set of replayable running turns changes (the live-turns journal). */
 export function setRestartRecoverableJobsListener(listener: ((convIds: string[]) => void) | null): void {
   restartRecoverableJobsListener = listener;
+}
+
+/** A second crash can interrupt startup while the transcript is loading.
+ * Include only reserved replays, never a fresh send still in preflight. */
+export function journalReplayHandoffs(ids: readonly string[]): void {
+  const prior = restartRecoverableJobs.size;
+  for (const id of ids) if (streamHandoffs.has(id)) restartRecoverableJobs.add(id);
+  noteRestartRecoverableJobs(restartRecoverableJobs.size !== prior);
 }
 
 export function refreshRestartRecoverableJobs(): void {
