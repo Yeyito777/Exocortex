@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { confirmEditMessage, openEditMessageModal } from "./editmessage";
 import { beginConversationLoad } from "./events/conversations";
 import type { DaemonActions } from "./events/types";
 import { createMessageMetadata, type UserMessage } from "./messages";
@@ -90,4 +91,43 @@ test("a waiting photo survives a text-only model until images are supported", ()
   expect(isPendingAuthEcho(state, photo)).toBe(true);
   state.providerRegistry[0].models[0].supportsImages = true;
   expect(takePendingAuthSend(state, false)?.echo).toBe(photo);
+});
+
+test("Ctrl-W recalls a waiting message without unwinding or sending it later", () => {
+  const state = createInitialState();
+  state.convId = "chat";
+  const echo = wait(state, "for later");
+  echo.images = [{ mediaType: "image/png", base64: "QQ==", sizeBytes: 1 }];
+  const quote = { id: "first", author: "agent" as const, at: 1, excerpt: "question" };
+  echo.metadata!.replyTo = quote;
+  openEditMessageModal(state);
+  expect(confirmEditMessage(state).action).toBe("edit_waiting");
+  expect(state.inputBuffer).toBe("for later");
+  expect(state.pendingImages).toEqual(echo.images);
+  expect(state.replyTarget?.quote).toEqual(quote);
+  expect(state.messages).not.toContain(echo);
+  state.authByProvider[state.provider] = true;
+  expect(takePendingAuthSend(state, false)).toBeNull();
+});
+
+test("sign-in while Ctrl-W is open invalidates the waiting message selection", () => {
+  const state = createInitialState();
+  state.convId = "chat";
+  state.inputBuffer = "new";
+  wait(state, "for later");
+  openEditMessageModal(state);
+  state.authByProvider[state.provider] = true;
+  takePendingAuthSend(state, false);
+  expect(confirmEditMessage(state).action).toBe("stale_message");
+  expect(state.inputBuffer).toBe("new");
+});
+
+test("a local sign-in wait does not add to stored rewind indices", () => {
+  const state = createInitialState();
+  state.convId = "chat";
+  state.historyStartUserIndex = 8;
+  wait(state, "for later");
+  state.messages.push({ role: "user", text: "from a peer", metadata: createMessageMetadata(43, state.model) });
+  openEditMessageModal(state);
+  expect(confirmEditMessage(state)).toMatchObject({ action: "edit_sent", userMessageIndex: 8 });
 });

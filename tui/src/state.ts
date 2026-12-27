@@ -122,6 +122,7 @@ export interface EditMessageItem {
   userMessageIndex: number;
   text: string;
   isQueued: boolean;
+  waitingForSignIn?: true;
   images?: ImageAttachment[];
   /** Original local message object, when this item represents a rendered user message. */
   message?: UserMessage;

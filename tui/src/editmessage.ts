@@ -9,6 +9,7 @@
  * For queued messages: simply unqueued and placed in the prompt.
  */
 
+import { isPendingAuthEcho, recallWaitingMessage } from "./pendingauth";
 import { waitingQuote } from "./chatreply";
 import type { KeyEvent } from "./input";
 import type { UserMessage } from "./messages";
@@ -46,7 +47,8 @@ export function openEditMessageModal(state: RenderState): void {
   for (const msg of state.messages) {
     if (msg.role === "user") {
       const absoluteUserIdx = userIdx;
-      userIdx += 1;
+      const waiting = isPendingAuthEcho(state, msg);
+      if (!waiting) userIdx += 1;
       // Native/plaintext compaction is irreversible. The daemon exposes only
       // post-checkpoint user messages as rewindable and enforces the same rule.
       if (msg.contextCheckpoint?.editable === false) {
@@ -58,12 +60,13 @@ export function openEditMessageModal(state: RenderState): void {
       if (msg.images?.some((image) => image.base64.length === 0)) {
         continue;
       }
-      const itemMessage = isSameSubmittedVoiceMessage(msg) ? submittedVoiceMessage! : msg;
+      const itemMessage = !waiting && isSameSubmittedVoiceMessage(msg) ? submittedVoiceMessage! : msg;
       if (includedMessages.has(itemMessage)) {
         continue;
       }
       items.push({
-        userMessageIndex: absoluteUserIdx,
+        userMessageIndex: waiting ? EDIT_INDEX_QUEUED : absoluteUserIdx,
+        ...(waiting ? { waitingForSignIn: true as const } : {}),
         text: itemMessage.text,
         isQueued: false,
         images: itemMessage.images,
@@ -190,7 +193,7 @@ export function editMessageItemIndexAtMouse(
 
 function userRowIndex(state: RenderState, userMessageIndex: number): number {
   let userIndex = state.historyStartUserIndex;
-  return state.messages.findIndex(message => message.role === "user" && userIndex++ === userMessageIndex);
+  return state.messages.findIndex(message => message.role === "user" && !isPendingAuthEcho(state, message) && userIndex++ === userMessageIndex);
 }
 
 /** A refresh can replace a row without changing the selected prompt. */
@@ -207,6 +210,7 @@ function samePrompt(original: UserMessage, current: UserMessage): boolean {
 export type EditConfirmResult =
   | { action: "edit_sent"; text: string; userMessageIndex: number; expectedStartedAt?: number; targetFingerprint?: string }
   | { action: "edit_queued"; text: string; queuedMessage: NonNullable<EditMessageItem["queuedMessage"]> }
+  | { action: "edit_waiting" }
   | { action: "stale_queue" }
   | { action: "stale_message" }
   | { action: "cancel" };
@@ -242,7 +246,10 @@ export function confirmEditMessage(state: RenderState): EditConfirmResult {
   // A peer prompt can take the slot of an optimistic send while Ctrl+W
   // stays open. Never cut at that slot on the strength of its clock alone.
   let target: UserMessage | undefined;
-  if (!item.isQueued) {
+  if (item.waitingForSignIn) {
+    if (!item.sourceMessage || !recallWaitingMessage(state, item.sourceMessage)) return { action: "stale_message" };
+    target = item.sourceMessage;
+  } else if (!item.isQueued) {
     const row = state.messages[userRowIndex(state, item.userMessageIndex)];
     if (row?.role !== "user" || !item.sourceMessage || !samePrompt(item.sourceMessage, row)
         || row.contextCheckpoint?.editable === false || state.unconfirmedSends.some(send => send.message === row)) {
@@ -272,6 +279,8 @@ export function confirmEditMessage(state: RenderState): EditConfirmResult {
   if (queued) {
     return { action: "edit_queued", text, queuedMessage: queued };
   }
+
+  if (item.waitingForSignIn) return { action: "edit_waiting" };
 
   if (target?.contextCheckpoint) {
     state.contextTokens = target.contextCheckpoint.contextTokens;
@@ -329,17 +338,7 @@ export function applyConversationUnwound(
   if (state.convId !== event.convId) return;
   if (event.status === "already_applied") return;
 
-  let visibleUserIndex = state.historyStartUserIndex;
-  let spliceAt = -1;
-  for (let i = 0; i < state.messages.length; i++) {
-    if (state.messages[i]?.role !== "user") continue;
-    if (visibleUserIndex === event.userMessageIndex) {
-      spliceAt = i;
-      break;
-    }
-    visibleUserIndex += 1;
-  }
-
+  const spliceAt = userRowIndex(state, event.userMessageIndex);
   if (spliceAt >= 0) {
     state.messages.splice(spliceAt);
   } else if (event.userMessageIndex < state.historyStartUserIndex

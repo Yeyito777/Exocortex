@@ -59,6 +59,18 @@ export function waitForSignIn(state: RenderState, echo: UserMessage): void {
   if (!state.messages.includes(echo)) state.messages.push(echo);
 }
 
+/** The message has not reached the daemon. Only its own pending bubble can recall it. */
+export function recallWaitingMessage(state: RenderState, echo: UserMessage): boolean {
+  const at = state.pendingAuthQueue.findIndex(entry => entry.echo === echo && here(state, entry));
+  const row = state.messages.indexOf(echo);
+  if (at < 0 || row < 0) return false;
+  state.pendingAuthQueue.splice(at, 1);
+  state.messages.splice(row, 1);
+  dropLoginRequiredNotices(state);
+  if (state.pendingAuthQueue.some(entry => here(state, entry))) showLoginRequired(state);
+  return true;
+}
+
 /** Once a blank chat is created, its other waiting messages belong there. */
 export function bindWaitingDraft(state: RenderState, convId: string, draft?: AuthQueuedMessage["draft"]): void {
   for (const entry of state.pendingAuthQueue) {
