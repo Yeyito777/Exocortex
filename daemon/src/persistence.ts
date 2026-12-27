@@ -179,6 +179,11 @@ export function updateConversationPresentation(id: string, fields: { title?: str
   return store().updateConversationPresentation(id, fields);
 }
 
+/** Only SQLite can leave an archived prefix out of the loaded transcript. */
+export function latestArchivedToolBlock(id: string, before: number, toolId: string, name: string) {
+  return store().latestArchivedToolBlock(id, before, toolId, name);
+}
+
 export function hasToolBlock(id: string, type: "tool_use" | "tool_result", toolId: string, name?: string): boolean {
   if (backend === "sqlite") return store().hasToolBlock(id, type, toolId, name);
   return jsonPersistence.load(id)?.messages.some(message => Array.isArray(message.content)

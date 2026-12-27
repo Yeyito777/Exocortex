@@ -20,7 +20,8 @@ import {
   type IntervalRecurrence,
 } from "@exocortex/shared/chrono";
 import * as convStore from "./conversations";
-import { isArchivedMessage } from "./conversation-window";
+import { archiveWindow, isArchivedMessage } from "./conversation-window";
+import { latestArchivedToolBlock } from "./persistence";
 import {
   conversationTaskIdInUse, onBackgroundTaskEnded, recentBackgroundTaskCompletions, setChronoTaskActive,
   type CompletedConversationTask,
@@ -713,6 +714,9 @@ function latestChronoBlock(sleep: DeferredChronoSleep): "tool_use" | "tool_resul
       if (block.type === "tool_result" && block.tool_use_id === sleep.toolCallId) return block.type;
     }
   }
+  // A manual compaction can put the still-pending call just behind the checkpoint.
+  const before = archiveWindow(messages)?.prefixSequence;
+  if (before) return latestArchivedToolBlock(sleep.conversationId, before, sleep.toolCallId, "chrono");
 }
 
 function conversationHasSleepToolResult(sleep: DeferredChronoSleep, latest = latestChronoBlock(sleep)): boolean {

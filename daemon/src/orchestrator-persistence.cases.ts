@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { appendMessages, backgroundActiveTool, clearActiveToolBackgrounder, clearGoal, clearHistoryUnwindPending, clearStreamHandoff, create, get, getActiveJob, getQueuedMessages, getSummary, isStreaming, isUnread, pin, pushQueuedMessage, remove, requestHistoryUnwind, setActiveToolBackgrounder, setGoal, setSubagentPolicy, steerActiveTurn, updateGoalStatus, updateQueuedMessage, removeQueuedMessageById } from "./conversations";
+import { conversationCacheInternalsForTest, flushAll, getAsync, getCached, saved } from "./conversations";
+import { archiveWindow } from "./conversation-window";
 import * as loader from "./conversation-loader";
-import { load as loadPersisted } from "./persistence";
+import { isSqliteConversationStore, latestArchivedToolBlock, load as loadPersisted } from "./persistence";
 import { withoutChatId } from "./chat-id-test-helpers";
 import { orchestrateCompactConversation, orchestrateGoalCycle, orchestrateReplayConversation, orchestrateSendMessage, type OrchestrationCallbacks } from "./orchestrator";
 import { streamMessage } from "./api";
-import { chronoInternalsForTest, configureChronoService, listDeferredChronoSleeps, startChronoService, stopChronoService } from "./chrono-service";
+import { chronoInternalsForTest, configureChronoService, interruptDeferredChronoSleep, listDeferredChronoSleeps, startChronoService, stopChronoService } from "./chrono-service";
 import { beginDaemonShutdown, resetDaemonShutdownModeForTest } from "./daemon-lifecycle";
 import { createHandler } from "./handler";
 import { USER_MESSAGE_AUTOMATION_KINDS, createStoredUserMessage } from "./messages";
@@ -2082,6 +2084,42 @@ describe("DB-first orchestrator persistence", () => {
     expect(streamCalls).toBe(1);
     expect(listDeferredChronoSleeps(convId)).toEqual([deferred!]);
     expect(loadPersisted(convId)?.goal).toMatchObject({ status: "active", turns: 1 });
+  });
+
+  test("a compacted sleep cannot be answered by the previous result with the same provider id", async () => {
+    const convId = id("sparse-reused-chrono-id");
+    create(convId, "openai", "gpt-5.6-sol");
+    const s = server() as never;
+    const sleeper = callbacks((async () => ({
+      text: "", thinking: "", stopReason: "tool_use", blocks: [], inputTokens: 10, outputTokens: 2,
+      toolCalls: [{ id: "call_0", name: "chrono", input: { action: "sleep", duration: "10m" } }],
+    })) as typeof streamMessage);
+    const finish = callbacks((async () => ({
+      text: "done", thinking: "", stopReason: "stop", blocks: [{ type: "text", text: "done" }],
+      toolCalls: [], inputTokens: 2, outputTokens: 1,
+    })) as typeof streamMessage);
+    for (const text of ["first", "second"]) {
+      expect(await orchestrateSendMessage(s, null, undefined, convId, text, Date.now(), sleeper)).toMatchObject({ suspended: true });
+    }
+    expect((await orchestrateCompactConversation(s, {} as never, undefined, convId, Date.now(), finish)).ok).toBe(true);
+    flushAll();
+    await saved(convId);
+    conversationCacheInternalsForTest.evictClean();
+    expect(getCached(convId)).toBeUndefined();
+    const reloaded = (await getAsync(convId))!;
+    if (isSqliteConversationStore()) {
+      const floor = archiveWindow(reloaded.messages)!.prefixSequence;
+      expect(latestArchivedToolBlock(convId, floor, "call_0", "chrono")).toBe("tool_use");
+      expect(latestArchivedToolBlock(convId, floor - 1, "call_0", "chrono")).toBe("tool_result");
+      expect(latestArchivedToolBlock(convId, floor, "call", "chrono")).toBeUndefined();
+      expect(latestArchivedToolBlock("other", floor, "call_0", "chrono")).toBeUndefined();
+    }
+    const before = reloaded.messages.length;
+    const wake = interruptDeferredChronoSleep(convId);
+    expect(wake).not.toBeNull();
+    expect(reloaded.messages.at(-1)?.content).toMatchObject([{ type: "tool_result", tool_use_id: "call_0" }]);
+    expect(interruptDeferredChronoSleep(convId)?.id).toBe(wake!.id);
+    expect(reloaded.messages).toHaveLength(before + 1);
   });
 
   test.each(["manual sleep", "queued sleep", "manual wait", "queued wait", "withdrawn", "refused cleanup", "cancelled", "compact", "automatic", "stale review"])(

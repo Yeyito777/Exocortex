@@ -2536,6 +2536,25 @@ export class SqliteConversationStore implements ConversationRepository {
     return generation;
   }
 
+  /** Search back from the archived boundary, stopping at the first exact call or result. */
+  latestArchivedToolBlock(id: string, before: number, toolId: string, name: string): "tool_use" | "tool_result" | undefined {
+    return this.db.query<{ kind: "tool_use" | "tool_result" }, [string, number, string, string, string, string]>(`
+      SELECT CASE m.role WHEN 'assistant' THEN 'tool_use' ELSE 'tool_result' END AS kind
+      FROM messages AS m
+      WHERE m.conversation_id=? AND m.sequence<? AND (
+        (m.role='user' AND EXISTS (
+          SELECT 1 FROM tool_outputs AS o WHERE o.conversation_id=m.conversation_id
+            AND o.message_sequence=m.sequence AND o.tool_call_id=?
+        )) OR (m.role='assistant' AND instr(m.content_json, ?)>0 AND EXISTS (
+          SELECT 1 FROM json_each(CASE WHEN json_type(m.content_json)='array' THEN m.content_json ELSE '[]' END) AS b
+          WHERE json_extract(b.value, '$.type')='tool_use' AND json_extract(b.value, '$.id')=?
+            AND json_extract(b.value, '$.name')=?
+        ))
+      )
+      ORDER BY m.sequence DESC LIMIT 1
+    `).get(id, before, toolId, JSON.stringify(toolId), toolId, name)?.kind;
+  }
+
   hasToolBlock(id: string, type: "tool_use" | "tool_result", toolId: string, name?: string): boolean {
     if (type === "tool_result") return this.db.query(
       "SELECT 1 FROM tool_outputs WHERE conversation_id=? AND tool_call_id=? LIMIT 1",
