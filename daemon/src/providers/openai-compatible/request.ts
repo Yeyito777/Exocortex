@@ -121,32 +121,31 @@ function appendUserParts(
   if (text.trim()) out.push({ role: "user", content: text });
 }
 
-function assistantTextFromBlocks(blocks: ApiContentBlock[]): string {
-  return blocks
-    .filter((block): block is Extract<ApiContentBlock, { type: "text" }> => block.type === "text")
-    .map((block) => block.text)
-    .join("\n");
-}
-
-function assistantReasoningFromBlocks(blocks: ApiContentBlock[]): string {
-  return blocks
-    .filter((block): block is Extract<ApiContentBlock, { type: "thinking" }> => block.type === "thinking")
-    .map((block) => block.thinking)
-    .filter(Boolean)
-    .join("\n");
-}
-
-function assistantToolCallsFromBlocks(blocks: ApiContentBlock[]): OpenAICompatibleToolCall[] {
-  return blocks
-    .filter((block): block is Extract<ApiContentBlock, { type: "tool_use" }> => block.type === "tool_use")
-    .map((block) => ({
-      id: block.id,
-      type: "function" as const,
-      function: {
-        name: block.name,
-        arguments: JSON.stringify(block.input),
-      },
-    }));
+function assistantFromBlocks(blocks: ApiContentBlock[]): OpenAICompatibleMessage {
+  const text: string[] = [];
+  const thinking: string[] = [];
+  const calls: Extract<ApiContentBlock, { type: "tool_use" }>[] = [];
+  for (const block of blocks) {
+    if (block.type === "text") text.push(block.text);
+    else if (block.type === "thinking" && block.thinking) thinking.push(block.thinking);
+    else if (block.type === "tool_use") calls.push(block);
+  }
+  const content = text.join("\n");
+  const reasoning = thinking.join("\n");
+  const toolCalls = calls.map((block): OpenAICompatibleToolCall => ({
+    id: block.id,
+    type: "function",
+    function: { name: block.name, arguments: JSON.stringify(block.input) },
+  }));
+  return {
+    role: "assistant",
+    content,
+    // Reasoning models with interleaved tool use need this field replayed.
+    // Some providers require the field even when a terse tool-call round
+    // emitted no reasoning, so retain an explicit empty value in that case.
+    ...(reasoning || toolCalls.length > 0 ? { reasoning_content: reasoning } : {}),
+    ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+  };
 }
 
 export function buildOpenAICompatibleMessages(
@@ -166,55 +165,40 @@ export function buildOpenAICompatibleMessages(
         continue;
       }
 
-      const toolResults = message.content.filter((block) => block.type === "tool_result");
-      if (toolResults.length > 0) {
-        for (const result of toolResults) {
-          out.push({
-            role: "tool",
-            tool_call_id: result.tool_use_id,
-            content: extractToolResultText(result.content),
-          });
-          if (profile.supportsImages) {
-            const images = extractToolResultImages(result.content);
-            if (images.length > 0) {
-              out.push({
-                role: "user",
-                content: [
-                  { type: "text", text: `Image output for tool call ${result.tool_use_id}.` },
-                  ...images.map((image): OpenAICompatibleUserPart => ({
-                    type: "image_url",
-                    image_url: { url: encodeImage(image.mediaType, image.base64) },
-                  })),
-                ],
-              });
-            }
+      // Emit all tool responses (and their images) before any user parts.
+      for (const result of message.content) {
+        if (result.type !== "tool_result") continue;
+        out.push({
+          role: "tool",
+          tool_call_id: result.tool_use_id,
+          content: extractToolResultText(result.content),
+        });
+        if (profile.supportsImages) {
+          const images = extractToolResultImages(result.content);
+          if (images.length > 0) {
+            out.push({
+              role: "user",
+              content: [
+                { type: "text", text: `Image output for tool call ${result.tool_use_id}.` },
+                ...images.map((image): OpenAICompatibleUserPart => ({
+                  type: "image_url",
+                  image_url: { url: encodeImage(image.mediaType, image.base64) },
+                })),
+              ],
+            });
           }
         }
-        const plainParts = userPartsFromBlocks(message.content.filter((block) => block.type !== "tool_result"), profile);
-        appendUserParts(out, plainParts, profile);
-        continue;
       }
-
       const parts = userPartsFromBlocks(message.content, profile);
       appendUserParts(out, parts, profile);
       continue;
     }
 
-    const blocks = typeof message.content === "string"
-      ? [{ type: "text", text: message.content } as ApiContentBlock]
-      : message.content;
-    const content = assistantTextFromBlocks(blocks);
-    const reasoning = assistantReasoningFromBlocks(blocks);
-    const toolCalls = assistantToolCallsFromBlocks(blocks);
-    out.push({
-      role: "assistant",
-      content,
-      // Reasoning models with interleaved tool use need this field replayed.
-      // Some providers require the field even when a terse tool-call round
-      // emitted no reasoning, so retain an explicit empty value in that case.
-      ...(reasoning || toolCalls.length > 0 ? { reasoning_content: reasoning } : {}),
-      ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
-    });
+    if (typeof message.content === "string") {
+      out.push({ role: "assistant", content: message.content });
+      continue;
+    }
+    out.push(assistantFromBlocks(message.content));
   }
 
   return out;
