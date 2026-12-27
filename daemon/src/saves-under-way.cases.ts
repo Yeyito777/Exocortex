@@ -584,3 +584,19 @@ test("a refused cancellation is not acknowledged on retry just because the promp
   expect([...queued()]).toEqual([]);
   await finish();
 });
+
+test("a move immediately following queue admission waits for the new entry", async () => {
+  const { id, client, queue, finish } = await busy();
+  try {
+    queue("earlier");
+    await client.wait(e => e.reqId === "earlier", "the first entry");
+    queue("later");
+    client.send({ type: "move_queued_message", reqId: "move", queueId: id + ":later", direction: "up" });
+    const move = await client.wait(e => e.reqId === "move", "the move");
+    await client.wait(e => e.reqId === "later", "the second entry");
+    expect(move.type).toBe("ack");
+    expect([...queued()]).toEqual(["later", "earlier"]);
+  } finally {
+    await finish();
+  }
+});

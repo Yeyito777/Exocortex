@@ -4320,6 +4320,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       }
 
       case "move_queued_message": {
+        await queueEntryTaken(cmd.queueId);
         const exists = !!convStore.getQueuedMessageById(cmd.queueId);
         const moved = convStore.moveQueuedMessage(cmd.queueId, cmd.direction);
         if (moved || exists) {

@@ -33,14 +33,20 @@ export class StartupGate {
   private readonly recovery = Promise.withResolvers<void>();
   private readonly release = Promise.withResolvers<void>();
   private readonly waiting = new Set<string>();
+  private readonly waitingEntries = new Set<string>();
 
   /** What to wait for before running `cmd`; null when it need not wait. */
   hold(client: ConnectedClient, cmd: Command): Promise<void> | null {
     if (this.recovered) return null;
     if (isAppCommand(client, cmd)) return APP_PASSES.has(cmd.type) ? null : this.recovery.promise;
     const convId = "convId" in cmd && typeof cmd.convId === "string" ? cmd.convId : null;
+    // Queue edits, moves and cancellations can name just the entry. Until its
+    // enqueue passes this gate, the handler cannot see it even as arriving.
+    const queueId = "queueId" in cmd && typeof cmd.queueId === "string" ? cmd.queueId.trim() : "";
+    if (queueId && this.waitingEntries.has(queueId)) return this.release.promise;
     if (!WAITS.has(cmd.type) && !(QUEUE_COMMANDS.has(cmd.type) && convId !== null && this.waiting.has(convId))) return null;
     if (convId !== null) this.waiting.add(convId);
+    if (cmd.type === "queue_message" && queueId) this.waitingEntries.add(queueId);
     return this.release.promise;
   }
 
@@ -51,6 +57,8 @@ export class StartupGate {
 
   open(): void {
     this.recovered = true;
+    this.waiting.clear();
+    this.waitingEntries.clear();
     this.recovery.resolve();
     this.release.resolve();
   }

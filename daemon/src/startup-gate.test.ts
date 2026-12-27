@@ -30,3 +30,19 @@ test("a turn the daemon starts itself waits, and then starts at once", async () 
   void gate.start(async () => ++started);
   expect(started).toBe(2);
 });
+
+test("a queue entry waiting behind a startup prompt keeps later edits, moves and cancellation behind it", () => {
+  const gate = new StartupGate();
+  const prompt = gate.hold(terminal, command("send_message", "chat"));
+  const queueId = "startup-entry";
+  expect(prompt).not.toBeNull();
+  expect(gate.hold(terminal, { type: "queue_message", convId: "chat", queueId, text: "later", timing: "message-end" })).toBe(prompt);
+  // The TUI sends the stable queue ID only, without a conversation ID.
+  const cancel = { type: "unqueue_message", queueId } as const;
+  expect(gate.hold(terminal, { type: "update_queued_message", queueId, text: "edited", timing: "next-turn" })).toBe(prompt);
+  expect(gate.hold(terminal, { type: "move_queued_message", queueId, direction: "up" })).toBe(prompt);
+  expect(gate.hold(terminal, cancel)).toBe(prompt);
+  expect(gate.hold(terminal, { ...cancel, queueId: "unrelated" })).toBeNull();
+  gate.open();
+  expect(gate.hold(terminal, cancel)).toBeNull();
+});
