@@ -578,13 +578,18 @@ function blockSource(source: string, prefix: string): string {
 
 export const DISPLAY_PLACEHOLDER = /^(\d+)$/;
 
+/** The openers scanMath can match across paragraphs, even if not yet closed. */
+export function mayContainDisplayMath(text: string): boolean {
+  return text.includes("$$") || text.includes("\\[") || text.includes("\\begin{");
+}
+
 /**
  * Move every display fragment onto its own line so the Markdown wrapper can
  * render it as a block, even when it appears mid-paragraph. `keepInline`
  * vetoes lines (such as table rows) where blocks cannot be placed.
  */
 export function extractDisplayMath(text: string, keepInline: (line: string) => boolean = () => false): ExtractedDisplayMath | null {
-  if (!/[$\\]/.test(text) || /[]/.test(text)) return null;
+  if (!mayContainDisplayMath(text) || /[]/.test(text)) return null;
   const fragments = findMathFragments(text).filter(fragment => {
     if (!fragment.display) return false;
     const lineStart = text.lastIndexOf("\n", fragment.start - 1) + 1;

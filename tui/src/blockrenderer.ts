@@ -23,6 +23,7 @@ import { resolveToolDisplay } from "./toolstyles";
 import { chronoCallLine, formatChronoProgress, type ChronoCallProgress } from "@exocortex/shared/chrono";
 import { CODE_GUTTER } from "./markdown/codeblocks";
 import { formatMarkdownChunks } from "./markdown/formatting";
+import { mayContainDisplayMath } from "./markdown/math";
 import { highlightLine } from "./markdown/highlight";
 import { RehydratedRenderCache } from "./rehydrated-render-cache";
 
@@ -591,8 +592,9 @@ function renderBlock(
         // markdownWordWrap handles code blocks, tables, HRs, inline
         // formatting, and word wrapping — output is fully formatted.
         // Display math is extracted across paragraph boundaries before wrapping.
-        // Keep the full parser for possible delimiters, including unfinished ones.
-        const incremental = stream && !/[$\\]/.test(text) ? stream : undefined;
+        // Only a display opener can tie two paragraphs together. A price,
+        // file path or inline expression still leaves earlier paragraphs final.
+        const incremental = stream && !mayContainDisplayMath(text) ? stream : undefined;
         const previous = incremental?.previous;
         let offset = 0;
         if (incremental && previous?.prefix && text.startsWith(previous.prefix.text)) {

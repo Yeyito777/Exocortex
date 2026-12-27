@@ -73,6 +73,26 @@ describe("rehydrated block render caching", () => {
     update(block.text + "after math");
   });
 
+  test("prices, paths and inline math keep completed streaming paragraphs reusable", () => {
+    const block: Block = { type: "text", text: "" };
+    const update = (text: string) => {
+      block.text = text;
+      const result = paint(block, 50);
+      expect(result).toEqual(renderBlockCached({ ...block }, 50, [], [], false));
+      return result;
+    };
+    const lead = "> [A quote](https://example.com) costs $38.\n\nC:\\work\\test uses $x^2$ and \\(y\\).\n\n";
+    paint(block, 50);
+    const start = update(lead + "further");
+    const next = update(block.text + " text");
+    expect(start.links?.[0]?.length).toBeGreaterThan(0);
+    expect(next.links?.[0]).toBe(start.links?.[0]);
+    for (const [open, close] of [["$$", "$$"], ["\\[", "\\]"], ["\\begin{align}", "\\end{align}"]]) {
+      update(lead + open + "\nx\n\n");
+      update(block.text + "y\n" + close);
+    }
+  });
+
   test("reuses presentation after JSON reload without reusing mutable blocks", () => {
     const block: Block = { type: "text", text: "Reloaded **markdown** with [a link](https://example.com/cache)." };
     const rendered = paint(block);
