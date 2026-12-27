@@ -221,6 +221,55 @@ describe("turn end and executor", () => {
     expect(readRequestedRestart()).toMatchObject({ state: "restarting", turnEndedAt: NOW + 1_500 });
   });
 
+  for (const point of ["initial read", "claim", "restart"] as const) {
+    test(`only one executor can start the restart when another runs during ${point}`, async () => {
+      const { token } = requestDaemonRestart("conv-a", "deploy", options().opts);
+      noteRequestedRestartTurnEnded("conv-a", false, NOW);
+      const { restart, deps } = executorDeps();
+      let other: ReturnType<typeof runRequestedRestart> | undefined;
+      let reads = 0;
+      const first = runRequestedRestart(token, {
+        ...deps,
+        // Both clock checks follow a read of the scheduled record. The
+        // second is inside the claim, before the new state is published.
+        now() {
+          reads++;
+          if ((reads === 1 && point === "initial read") || (reads === 2 && point === "claim")) {
+            other = runRequestedRestart(token, deps);
+          }
+          return NOW;
+        },
+        async restart(record) {
+          if (point === "restart") other = runRequestedRestart(token, deps);
+          await restart(record);
+        },
+      });
+      expect((await Promise.all([first, other])).sort()).toEqual(["restarted", "superseded"]);
+      expect(restart).toHaveBeenCalledTimes(1);
+      expect(readRequestedRestart()).toMatchObject({ token, state: "restarting" });
+    });
+  }
+
+  for (const outcome of ["cancel", "replace"] as const) {
+    test(`a pre-claim ${outcome} is not undone by a stale restart executor`, async () => {
+      const { token } = requestDaemonRestart("conv-a", "deploy", options().opts);
+      noteRequestedRestartTurnEnded("conv-a", false, NOW);
+      let first = true;
+      const { restart, deps } = executorDeps(() => {
+        if (first) {
+          first = false;
+          resetRequestedRestartForTest();
+          if (outcome === "replace") requestDaemonRestart("conv-b", "new", options().opts);
+        }
+        return PID;
+      });
+      expect(await runRequestedRestart(token, deps)).toBe("superseded");
+      expect(restart).not.toHaveBeenCalled();
+      if (outcome === "cancel") expect(readRequestedRestart()).toBeNull();
+      else expect(readRequestedRestart()).toMatchObject({ requestedBy: "conv-b", state: "scheduled" });
+    });
+  }
+
   test("other conversations' turns do not release the executor", () => {
     requestDaemonRestart("conv-a", "", options().opts);
     noteRequestedRestartTurnEnded("conv-b", false);

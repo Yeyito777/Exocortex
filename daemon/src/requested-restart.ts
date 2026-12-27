@@ -428,13 +428,36 @@ export async function runRequestedRestart(token: string, deps: RestartExecutorDe
     await sleep(POLL_MS);
     record = current();
   }
-  if (!record) {
+  if (record?.state !== "scheduled") {
     log("info", `requested-restart: executor ${token} found no matching pending request on the live daemon; not restarting`);
     return "superseded";
   }
 
-  record = { ...record, state: "restarting", restartingAt: now() };
-  writeRequestedRestart(record);
+  // Both executors can have read "scheduled" before either writes. Claim
+  // this token exclusively, then recheck the request under the claim. A
+  // crash here cannot block a later, unrelated token.
+  const claim = `${requestedRestartPath()}.${encodeURIComponent(token)}.claim`;
+  try {
+    writeFileSync(claim, "", { flag: "wx" });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") return "superseded";
+    throw err;
+  }
+  try {
+    const pid = livePid();
+    const pending = readRequestedRestart();
+    const restartingAt = now();
+    if (pending?.token !== token || pending.state !== "scheduled"
+        || pid !== pending.daemonPid || hasFreshStopRequest(restartingAt)) return "superseded";
+    record = { ...pending, state: "restarting", restartingAt };
+    writeRequestedRestart(record);
+  } finally {
+    // A cleanup error cannot prevent the published restart. This file
+    // can exclude only another attempt at the very same token.
+    try { unlinkSync(claim); } catch (err) {
+      log("warn", `requested-restart: could not release claim for ${token}: ${String(err)}`);
+    }
+  }
   log("info", `requested-restart: restarting daemon pid ${record.daemonPid} for ${record.requestedBy} (token=${token}, target=${record.target}, reason=${JSON.stringify(record.reason)})`);
   if (!current()) {
     // The daemon went away meanwhile and its successor may already have settled
