@@ -76,8 +76,6 @@ function getUserMessageBounds(surface: HistorySurface): RenderedMessageBound[] {
   });
 }
 
-type RenderedAIResponseBound = RenderedMessageBound & { responseStart: number };
-
 /** The first row of a sent message's text (under its quote, if any), or -1. */
 function sentMessageStart(surface: HistorySurface, bound: RenderedMessageBound): number {
   for (let row = bound.contentStart; row < bound.contentEnd; row++) {
@@ -86,20 +84,20 @@ function sentMessageStart(surface: HistorySurface, bound: RenderedMessageBound):
   return -1;
 }
 
-function getAIResponseBounds(surface: HistorySurface): RenderedAIResponseBound[] {
-  const responses: RenderedAIResponseBound[] = [];
-  for (const bound of surface.messageBounds) {
+/** [ and ] need only the nearest reply. Skip whole messages on the
+ * wrong side of the cursor before looking through any of their blocks. */
+function adjacentResponseRow(surface: HistorySurface, row: number, step: -1 | 1): number {
+  const bounds = surface.messageBounds;
+  for (let i = step < 0 ? bounds.length - 1 : 0; i >= 0 && i < bounds.length; i += step) {
+    const bound = bounds[i]!;
+    if (step < 0 ? bound.contentStart >= row : bound.contentEnd <= row + 1) continue;
     // In the chat the replies are sent messages (send_user_message).
-    if (bound.role === "system") {
-      const start = sentMessageStart(surface, bound);
-      if (start >= 0) responses.push({ ...bound, responseStart: start });
-      continue;
-    }
-    if (bound.role !== "assistant") continue;
-    const finalText = findFinalAssistantTextRows(surface, bound.contentStart, bound.contentEnd);
-    if (finalText) responses.push({ ...bound, responseStart: finalText.startRow });
+    const start = bound.role === "system" ? sentMessageStart(surface, bound)
+      : bound.role === "assistant" ? findFinalAssistantTextRows(surface, bound.contentStart, bound.contentEnd)?.startRow
+      : undefined;
+    if (start !== undefined && start >= 0 && (step < 0 ? start < row : start > row)) return start;
   }
-  return responses;
+  return -1;
 }
 
 function isMessageNavigationAction(action: Action): boolean {
@@ -271,23 +269,15 @@ export function applyHistoryAction(action: Action, state: RenderState): boolean 
       break;
     }
     case "history_prev_ai_message": {
-      const bounds = getAIResponseBounds(surface);
-      let target = -1;
-      for (let i = bounds.length - 1; i >= 0; i--) {
-        if (bounds[i].responseStart < navigationRow) { target = i; break; }
-      }
-      if (target >= 0) jumpHistoryCursorToRow(surface, bounds[target].responseStart);
+      const target = adjacentResponseRow(surface, navigationRow, -1);
+      if (target >= 0) jumpHistoryCursorToRow(surface, target);
       else defer();
       break;
     }
     case "history_next_ai_message": {
-      const bounds = getAIResponseBounds(surface);
-      let target = -1;
-      for (let i = 0; i < bounds.length; i++) {
-        if (bounds[i].responseStart > navigationRow) { target = i; break; }
-      }
+      const target = adjacentResponseRow(surface, navigationRow, 1);
       if (target >= 0) {
-        jumpHistoryCursorToRow(surface, bounds[target].responseStart);
+        jumpHistoryCursorToRow(surface, target);
       } else {
         // Unlike forward user-message navigation, ] always falls through to
         // the conversation end when there is no later AI response text.

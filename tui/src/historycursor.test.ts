@@ -408,6 +408,27 @@ describe("history bracket navigation", () => {
     expect(state.historyCursor.row).toBe(actualResponseRow);
   });
 
+  test.each(["history_prev_ai_message", "history_next_ai_message"] as const)("a nearby %s jump leaves distant reply bodies alone", action => {
+    const state = setupRenderedHistory(Array.from({ length: 40 }, (_, i) => [
+      { role: "user", text: "Prompt " + i, metadata: null },
+      { role: "assistant", blocks: [{ type: "text", text: "Reply " + i }], metadata: null },
+    ]).flat(), 80);
+    state.chatFocus = "history";
+    state.vim.mode = "normal";
+    const replies = boundsByRole(state, "assistant");
+    const prompts = boundsByRole(state, "user");
+    state.historyCursor = { row: prompts[20]!.contentStart, col: 0 };
+    const touched = new Set<number>();
+    for (const [i, reply] of replies.entries()) {
+      const anchor = state.historyLineAnchors[reply.contentStart];
+      Object.defineProperty(state.historyLineAnchors, reply.contentStart, { get() { touched.add(i); return anchor; } });
+    }
+    applyHistoryAction(action, state);
+    const target = action === "history_prev_ai_message" ? 19 : 20;
+    expect(state.historyCursor.row).toBe(replies[target]!.contentStart);
+    expect([...touched]).toEqual([target]);
+  });
+
   test("] jumps to the next AI-response text, skipping user messages", () => {
     const state = setupHistoryState();
     const aiBounds = boundsByRole(state, "assistant");
