@@ -5,6 +5,7 @@ import { readdir, rm, stat } from "fs/promises";
 import { basename, join } from "path";
 import { runtimeDir } from "@exocortex/shared/paths";
 import { job } from "../freeze-monitor";
+import { backgroundTasksDir, listBackgroundTaskRecordPathsAsync, readBackgroundTaskRecordAsync } from "../background-task-state";
 
 // spawn() runs synchronously. Launching dozens of commands in one burst
 // can block every IPC client for hundreds of milliseconds. Give sockets a
@@ -122,22 +123,36 @@ export function shellRunnerOwners(): readonly ShellRunnerOwner[] {
   return [...shellRunners];
 }
 
-/** Untouched for this long, a capture file belongs to nothing still running. */
+/** Retention for old captures no background task owns. */
 const TOOL_OUTPUT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 let toolOutputSwept = false;
 
-async function sweepToolOutput(dir: string): Promise<void> {
+export async function sweepToolOutput(dir: string, tasksDir = backgroundTasksDir()): Promise<void> {
   const cutoff = Date.now() - TOOL_OUTPUT_MAX_AGE_MS;
+  let retained: Set<string> | undefined;
   for (const name of await readdir(dir).catch(() => [])) {
     const path = join(dir, name);
-    try { if ((await stat(path)).mtimeMs < cutoff) await rm(path, { force: true }); } catch { /* raced */ }
+    try {
+      if ((await stat(path)).mtimeMs >= cutoff) continue;
+      // A quiet runner can outlive the daemon. Unlinking its capture
+      // loses even future writes through the runner's open descriptor.
+      if (!retained) {
+        const paths = await listBackgroundTaskRecordPathsAsync(tasksDir);
+        if (!paths) return;
+        const records = await Promise.all(paths.map(readBackgroundTaskRecordAsync));
+        if (records.some(record => record === undefined)) return;
+        retained = new Set(records.flatMap(record => record ? [record.outputPath] : []));
+        if ((await stat(path)).mtimeMs >= cutoff) continue;
+      }
+      if (!retained.has(path)) await rm(path, { force: true });
+    } catch { /* raced */ }
   }
 }
 
 /**
  * Where shell tools capture command output: on disk under the runtime
  * directory, not /tmp, which is RAM-backed (tmpfs) on Linux. Files untouched
- * for a week are removed the first time a process asks.
+ * for a week and no longer needed by recovery are removed on first use.
  */
 export function toolOutputPath(prefix: string, id: string): string {
   const dir = join(runtimeDir(), "tool-output");

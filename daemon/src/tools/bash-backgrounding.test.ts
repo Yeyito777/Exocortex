@@ -54,6 +54,38 @@ function mockRunner() {
   };
 }
 
+test("the weekly output sweep preserves quiet runners and completions awaiting recovery", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "exocortex-quiet-output-"));
+  const tasks = join(directory, "tasks");
+  const captures = join(directory, "tool-output");
+  const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1_000);
+  try {
+    fs.mkdirSync(captures);
+    for (const name of ["running", "completed", "expired", "recent"] as const) {
+      const outputPath = join(captures, name);
+      writeFileSync(outputPath, "captured output");
+      if (name !== "recent") fs.utimesSync(outputPath, old, old);
+      if (name === "expired" || name === "recent") continue;
+      taskState.writeBackgroundTaskRecord(backgroundTaskRecordPath(name, tasks), {
+        version: 1, state: name, taskId: name, ownerConversationId: "quiet-owner",
+        toolName: "bash", title: "fixture", startedAt: 1, backgroundedAt: 2,
+        originDaemonPid: 1, runnerPid: 2, pid: 3, outputPath, cwd: directory,
+        ...(name === "completed" ? { completion: { endedAt: 3, exitCode: 0, signal: null, byteTruncated: false } } : {}),
+      });
+    }
+    // A failed listing is not proof that nothing owns the captures.
+    await shellRunner.sweepToolOutput(captures, join(captures, "recent"));
+    expect(fs.readdirSync(captures)).toHaveLength(4);
+    await shellRunner.sweepToolOutput(captures, tasks);
+    expect(fs.readdirSync(captures).sort()).toEqual(["completed", "recent", "running"]);
+    rmSync(tasks, { recursive: true });
+    await shellRunner.sweepToolOutput(captures, tasks);
+    expect(fs.readdirSync(captures)).toEqual(["recent"]);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 describe("bash capture read failures", () => {
   test("a missing foreground capture cannot report successful empty output", async () => {
     const task = mockRunner();
