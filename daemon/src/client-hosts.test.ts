@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, jest, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import type { ClientHostInfo, Event } from "@exocortex/shared/protocol";
 import { hostname } from "node:os";
@@ -116,6 +116,25 @@ describe("client hosts", () => {
     // Heard from again: the link is preferred again.
     clientExecAlive(link.client, []);
     expect(via()).toBe("daemon");
+  });
+
+  test("reannouncing capabilities during an unacknowledged call cannot hide a stalled connection", async () => {
+    const options = { via: "daemon", reportsAlive: true } as const;
+    attach(laptop, [], { via: "tui", reportsAlive: true });
+    const link = attach(laptop, [], options);
+    jest.useFakeTimers();
+    try {
+      const running = runOnClientHost(TORONTO, { command: "echo hi", timeoutMs: 600_000 });
+      expect(lastLinkRequest(link.sent).command).toBe("echo hi");
+      attachClientHost(link.client, laptop, event => link.sent.push(event), options);
+      jest.advanceTimersByTime(60_000);
+      expect(await running).toHaveProperty("failure");
+      expect(via()).toBe("tui");
+      clientExecAlive(link.client, []);
+      expect(via()).toBe("daemon");
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test("a long command stays alive on heartbeats, and fails fast when they stop", async () => {

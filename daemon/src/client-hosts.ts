@@ -505,7 +505,10 @@ export function runOnClientHost(
     }, timerDelayMs(request.timeoutMs + RESPONSE_GRACE_MS));
     deadline.unref?.();
     const liveness = host.reportsAlive ? new ExecLiveness((phase, afterMs) => {
-      host.stalled = true;
+      // Capabilities may have been re-announced during this call. Route
+      // future work around the stalled connection's current host record.
+      const current = hosts.get(host.client);
+      if (current) current.stalled = true;
       sendCancel(host, execId);
       finish({ failure: execStallMessage(describeVia(host, clientId), phase, afterMs) });
     }, livenessTimeouts.ackMs, livenessTimeouts.silenceMs) : null;
