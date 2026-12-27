@@ -120,7 +120,8 @@ make install
 2. Symlinks `exocortexd` and `exocortex` into `~/.local/bin`.
 3. Adds the Exocortex and Bun binary directories to the login shell's startup
    file (`~/.zshenv` for zsh or `~/.bashrc` for bash). This also makes
-   `exocortexd proxy` available to non-interactive SSH commands.
+   `exocortexd proxy` available to non-interactive SSH commands. For zsh, a
+   second line makes agents' commands treat unmatched patterns as bash does.
 4. Installs, enables, and starts `exocortex-daemon.service` as a systemd user
    service.
 

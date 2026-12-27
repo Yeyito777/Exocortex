@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Make Exocortex and Bun available to interactive shells and to commands run by
 # SSH, including the `exocortexd proxy` command used by `/ssh` in the TUI.
+# In zsh, also let agents' commands treat a pattern that matches nothing as bash
+# does: agents write bash, and zsh's error silently drops the rest of a command.
 set -euo pipefail
 
 : "${HOME:?HOME must be set}"
@@ -61,22 +63,32 @@ touch "$PROFILE"
 temporary="$(mktemp "${PROFILE}.tmp.XXXXXX")"
 trap 'rm -f "$temporary"' EXIT
 
-if grep -Fq "$MARKER" "$PROFILE"; then
-  awk -v marker="$MARKER" -v replacement="$MANAGED_LINE" '
-    index($0, marker) {
-      if (!replaced) print replacement
-      replaced = 1
-      next
-    }
-    { print }
-  ' "$PROFILE" > "$temporary"
-else
-  {
-    printf '%s\n' "$MANAGED_LINE"
-    cat "$PROFILE"
-  } > "$temporary"
-fi
+# Replaces the line that carries the marker, or adds the line at the top.
+put_managed_line() {
+  local marker="$1" line="$2"
+  if grep -Fq "$marker" "$PROFILE"; then
+    MANAGED="$line" awk -v marker="$marker" '
+      index($0, marker) {
+        if (!replaced) print ENVIRON["MANAGED"]
+        replaced = 1
+        next
+      }
+      { print }
+    ' "$PROFILE" > "$temporary"
+  else
+    {
+      printf '%s\n' "$line"
+      cat "$PROFILE"
+    } > "$temporary"
+  fi
+  # Writing through the original file preserves its ownership and permissions.
+  cat "$temporary" > "$PROFILE"
+}
 
-# Writing through the original file preserves its ownership and permissions.
-cat "$temporary" > "$PROFILE"
+if [[ "${LOGIN_SHELL##*/}" == zsh ]]; then
+  GLOB_MARKER="# exocortex: agents' unmatched patterns, as in bash"
+  put_managed_line "$GLOB_MARKER" \
+    "[[ -z \"\$EXOCORTEX_PARENT_CONV_ID\" || -o interactive ]] || setopt no_nomatch $GLOB_MARKER"
+fi
+put_managed_line "$MARKER" "$MANAGED_LINE"
 printf '  ✓ Configured interactive and SSH command PATH in %s\n' "$PROFILE"
