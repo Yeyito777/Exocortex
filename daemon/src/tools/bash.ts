@@ -30,6 +30,7 @@ import { getDaemonShutdownMode } from "../daemon-lifecycle";
 import {
   backgroundTaskRecordPath,
   isBackgroundTaskNotificationSuppressed,
+  recordedBackgroundExit,
   removeBackgroundTaskRecord,
   restoreBackgroundTaskNotification,
   suppressBackgroundTaskNotification,
@@ -544,15 +545,14 @@ async function executeBashImpl(
       return output;
     }
 
-    function notifyBackgroundTaskCompletion(code: number | null, signal: string | null): void {
+    function notifyBackgroundTaskCompletion(code: number | null, signal: string | null, endedAt = Date.now()): void {
       if (!wasBackgrounded || completionNotified || !commandPid) return;
       completionNotified = true;
       if (context?.conversationId) recordBackgroundTaskCompletion(context.conversationId, {
         taskId: backgroundTaskId(), toolName: "bash", title: command!,
-        startedAt: startTime, endedAt: Date.now(), exitCode: code, signal,
+        startedAt: startTime, endedAt, exitCode: code, signal,
         ...(processFailure ? { failure: processFailure } : { outputPath: capturePath }),
       });
-      const endedAt = Date.now();
       const tracked = ownTracking;
       // A kill of this task is still running (it may be what ended it): whether
       // the model hears of the completion depends on that kill's outcome.
@@ -759,7 +759,16 @@ async function executeBashImpl(
       else resolve({ output: `Error: ${detail}`, isError: true, failureKind: "infrastructure" });
     }
 
-    async function handleFinal(code: number | null, sig: string | null, byteTruncated: boolean, outputError?: string): Promise<void> {
+    function finishFromRunnerRecord(): boolean {
+      if (!wasBackgrounded || !recoveryRecordPath) return false;
+      const exit = recordedBackgroundExit(recoveryRecordPath, backgroundTaskId(), capturePath);
+      if (!exit) return false;
+      processFailure = exit.failure;
+      void handleFinal(exit.exitCode, exit.signal, exit.byteTruncated, exit.outputError, exit.endedAt);
+      return true;
+    }
+
+    async function handleFinal(code: number | null, sig: string | null, byteTruncated: boolean, outputError?: string, endedAt?: number): Promise<void> {
       finalReceived = true;
       if (bgTimer) clearTimeout(bgTimer);
       if (timeoutTimer) clearTimeout(timeoutTimer);
@@ -768,7 +777,7 @@ async function executeBashImpl(
       settleBackgroundTaskStops(intentionalStops, code === 0);
       clearRegisteredBackgrounder();
       if (outputError) processFailure ??= outputError;
-      notifyBackgroundTaskCompletion(code, sig);
+      notifyBackgroundTaskCompletion(code, sig, endedAt);
       setBackgroundTaskTracked(false);
       if (settled) return;
       settled = true;
@@ -916,6 +925,7 @@ async function executeBashImpl(
     });
     runner.stdin.on("error", () => { /* runner lifecycle handles the failure */ });
     runner.on("error", (err) => {
+      if (finalReceived || finishFromRunnerRecord()) return;
       settleBackgroundTaskStops(intentionalStops, false);
       processFailure = err.message;
       if (commandPid) killCommandGroup(commandPid);
@@ -926,7 +936,7 @@ async function executeBashImpl(
       failLauncher(err.message);
     });
     runner.on("close", (_code, runnerSignal) => {
-      if (finalReceived) return;
+      if (finalReceived || finishFromRunnerRecord()) return;
       if (bgTimer) clearTimeout(bgTimer);
       if (timeoutTimer) clearTimeout(timeoutTimer);
       clearRegisteredBackgrounder();

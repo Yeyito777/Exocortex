@@ -10,7 +10,7 @@ import { open } from "fs/promises";
 import { resolve } from "path";
 import { socketPath } from "@exocortex/shared/paths";
 import { sandboxedShell } from "../app-sandbox-bwrap";
-import { backgroundTaskRecordPath, removeBackgroundTaskRecord, trackBackgroundTaskChannel } from "../background-task-state";
+import { backgroundTaskRecordPath, recordedBackgroundExit, removeBackgroundTaskRecord, trackBackgroundTaskChannel } from "../background-task-state";
 import type { Tool, ToolExecutionContext, ToolResult } from "./types";
 import { safeSlice } from "./util";
 import { spawnShellRunner, toolOutputPath, waitForShellStart } from "./shell-runner";
@@ -85,7 +85,7 @@ function stop(session: Session): boolean {
   }
 }
 
-function complete(session: Session): void {
+function complete(session: Session, endedAt = Date.now()): void {
   if (session.closed) return;
   session.closed = true;
   // Runner listeners can retain the whole tool invocation and its turn.
@@ -96,7 +96,7 @@ function complete(session: Session): void {
   session.finish();
   if (session.backgrounded && session.context?.conversationId) recordBackgroundTaskCompletion(session.context.conversationId, {
     taskId: session.taskId, toolName: "exec_command", title: session.title,
-    startedAt: session.startedAt, endedAt: Date.now(), exitCode: session.code,
+    startedAt: session.startedAt, endedAt, exitCode: session.code,
     signal: session.signal, outputPath: session.outputPath,
     ...(session.error ? { failure: session.error } : {}),
   });
@@ -121,6 +121,15 @@ function complete(session: Session): void {
 
 function failRunner(session: Session, message: string): void {
   if (session.closed) return;
+  const exit = session.recordPath && recordedBackgroundExit(session.recordPath, session.taskId, session.outputPath);
+  if (exit) {
+    session.code = exit.exitCode;
+    session.signal = exit.signal;
+    session.truncated ||= exit.byteTruncated;
+    session.error = exit.failure ?? exit.outputError;
+    complete(session, exit.endedAt);
+    return;
+  }
   session.error ??= message;
   session.runnerFailed = true;
   if (session.pid) killProcessGroup(session.pid);

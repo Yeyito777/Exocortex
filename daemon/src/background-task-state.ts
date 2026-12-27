@@ -215,6 +215,15 @@ export function processIdentityMatches(pid: number, expectedStartTime?: string):
   }
 }
 
+/** The runner publishes its exit before sending the final protocol frame.
+ * The launcher may lose that frame. Match this invocation's capture as well
+ * as its task id before trusting a sidecar instead. */
+export function recordedBackgroundExit(recordPath: string, taskId: string, outputPath: string): PersistedBackgroundTaskCompletion | undefined {
+  const record = readBackgroundTaskRecord(recordPath);
+  return record?.state === "completed" && record.taskId === taskId && record.outputPath === outputPath
+    ? record.completion : undefined;
+}
+
 export function backgroundTaskCompletion(record: PersistedBackgroundTask): BackgroundTaskCompletion | null {
   if (record.state !== "completed" || !record.completion) return null;
   const completion = record.completion;

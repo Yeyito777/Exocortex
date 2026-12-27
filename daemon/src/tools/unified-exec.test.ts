@@ -256,6 +256,22 @@ describe.skipIf(process.platform === "win32")("Codex unified exec", () => {
     }
   });
 
+  test("a lost close frame still exposes the exit written by the detached runner", async () => {
+    const initial = JSON.parse((await run("read line; echo final", { yield_time_ms: 0 })).output);
+    const session = internals.sessions.get(initial.session_id)!;
+    const runner = session.runner!;
+    // The launcher loses the final protocol frame, after detachment.
+    runner.stdout.removeAllListeners("data");
+    runner.stdout.resume();
+    runner.stdin.write(JSON.stringify({ type: "input", chars: "finish\n" }) + "\n");
+    await session.done;
+    const polled = await writeStdin.execute({ session_id: initial.session_id, yield_time_ms: 0 }, context);
+    expect(JSON.parse(polled.output)).toMatchObject({ exit_code: 0, output: expect.stringContaining("final") });
+    expect(polled.isError).toBe(false);
+    expect(await waitForConversationTask(initial.task_id)).toMatchObject({ status: "completed", exitCode: 0, outputPath: session.outputPath });
+    expect(await Bun.file(session.recordPath!).exists()).toBe(false);
+  });
+
   test.skipIf(process.platform !== "linux")("runner failure kills its detached command and retains recovery evidence", async () => {
     const completions: BackgroundTaskCompletion[] = [];
     const ctx = { ...context, onBackgroundTaskComplete: (value: BackgroundTaskCompletion) => { completions.push(value); } };

@@ -501,6 +501,32 @@ describe("bash explicit backgrounding", () => {
     return { ...runner, stop, taskId, completions, finish };
   }
 
+  test.each(["error", "close"])("a launcher %s after a durable exit cannot replace it with a failure", async event => {
+    const directory = mkdtempSync(join(tmpdir(), "exocortex-launcher-exit-"));
+    const path = join(directory, "task.json");
+    const record = spyOn(taskState, "backgroundTaskRecordPath").mockReturnValue(path);
+    const task = await mockTask("exit-owner");
+    try {
+      const startedAt = parseInt(task.taskId.split(":").at(-1)!, 36);
+      taskState.writeBackgroundTaskRecord(path, {
+        version: 1, state: "completed", taskId: task.taskId, ownerConversationId: "exit-owner",
+        toolName: "bash", title: "true", startedAt, backgroundedAt: startedAt,
+        originDaemonPid: process.pid, runnerPid: 42, pid: 2147483647, outputPath: task.capture(), cwd: directory,
+        completion: { endedAt: startedAt + 1, exitCode: 7, signal: null, byteTruncated: false },
+      });
+      task.kill.mockClear();
+      if (event === "error") task.runner.emit("error", new Error("lost launcher"));
+      task.runner.emit("close", 1, null);
+      expect(task.completions).toMatchObject([{ taskId: task.taskId, endedAt: startedAt + 1, exitCode: 7, outputPath: task.capture() }]);
+      expect(task.kill.mock.calls.some(([pid]) => pid === -2147483647)).toBe(false);
+      expect(existsSync(path)).toBe(false);
+    } finally {
+      task.dispose();
+      record.mockRestore();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   test.each([true, false])("keeps the live runner record until the queue answers (stored=%s)", async stored => {
     const ack = Promise.withResolvers<boolean>();
     const directory = mkdtempSync(join(tmpdir(), "exocortex-live-record-"));
