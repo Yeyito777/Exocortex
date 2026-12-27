@@ -58,6 +58,22 @@ describe("inline spans across visual rows", () => {
     expect(formatted.links.flat().map(span => span.target)).toEqual(["https://example.com"]);
   });
 
+  test("unfinished destinations share a scan and keep later balanced links clickable", () => {
+    const link = "[ok](https://example.com/a_(b))";
+    for (const fragment of ["array[0](", "[file](<logs\\> part "]) {
+      const head = fragment.repeat(80);
+      const src = head + link;
+      const ends = new Map<number, number>();
+      expect(inlineLinkAt(src, src.indexOf("["), src.length, ends)).toBeNull();
+      const opener = fragment.includes("<") ? "<" : "(";
+      expect(ends.get(head.lastIndexOf(opener))).toBe(src.length);
+      if (opener === "(") expect(ends.get(src.indexOf("(https"))).toBe(src.length - 1);
+      const formatted = formatMarkdownChunksWithLinks([src], [""], "\x1b[0m");
+      expect(plain(formatted.lines)).toEqual([head + "ok"]);
+      expect(formatted.links[0]).toEqual([{ start: head.length, end: head.length + 2, target: "https://example.com/a_(b)" }]);
+    }
+  });
+
   test("preserves link offsets through emphasis, code, Unicode and invisible joins", () => {
     const target = "https://example.com";
     const chunks = ["See [**🦉 alpha", "beta** and `x", "y`](https://example.com) now"];
