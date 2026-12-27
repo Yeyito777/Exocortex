@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
-import { isTranscribeAudioCommand, isUserMessageDispatchCommand, useVoiceTui, waitFor } from "./testhelpers/voicee2e";
+import { isTranscribeAudioCommand, isUserMessageDispatchCommand, toolsAvailableEvent, useVoiceTui, waitFor } from "./testhelpers/voicee2e";
 
 const launch = useVoiceTui();
 const convId = "original";
 const selection = { provider: "openai", model: "gpt-5.5", effort: "high", fastMode: false } as const;
 
-async function dictateEdit(queued: boolean) {
+async function dictateEdit(queued: boolean, withPhoto = false) {
   const { proc, screen, holdSpace, fakeDaemon: { broadcast, commands } } = await launch("local");
   const rows = () => screen.plainRows().join("\n");
   const prompt = () => screen.plainRows().slice(17).join("");
@@ -14,7 +14,8 @@ async function dictateEdit(queued: boolean) {
   await waitFor(() => commands.some(command => command.type === "subscribe" && command.convId === convId));
   const text = "a typed beginning";
   const id = "queue-id";
-  if (queued) broadcast({ type: "queue_updated", messages: [{ id, convId, text, createdAt: 14, timing: "message-end", source: "daemon" }] });
+  const images = withPhoto ? [{ mediaType: "image/png" as const, base64: "AQID", sizeBytes: 3 }] : undefined;
+  if (queued) broadcast({ type: "queue_updated", messages: [{ id, convId, text, images, createdAt: 14, timing: "message-end", source: "daemon" }] });
   else broadcast({ type: "user_message", convId, text, startedAt: Date.now() });
   await waitFor(() => rows().includes(text));
   proc.stdin.write("\x17");
@@ -26,8 +27,8 @@ async function dictateEdit(queued: boolean) {
   proc.stdin.write("\r");
   const upload = await waitFor(() => commands.find(isTranscribeAudioCommand));
   await waitFor(() => rows().includes("Transcribing…"));
-  const finish = async () => {
-    broadcast({ type: "transcription_result", text: "spoken change", reqId: upload.reqId });
+  const finish = async (text = "spoken change") => {
+    broadcast({ type: "transcription_result", text, reqId: upload.reqId });
     await waitFor(() => rows().includes("spoken change") || sends().length);
   };
   const approve = () => {
@@ -44,7 +45,7 @@ async function dictateEdit(queued: boolean) {
     await waitFor(() => rows().includes("change refused") || commands.some(c => c.type === "load_conversation"));
   };
   const legacy = () => broadcast({ type: "ack", reqId: edit.reqId });
-  return { prompt, sends, finish, approve, decline, legacy };
+  return { prompt, sends, finish, approve, decline, legacy, broadcast, rows, images, proc };
 }
 
 for (const queued of [true, false]) {
@@ -81,3 +82,53 @@ test("an idempotent pullback ack from an old daemon cannot submit a dictated cor
   expect(sends()).toEqual([]);
   expect(prompt()).toContain("spoken change");
 }, 15_000);
+
+for (const suffix of ["", " /queue"]) {
+  test("a dictated model change cannot send the photo to a text-only model" + suffix, async () => {
+    if (process.platform === "win32") return;
+    const { broadcast, prompt, sends, finish, approve, rows, images, proc } = await dictateEdit(true, true);
+    const tools = toolsAvailableEvent();
+    const models = tools.providers![0]!.models;
+    models.push({ ...models[0]!, id: "plain", label: "Plain", supportsImages: false });
+    broadcast(tools);
+    approve();
+    await finish("spoken change /model openai plain" + suffix);
+    await waitFor(() => rows().includes("not supported") || sends().length);
+    expect(sends()).toEqual([]);
+    expect(prompt()).toContain("spoken change");
+    // The same images are still attached on a manual retry.
+    models[1]!.supportsImages = true;
+    broadcast(tools);
+    broadcast({ type: "auth_status", message: "image support ready" });
+    await waitFor(() => rows().includes("image support ready"));
+    proc.stdin.write("\r");
+    await waitFor(() => sends().length);
+    expect(sends()).toEqual([expect.objectContaining({ type: suffix ? "queue_message" : "send_message", images })]);
+  }, 15_000);
+}
+
+for (const failure of ["upload failure", "silent clip"] as const) {
+  test(failure + " while choosing when to queue keeps the words for review", async () => {
+    if (process.platform === "win32") return;
+    const { proc, screen, holdSpace, fakeDaemon: { broadcast, commands } } = await launch("local");
+    const rows = () => screen.plainRows().join("\n");
+    broadcast({ type: "conversation_created", convId, ...selection });
+    broadcast({ type: "streaming_started", convId, ...selection, startedAt: Date.now() });
+    await waitFor(() => rows().includes("Working"));
+    proc.stdin.write("do this");
+    await waitFor(() => rows().includes("do this"));
+    await holdSpace();
+    proc.stdin.write("\x1b[32;1:3u");
+    const upload = await waitFor(() => commands.find(isTranscribeAudioCommand));
+    proc.stdin.write("\r");
+    await waitFor(() => rows().includes("steer now"));
+    if (failure === "upload failure") broadcast({ type: "error", reqId: upload.reqId, message: "clip refused" });
+    else broadcast({ type: "transcription_result", reqId: upload.reqId, text: " " });
+    broadcast({ type: "system_message", convId, text: "after voice" });
+    await waitFor(() => !rows().includes("steer now") || rows().includes("after voice"));
+    if (rows().includes("steer now")) proc.stdin.write("\r");
+    await waitFor(() => rows().includes("[dictation failed]") || commands.some(isUserMessageDispatchCommand));
+    expect(commands.filter(isUserMessageDispatchCommand)).toEqual([]);
+    expect(rows()).toContain("do this [dictation failed]");
+  }, 15_000);
+}

@@ -1801,7 +1801,8 @@ function confirmPendingVoiceQueuePrompt(): boolean {
   state.queuePrompt = null;
   pendingVoiceQueuePrompt = false;
 
-  if (voiceInput?.submitActiveTranscription({ queueTiming: timing })) {
+  if (state.voicePrompt || state.voicePromptJobs.length) {
+    voiceInput?.submitActiveTranscription({ queueTiming: timing });
     scheduleRender();
     return true;
   }
@@ -1815,6 +1816,10 @@ function confirmPendingVoiceQueuePrompt(): boolean {
     return true;
   }
   syncInlineCommandChanges(inlineCommands);
+  if (!canSendImages(images)) {
+    scheduleRender();
+    return true;
+  }
   const messageText = expandMacros(inlineCommands.text.trim(), macroEnvironmentForState(state));
   if (!messageText && !images?.length) {
     clearPrompt(state);
@@ -2129,6 +2134,16 @@ function sendVoiceTranscript(submission: SubmittedVoiceTranscription, finalText:
   }
   const messageText = expandMacros(inlineCommands.text.trim(), macroEnvironmentForState(state));
   const hasImages = !!submission.images?.length;
+  if (hasImages) {
+    // A spoken /model or a change from another client can disable images
+    // after Enter. Check the destination before any send or enqueue.
+    const target = visible ? state : submission.convId ? conversationById(state.sidebar, submission.convId) : null;
+    const destination = inlineCommands.modelSelection ?? target ?? submission;
+    if (!modelSupportsImages(state, destination.provider, destination.model)) {
+      failPendingVoiceTranscription(submission, `Images are not supported by ${destination.provider}/${destination.model}.`, finalText);
+      return;
+    }
+  }
   pendingVoiceSubmissions.delete(submission);
 
   if (!messageText && !hasImages) {
@@ -3051,6 +3066,7 @@ async function main(): Promise<void> {
     recallPendingTranscription: deletePendingVoiceSubmissionAliases,
     shouldQueuePendingTranscription: () => !!state.convId && isStreaming(state),
     openPendingTranscriptionQueuePrompt: openPendingVoiceQueuePrompt,
+    cancelPendingTranscriptionQueuePrompt: cancelPendingVoiceQueuePrompt,
     invalidateHistory: () => invalidateHistoryRenderCache(state),
   });
   try {

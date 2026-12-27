@@ -108,6 +108,7 @@ interface VoiceInputDeps {
   recallPendingTranscription?: (submission: SubmittedVoiceTranscription) => void;
   shouldQueuePendingTranscription?: () => boolean;
   openPendingTranscriptionQueuePrompt?: (previewText: string) => void;
+  cancelPendingTranscriptionQueuePrompt?: () => boolean;
   invalidateHistory?: () => void;
 }
 
@@ -292,7 +293,8 @@ export function createVoiceInputController(
       else failSubmittedJob(jobId, "No speech detected.");
       return;
     }
-    applyPromptTranscript(jobId, text);
+    if (!text.trim() && state.queuePrompt) failPromptJob(jobId, "No speech detected.");
+    else applyPromptTranscript(jobId, text);
   }
 
   function failSubmittedJob(jobId: number | null, message: string): void {
@@ -386,6 +388,14 @@ export function createVoiceInputController(
   }
 
   function failPromptJob(jobId: number, message: string): void {
+    // The user has already pressed Enter. An open timing picker must not
+    // turn the remaining typed words into a send without this clip.
+    if (state.voicePromptJobs.some(job => job.id === jobId) && deps.cancelPendingTranscriptionQueuePrompt?.()) {
+      applyPromptTranscript(jobId, "[dictation failed]");
+      pushSystemMessage(state, `✗ Message not sent. Draft kept. ${message}`, theme.error);
+      scheduleRender();
+      return;
+    }
     const removed = removePromptJob(jobId);
     if (!removed && session.submitted) {
       failSubmittedJob(jobId, message);
@@ -705,7 +715,10 @@ export function createVoiceInputController(
         scheduleRender();
         return true;
       }
-      return submitActiveTranscription();
+      // A refused submission leaves the jobs in the prompt. Consume Enter
+      // so it cannot submit just the typed part through the normal path.
+      submitActiveTranscription();
+      return true;
     }
 
     if (key.type === "backspace" && state.voicePromptJobs.length > 0 && isVoicePromptContext()) {
