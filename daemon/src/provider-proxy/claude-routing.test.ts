@@ -199,6 +199,23 @@ describe("proxied Claude requests are routed across the remote's pool", () => {
     expect(getConversationAccount("proxy:test/overlap")?.account).toBe("max2");
   });
 
+  test("a cancelled route check cannot move a conversation after its next request", async () => {
+    const pending = Promise.withResolvers<void>();
+    const router = createProxiedClaudeRouter({ route: async (_key, signal) => {
+      if (signal) await pending.promise;
+      return { account: signal ? "main" : "max2", reason: "new", detail: "test" };
+    } });
+    const key = "proxy:test/abandoned";
+    const abort = new AbortController();
+    const abandoned = router.lease(key, abort.signal).then(lease => lease.release(), error => error);
+    abort.abort();
+    (await router.lease(key)).release();
+    pending.resolve();
+    const error = await abandoned;
+    expect(getConversationAccount(key)?.account).toBe("max2");
+    expect(error).toMatchObject({ name: "AbortError" });
+  });
+
   test("a proxied conversation stays running until its last concurrent request ends", async () => {
     const router = createProxiedClaudeRouter({ route: async () => ({ account: "main", reason: "new", detail: "test" }) });
     const key = "proxy:test/parallel";

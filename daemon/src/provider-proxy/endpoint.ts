@@ -32,6 +32,7 @@ import {
 } from "@exocortex/shared/provider-proxy";
 import type { ErrorEvent } from "@exocortex/shared/protocol";
 import { connectOpenAIWebSocket, OpenAIWebSocketHttpError, type OpenAIWebSocketConnectResult } from "../providers/openai/websocket";
+import { raceAbort } from "../abort";
 import { log } from "../log";
 import { localUpstreamAuth, UpstreamAuthError, type UpstreamAuth } from "./upstream-auth";
 import type { RemoteAccountsSource } from "./remote-accounts";
@@ -323,34 +324,42 @@ export class ProviderProxyEndpoint {
     // Only Messages API requests may run on API credits; Claude Code's account endpoints need its login.
     const leaseOptions = { apiCredits: isMessagesRequest(url) && !noApiCredits, model: isMessagesRequest(url) ? requestModel(body) : null };
     let lease: ProxiedClaudeLease | null = null;
+    const releaseLease = () => {
+      const current = lease;
+      lease = null;
+      current?.release();
+    };
     try {
       let response: Response;
       let authRetried = false;
       let limitRetried = false;
       for (;;) {
         lease ??= router ? await router.lease(conversation, abort.signal, leaseOptions) : null;
+        if (abort.signal.aborted) return;
         let authHeaders: Record<string, string>;
         try {
-          authHeaders = await this.auth.headers(provider, url, {
+          authHeaders = await raceAbort(this.auth.headers(provider, url, {
             afterRejection: authRetried,
             clientHeaders,
             ...(lease ? { account: lease.account, apiCredit: lease.apiCredit } : {}),
-          });
+          }), abort.signal);
         } catch (error) {
+          if (abort.signal.aborted) return;
           if (!(error instanceof UpstreamAuthError)) throw error;
           if (lease && !limitRetried) {
             // This account (or key) cannot sign the request: keep it out of routing and try the pool again once.
             lease.authFailed(error.message);
             const failed = leaseIdentity(lease);
-            lease.release();
+            releaseLease();
             lease = await router!.lease(conversation, abort.signal, leaseOptions);
             limitRetried = true;
             authRetried = false;
             if (leaseIdentity(lease) !== failed) continue;
           }
-          if (!this.closed) this.respondError(streamId, provider, 401, `${hostname()}: ${error.message}`);
+          if (!abort.signal.aborted) this.respondError(streamId, provider, 401, `${hostname()}: ${error.message}`);
           return;
         }
+        if (abort.signal.aborted) return;
         const headers: Record<string, string> = { ...clientHeaders, ...authHeaders };
         for (const [name, value] of Object.entries(headers)) if (value === "") delete headers[name];
         response = await this.fetchImpl(url, {
@@ -369,6 +378,7 @@ export class ProviderProxyEndpoint {
           errorText = await response.text().catch(() => "");
           response = new Response(errorText, { status: response.status, statusText: response.statusText, headers: response.headers });
         }
+        if (abort.signal.aborted) break;
         const refused = lease?.observe(response.status, response.headers, errorText) ?? false;
         if (response.status === 401 && !authRetried) {
           authRetried = true;
@@ -379,8 +389,13 @@ export class ProviderProxyEndpoint {
           // At a usage limit (or out of API credits): it is now marked so, and routing again moves the conversation if another account or key can take it.
           limitRetried = true;
           const limited = leaseIdentity(lease);
-          lease.release();
-          lease = await router.lease(conversation, abort.signal, leaseOptions);
+          releaseLease();
+          try {
+            lease = await router.lease(conversation, abort.signal, leaseOptions);
+          } catch (error) {
+            void response.body?.cancel().catch(() => {});
+            throw error;
+          }
           if (leaseIdentity(lease) !== limited) {
             authRetried = false;
             await response.body?.cancel().catch(() => {});
@@ -389,7 +404,10 @@ export class ProviderProxyEndpoint {
         }
         break;
       }
-      if (this.closed) return;
+      if (abort.signal.aborted) {
+        void response.body?.cancel().catch(() => {});
+        return;
+      }
       const responseHeaders = providerProxyResponseHeaders(response.headers.entries());
       if (lease?.moved) {
         // The client announces the move in its conversation, as this daemon does for its own.
@@ -426,7 +444,7 @@ export class ProviderProxyEndpoint {
     } catch (error) {
       if (!this.closed) this.transport.send({ type: "provider_proxy_end", streamId, error: abort.signal.aborted ? "Cancelled." : `${hostname()}: ${errorMessage(error)}` });
     } finally {
-      lease?.release();
+      releaseLease();
       this.streams.delete(streamId);
     }
   }
@@ -444,14 +462,16 @@ export class ProviderProxyEndpoint {
     try {
       let connection: OpenAIWebSocketConnectResult | null = null;
       for (let attempt = 0; !connection; attempt++) {
+        if (abort.signal.aborted) return;
         let authHeaders: Record<string, string>;
         try {
-          authHeaders = await this.auth.headers(provider, url, { afterRejection: attempt > 0, clientHeaders });
+          authHeaders = await raceAbort(this.auth.headers(provider, url, { afterRejection: attempt > 0, clientHeaders }), abort.signal);
         } catch (error) {
           if (!(error instanceof UpstreamAuthError)) throw error;
-          if (!this.closed) this.respondError(streamId, provider, 401, `${hostname()}: ${error.message}`);
+          if (!abort.signal.aborted) this.respondError(streamId, provider, 401, `${hostname()}: ${error.message}`);
           return;
         }
+        if (abort.signal.aborted) return;
         try {
           connection = await this.connectWebSocket(url, { ...clientHeaders, ...authHeaders }, abort.signal);
         } catch (error) {

@@ -328,6 +328,53 @@ describe("provider proxy link + remote endpoint", () => {
     expect(link.activeStreams).toBe(0);
   });
 
+  test("cancellation releases the account while signing and a late rejection cannot move the route", async () => {
+    const signing = Promise.withResolvers<void>();
+    const result = Promise.withResolvers<Record<string, string>>();
+    let leased = 0;
+    let released = 0;
+    const ssh = fakeSsh({ deps: {
+      auth: stubAuth({ headers: async () => { signing.resolve(); return result.promise; } }),
+      claudeRouter: { lease: async () => ({
+        account: String(++leased), apiCredit: null, moved: null, meter: null,
+        observe: () => false, authFailed() {}, release: () => { released++; },
+      }) },
+    } });
+    const link = makeLink(ssh.spawn, ["anthropic"]);
+    await link.waitReady(2_000);
+    const abort = new AbortController();
+    const opening = link.openHttp({ provider: "anthropic", method: "POST", target: "/v1/messages", headers: {} }, abort.signal);
+    await signing.promise;
+    abort.abort();
+    await expect(opening).rejects.toMatchObject({ name: "AbortError" });
+    await link.status("anthropic");
+    const releasedOnCancel = released;
+    result.reject(new UpstreamAuthError("late signing failure"));
+    await link.status("anthropic");
+    expect({ leased, released, releasedOnCancel }).toEqual({ leased: 1, released: 1, releasedOnCancel: 1 });
+  });
+
+  test.each(["auth", "limit"])("if replacing a refused lease fails (%s), release it once and cancel any body", async refusal => {
+    let leased = 0;
+    let released = 0;
+    const held = sseBody(["refused"], true);
+    const ssh = fakeSsh({ deps: {
+      auth: stubAuth(refusal === "auth" ? { headers: async () => { throw new UpstreamAuthError("refused"); } } : {}),
+      fetch: (async () => new Response(held.body, { status: 429 })) as unknown as typeof fetch,
+      claudeRouter: { async lease() {
+        if (++leased > 1) throw new Error("cannot replace");
+        return {
+          account: "fixture", apiCredit: null, moved: null, meter: null,
+          observe: () => true, authFailed() {}, release: () => { released++; },
+        };
+      } },
+    } });
+    const link = makeLink(ssh.spawn, ["anthropic"]);
+    await link.waitReady(2_000);
+    await expect(link.openHttp({ provider: "anthropic", method: "POST", target: "/v1/messages", headers: {} })).rejects.toThrow("cannot replace");
+    expect({ released, cancelled: held.cancelled() }).toEqual({ released: 1, cancelled: refusal === "limit" });
+  });
+
   test("the remote waits for a backed-up connection before sending more", async () => {
     const drain = { needs: true, waiters: [] as Array<() => void> };
     const ssh = fakeSsh({ drain, deps: { auth: stubAuth(), fetch: (async () => new Response(sseBody(["one", "two", "three"]).body)) as unknown as typeof fetch } });

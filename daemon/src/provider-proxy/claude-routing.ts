@@ -33,6 +33,7 @@ import {
   markApiCreditThrottled,
   type ApiCreditKey,
 } from "../providers/anthropic/api-credits";
+import { createAbortError, raceAbort } from "../abort";
 import { log } from "../log";
 
 /** Assignment keys of proxied conversations start with this. */
@@ -90,7 +91,11 @@ export function createProxiedClaudeRouter(deps: ProxiedClaudeRouterDeps = {}): P
       const key = conversation ?? undefined;
       const previous = key ? getConversationAccount(key)?.account ?? null : null;
       const fable = isFableModel(options.model);
-      const decision = await route(key, signal, options.model ?? undefined);
+      // A sign-in probe can outlive this stream. Its result must not move a
+      // conversation that has already started its next request.
+      if (signal?.aborted) throw createAbortError();
+      const decision = await raceAbort(route(key, signal, options.model ?? undefined), signal);
+      if (signal?.aborted) throw createAbortError();
       const account = decision.account;
       const apiCredit = options.apiCredits ? decision.apiCredit ?? null : null;
       if (apiCredit) {
