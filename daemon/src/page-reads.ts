@@ -9,6 +9,7 @@
  * only if the chat is still what the worker read (conversations.ts).
  */
 import { existsSync } from "node:fs";
+import { readAheadSlot } from "./chat-read-ahead";
 import type { DisplayBlocksRequest } from "./display-blocks";
 import type { HistoryWindowOptions } from "./history-pagination";
 import { log } from "./log";
@@ -45,7 +46,7 @@ export interface ReadBlocks {
   revision: string | null;
   storedMessageCount: number | null;
 }
-export type PageWorkerRequest = { type: "start"; path: string } | { type: "read"; read: number; request: PagesRequest }
+export type PageWorkerRequest = { type: "start"; path: string; readAhead: Int32Array } | { type: "read"; read: number; request: PagesRequest }
   | { type: "blocks"; read: number; id: string; request: DisplayBlocksRequest };
 export type PageWorkerResponse = { ready: true } | { read: number; first: FirstPage } | { read: number; older: PageAnswer }
   | { read: number; blocks: ReadBlocks } | { read: number; error: string };
@@ -129,7 +130,7 @@ export class PageReader {
     };
     worker.onerror = event => { if (this.worker === worker) this.end(event.message); };
     worker.addEventListener("close", () => { if (this.worker === worker) this.end("worker exited"); });
-    worker.postMessage({ type: "start", path: this.path } satisfies PageWorkerRequest);
+    worker.postMessage({ type: "start", path: this.path, readAhead: readAheadSlot(this.path) } satisfies PageWorkerRequest);
     return worker;
   }
 

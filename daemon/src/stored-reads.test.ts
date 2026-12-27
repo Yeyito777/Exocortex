@@ -4,6 +4,8 @@ import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createConversation, type Conversation } from "./messages";
+import { loadConversationOffThread, stopConversationLoader } from "./conversation-loader";
+import { PageReader, pageRequest } from "./page-reads";
 import type { Event } from "./protocol";
 import { DaemonServer, type ConnectedClient } from "./server";
 import { SqliteConversationStore } from "./sqlite-conversation-store";
@@ -60,19 +62,46 @@ async function connected() {
 }
 const until = async (done: () => boolean) => { for (let i = 0; i < 1000 && !done(); i++) await Bun.sleep(5); expect(done()).toBe(true); };
 
+function descriptors(): number {
+  return readdirSync("/proc/self/fd").filter(fd => {
+    try { return readlinkSync(`/proc/self/fd/${fd}`) === path; } catch { return false; }
+  }).length;
+}
+
 test.skipIf(process.platform !== "linux")("recycling the whole-chat worker does not accumulate database descriptors", async () => {
   const conv = chat(1);
   const readOnce = async () => {
     const read = (await openWholeDisplay(conv.id, path))!;
     while (await read.next()) { /* exhaust the snapshot */ }
     stopStoredReads();
-    return readdirSync("/proc/self/fd").filter(fd => {
-      try { return readlinkSync(`/proc/self/fd/${fd}`) === path; } catch { return false; }
-    }).length;
+    return descriptors();
   };
   const first = await readOnce();
   expect(await readOnce()).toBe(first);
 });
+
+test.skipIf(process.platform !== "linux")("replacement page and load workers reuse descriptors while a whole chat is open", async () => {
+  const conv = chat(1);
+  const paused = (await openWholeDisplay(conv.id, path))!;
+  const reader = new PageReader(path, 10_000);
+  const readOnce = async () => {
+    try {
+      const page = await reader.read({ id: conv.id, first: pageRequest(1, undefined, { byteBudget: 65536 }) });
+      expect(page?.page?.entries.length).toBeGreaterThan(0);
+      const loaded = await loadConversationOffThread(conv.id, true, path);
+      expect(loaded?.conversation.messages.length).toBe(conv.messages.length);
+      return descriptors();
+    } finally {
+      reader.stop();
+      stopConversationLoader();
+    }
+  };
+  try {
+    const first = await readOnce();
+    expect(await readOnce()).toBe(first);
+    expect(await paused.next()).not.toBeNull();
+  } finally { paused.close(); }
+}, 15_000);
 
 test("a whole chat and its tool output read in pieces are what one read gives, as of the read's start", async () => {
   const conv = chat(200);

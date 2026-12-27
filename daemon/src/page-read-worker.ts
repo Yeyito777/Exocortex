@@ -3,20 +3,22 @@ import type { PageWorkerRequest, PageWorkerResponse } from "./page-reads";
 import { SqliteConversationStore } from "./sqlite-conversation-store";
 
 let path: string;
+let readAhead: Int32Array;
 let store: SqliteConversationStore | undefined;
+const openStore = () => new SqliteConversationStore({ path, readonly: true, readAhead });
 
 const post = (response: PageWorkerResponse, transfer: ArrayBuffer[] = []) => globalThis.postMessage(response, { transfer });
 const encoder = new TextEncoder();
 
 globalThis.onmessage = ({ data }: MessageEvent<PageWorkerRequest>) => {
   if (data.type === "start") {
-    ({ path } = data);
-    try { store = new SqliteConversationStore({ path, readonly: true, readAhead: true }); } catch { /* the first read tries again, and tells */ }
+    ({ path, readAhead } = data);
+    try { store = openStore(); } catch { /* the first read tries again, and tells */ }
     post({ ready: true });
     return;
   }
   try {
-    store ??= new SqliteConversationStore({ path, readonly: true, readAhead: true });
+    store ??= openStore();
     if (data.type === "blocks") {
       const { ranges, truncated, revision, storedMessageCount } = store.readDisplayBlocks(data.id, data.request)
         ?? { ranges: "", truncated: false, revision: null, storedMessageCount: null };

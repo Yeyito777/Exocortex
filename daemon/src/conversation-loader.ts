@@ -2,6 +2,7 @@ import { sqliteConversationStorePath, type SqliteConversationStore } from "./sql
 import { existsSync } from "node:fs";
 import { performanceProfilingEnabled } from "@exocortex/shared/config";
 import { batchPerTick } from "./batch-per-tick";
+import { readAheadSlot } from "./chat-read-ahead";
 import { job } from "./freeze-monitor";
 import { log } from "./log";
 import type { StoredMessage } from "./messages";
@@ -131,7 +132,7 @@ export async function loadConversationOffThread(id: string, full = false, path =
   rememberLane(key, lane);
   activeLoads.set(key, (activeLoads.get(key) ?? 0) + 1);
   try {
-    const response = await rpc({ type: "load", id, full, short, path }, lane);
+    const response = await rpc({ type: "load", id, full, short, path, readAhead: readAheadSlot(path) }, lane);
     if (!("result" in response)) throw new Error("Invalid conversation loader response");
     if (response.result?.window) owners.set(response.result.window.handle, lane);
     return response.result ?? null;
@@ -147,7 +148,7 @@ export async function prefetchConversation(id: string, path = sqliteConversation
   backgroundKey = key;
   rememberLane(key, 1);
   try {
-    const response = await rpc({ type: "prefetch", id, path }, 1);
+    const response = await rpc({ type: "prefetch", id, path, readAhead: readAheadSlot(path) }, 1);
     return "warmed" in response && response.warmed === true;
   } finally { if (backgroundKey === key) backgroundKey = null; }
 }
@@ -163,7 +164,7 @@ export async function askStoreOffThread<Q extends StoreQuestion>(question: Q, ar
   return response.answer as ReturnType<SqliteConversationStore[Q]>;
 }
 export async function loadToolOutputsOffThread(id: string, toolCallIds?: readonly string[], path = sqliteConversationStorePath()) {
-  const response = await rpc({ type: "tools", id, toolCallIds, path }, chooseLane(keyFor(path, id)));
+  const response = await rpc({ type: "tools", id, toolCallIds, path, readAhead: readAheadSlot(path) }, chooseLane(keyFor(path, id)));
   if (!("outputs" in response)) throw new Error("Invalid verified archive output response");
   return response.outputs;
 }

@@ -14,7 +14,7 @@
  */
 import type { Database } from "bun:sqlite";
 import { dlopen } from "bun:ffi";
-import { open as openFile, openSync, readSync } from "node:fs";
+import { fstatSync, openSync, readSync, statSync } from "node:fs";
 
 const POSIX_FADV_WILLNEED = 3;
 /** SQLite's page types (file format, "B-tree Pages") of an index, which a WITHOUT ROWID table is stored as. */
@@ -295,30 +295,35 @@ export class RowPages {
 const ASK_BYTES = 128 * 1024;
 let advise: ((file: number, offset: number, length: number, advice: number) => unknown) | undefined;
 /**
- * Never closed: closing any descriptor of the database drops the locks this
- * process holds on it (POSIX), and another program could then delete the log in use.
+ * A worker and its replacements share process descriptors but not their JS
+ * maps. Send them one slot per path (0 until opened, then fd + 1). Open
+ * only on a worker, and only when there are pages to read ahead.
  */
-const files = new Map<string, number>();
+const slots = new Map<string, Int32Array>();
+export function readAheadSlot(path: string): Int32Array {
+  let slot = slots.get(path);
+  if (!slot) slots.set(path, slot = new Int32Array(new SharedArrayBuffer(4)));
+  return slot;
+}
 
-// A worker and its replacements share process descriptors, but not their
-// JS maps. Open once in the parent for short-lived read and copy workers.
-const sharedFiles = new Map<string, Promise<number | undefined>>();
-export function readAheadFile(path: string): Promise<number | undefined> {
-  let file = sharedFiles.get(path);
-  if (!file) {
-    file = new Promise(resolve => openFile(path, "r", (error, fd) => {
-      if (error) sharedFiles.delete(path);
-      resolve(error ? undefined : fd);
-    }));
-    sharedFiles.set(path, file);
+function readerFile(path: string, slot: Int32Array): number {
+  const known = Atomics.load(slot, 0);
+  if (known) {
+    // The database can be replaced while an old snapshot is still open.
+    const opened = fstatSync(known - 1), current = statSync(path);
+    if (opened.dev === current.dev && opened.ino === current.ino) return known - 1;
   }
+  const file = openSync(path, "r");
+  // Simultaneous first reads can each open a file. Keep the first for
+  // subsequent workers. Never close any descriptor: on POSIX that would
+  // drop this process's SQLite locks, even on other connections.
+  Atomics.compareExchange(slot, 0, known, file + 1);
   return file;
 }
 
-export function filePages(path: string, size: number, sharedFile?: number): FilePages {
+export function filePages(path: string, size: number, slot = readAheadSlot(path)): FilePages {
   advise ??= dlopen("libc.so.6", { posix_fadvise: { args: ["i32", "i64", "i64", "i32"], returns: "i32" } }).symbols.posix_fadvise;
-  let file = sharedFile ?? files.get(path);
-  if (file === undefined) files.set(path, file = openSync(path, "r"));
+  const file = readerFile(path, slot);
   return {
     read: (page, into) => page > 0 && readSync(file, into, 0, size, (page - 1) * size) === size,
     ask: (page, count) => {
@@ -347,7 +352,7 @@ export class ChatReadAhead {
   private asked = 0;
   private read = 0;
 
-  constructor(private readonly db: Database, private readonly path: string, private readonly sharedFile?: number) {}
+  constructor(private readonly db: Database, private readonly path: string, private readonly slot?: Int32Array) {}
 
   /** Short loads still count the replay rows and the users before the prompt. */
   countBefore(id: string, sequence: number, kind: "replay" | "user"): void {
@@ -431,7 +436,7 @@ export class ChatReadAhead {
   private open(): void {
     if (this.pages) return;
     const size = this.db.query<{ page_size: number }, []>("PRAGMA page_size").get()!.page_size;
-    this.pages = new RowPages(filePages(this.path, size, this.sharedFile), size);
+    this.pages = new RowPages(filePages(this.path, size, this.slot), size);
     const rootsOf = (names: string[]) => names.flatMap(name =>
       this.db.query<{ rootpage: number }, [string]>("SELECT rootpage FROM sqlite_master WHERE name=?").get(name)?.rootpage ?? []);
     this.roots = rootsOf(["messages", "message_integrity"]);

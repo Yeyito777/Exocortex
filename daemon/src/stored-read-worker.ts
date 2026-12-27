@@ -33,7 +33,7 @@ globalThis.onmessage = ({ data }: MessageEvent<StoredReadRequest>) => {
     if (data.type === "close") { close(id); return; }
     if (data.type === "open") {
       const store = new SqliteConversationStore({
-        path: data.path, readonly: true, readAhead: data.file !== undefined && { file: data.file },
+        path: data.path, readonly: true, readAhead: data.readAhead,
       });
       const items = data.what === "display" ? store.readWholeDisplay(data.id) : store.readAllToolOutputs(data.id);
       reads.set(id, { store, items });

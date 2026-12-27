@@ -151,7 +151,7 @@ export interface SqliteConversationStoreOptions {
   /** A store of its own for rows that go elsewhere; `path` is not used. */
   inMemory?: boolean;
   /** Have the system read a chat's rows ahead of a load, or a page's (chat-read-ahead.ts). */
-  readAhead?: boolean | { file: number };
+  readAhead?: boolean | Int32Array;
   /** The loader sends runtime reads to another thread for adoption. */
   transferRuntimeReads?: boolean;
   /** Test-only schema checkpoint builder. Production always migrates to the latest version. */
@@ -518,7 +518,7 @@ export class SqliteConversationStore implements ConversationRepository {
         try { chmodSync(this.path, 0o600); } catch { /* best effort, especially on Windows */ }
       }
       this.configure();
-      if (options.readAhead) this.ahead = new ChatReadAhead(this.db, this.path, options.readAhead === true ? undefined : options.readAhead.file);
+      if (options.readAhead) this.ahead = new ChatReadAhead(this.db, this.path, options.readAhead === true ? undefined : options.readAhead);
       if (!this.readOnly) this.migrate(options.targetSchemaVersion ?? SCHEMA_VERSION);
       else if (this.db.query<{ version: number }, []>("SELECT MAX(version) AS version FROM schema_migrations").get()?.version !== SCHEMA_VERSION) {
         throw new Error("Archive loader requires the current SQLite schema");

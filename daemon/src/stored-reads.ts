@@ -6,12 +6,12 @@
  * the client has taken the one before (DaemonServer.sendRead).
  */
 import { existsSync } from "node:fs";
-import { readAheadFile } from "./chat-read-ahead";
+import { readAheadSlot } from "./chat-read-ahead";
 import type { WholeDisplayHead } from "./sqlite-conversation-store";
 import { sqliteConversationStorePath } from "./sqlite-conversation-store";
 
 export type StoredReadRequest =
-  | { type: "open"; read: number; what: "display" | "tools"; path: string; id: string; file?: number }
+  | { type: "open"; read: number; what: "display" | "tools"; path: string; id: string; readAhead: Int32Array }
   | { type: "next"; read: number }
   | { type: "close"; read: number };
 export type StoredReadResponse =
@@ -92,9 +92,7 @@ async function openRead<Head>(what: "display" | "tools", id: string, path: strin
   const read = ++nextRead;
   const state: { failure?: string } = {};
   open.set(read, state);
-  const file = process.platform === "linux" ? await readAheadFile(path) : undefined;
-  if (state.failure !== undefined) throw new Error(state.failure);
-  const answer = await ask({ type: "open", read, what, path, id, file });
+  const answer = await ask({ type: "open", read, what, path, id, readAhead: readAheadSlot(path) });
   if (answer.type !== "head" || answer.head === null) { ended(read); return null; }
   return {
     head: answer.head as Head,

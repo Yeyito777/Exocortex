@@ -1,9 +1,9 @@
 import { Database } from "bun:sqlite";
 import { expect, test as anyTest } from "bun:test";
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ChatReadAhead, RowPages, type FilePages } from "./chat-read-ahead";
+import { ChatReadAhead, filePages, RowPages, type FilePages } from "./chat-read-ahead";
 import { heldLocks } from "./held-locks-test-helper";
 
 const test = anyTest.skipIf(process.platform !== "linux");
@@ -197,6 +197,28 @@ test("stays ahead of a reader, starts over with another, and leaves this process
     expect(asked).toEqual(["z 1400-1499", "chat 1400-1499"]);
   } finally { RowPages.prototype.ask = ask; }
   expect(heldLocks([path])).toHaveLength(1);
+}));
+
+test("a replacement database and an earlier copy each keep their own pages", () => withDatabase((db, path, dir) => {
+  const snapshot = join(dir, "snapshot"), copy = join(dir, "copy");
+  db.run("PRAGMA user_version=7");
+  db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+  copyFileSync(path, snapshot);
+  copyFileSync(path, copy);
+  const first = filePages(snapshot, SIZE), earlier = filePages(copy, SIZE);
+  db.run("PRAGMA user_version=9");
+  db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+  copyFileSync(path, snapshot + ".new");
+  renameSync(snapshot + ".new", snapshot);
+  const version = (pages: FilePages) => {
+    const page = Buffer.alloc(SIZE);
+    expect(pages.read(1, page)).toBe(true);
+    return page.readUInt32BE(60); // SQLite header's user_version
+  };
+  expect(version(filePages(snapshot, SIZE))).toBe(9);
+  expect(version(first)).toBe(7);
+  expect(version(earlier)).toBe(7);
+  expect(version(filePages(copy, SIZE))).toBe(7);
 }));
 
 test("stays ahead of a page that goes back through the display", () => withDatabase((db, path) => {

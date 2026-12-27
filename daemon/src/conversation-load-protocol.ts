@@ -47,9 +47,9 @@ export type StoreQuestion = "hasMessageMetadata" | "hasUserTask" | "completedTas
 export type ConversationLoadRequest =
   | { type: "ask"; requestId: number; question: StoreQuestion; args: unknown[]; path: string }
   | { type: "instructions"; requestId: number; id: string; path: string }
-  | { type: "load"; requestId: number; id: string; full: boolean; short: boolean; path: string }
-  | { type: "prefetch"; requestId: number; id: string; path: string }
-  | { type: "tools"; requestId: number; id: string; toolCallIds?: readonly string[]; path: string }
+  | { type: "load"; requestId: number; id: string; full: boolean; short: boolean; path: string; readAhead: Int32Array }
+  | { type: "prefetch"; requestId: number; id: string; path: string; readAhead: Int32Array }
+  | { type: "tools"; requestId: number; id: string; toolCallIds?: readonly string[]; path: string; readAhead: Int32Array }
   | { type: "hash"; requestId: number; window: NonNullable<ConversationLoadResult["window"]>; path: string;
       /** Tail messages from `from` on, or all of them. */
       tail: StoredMessage[]; from?: ArchiveHashCursor }

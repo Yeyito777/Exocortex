@@ -55,9 +55,9 @@ function urgentStore(path: string) {
   if (!store) { store = new SqliteConversationStore({ path, readonly: true }); urgentStores.set(path, store); }
   return store;
 }
-function takeStore(path: string) {
+function takeStore({ path, readAhead }: JobRequest) {
   const index = idleStores.findIndex(store => store.path === path);
-  return index < 0 ? new SqliteConversationStore({ path, readonly: true, readAhead: true, transferRuntimeReads: true }) : idleStores.splice(index, 1)[0];
+  return index < 0 ? new SqliteConversationStore({ path, readonly: true, readAhead, transferRuntimeReads: true }) : idleStores.splice(index, 1)[0];
 }
 function giveStore(store: SqliteConversationStore) {
   idleStores.push(store);
@@ -96,7 +96,7 @@ function admit() {
     // A load of a chat being read waits for that read, and takes its result if it can.
     if (request.type !== "tools" && active.some(job => job.key === key && job.request.type !== "tools")) { i++; continue; }
     queued.splice(i, 1);
-    try { active.push({ request, key, store: takeStore(request.path), turns: 0 }); }
+    try { active.push({ request, key, store: takeStore(request), turns: 0 }); }
     catch (error) { fail(request.requestId, error); }
   }
 }
