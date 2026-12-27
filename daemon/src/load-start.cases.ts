@@ -29,7 +29,7 @@ const builtIn = mkdtempSync(join(tmpdir(), "exo-load-start-"));
 afterAll(() => rmSync(builtIn, { recursive: true, force: true }));
 
 /** A Claude chat of about `rows` rows as turns store it, with notices in its first rows only. Built once, copied per case. */
-async function claudeChat(rows = SHORT_LOAD_MIN_ROWS + 400): Promise<{ store: SqliteConversationStore; conv: Conversation }> {
+async function claudeChat(rows = SHORT_LOAD_MIN_ROWS + SHORT_LOAD_ROWS / 5): Promise<{ store: SqliteConversationStore; conv: Conversation }> {
   if (!built.has(rows)) {
     const conv = createConversation("claude-chat", "anthropic", MODEL, 0, "fixture");
     const add = (...messages: StoredMessage[]) => {
