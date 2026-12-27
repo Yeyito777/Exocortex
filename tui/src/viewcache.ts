@@ -466,9 +466,27 @@ export class ViewCacheStore {
     this.viewBytes -= viewSize(view);
   }
 
+  /** Keep normal LRU order through the older opens. Among the working
+   * set, try older sidebar previews before a chat that was opened or
+   * the most recent preview. Memory tracks reads, disk tracks opens. */
+  private evictionOrder(lru: string[]): string[] {
+    if (this.dir === null) return lru; // No local prefetch.
+    const recent: string[] = [], olderPeeks: string[] = [];
+    let opened = 0, seenPeek = false;
+    while (lru.length && opened < WARM_SET) {
+      const id = lru.pop()!;
+      if (this.entries!.get(id)?.prefetchedOnly) {
+        if (seenPeek) { olderPeeks.push(id); continue; }
+        seenPeek = true;
+      } else opened++;
+      recent.push(id);
+    }
+    return lru.concat(olderPeeks.reverse(), recent.reverse());
+  }
+
   private trimMemory(): void {
     if (this.viewBytes <= this.memoryBytes) return;
-    for (const convId of [...this.views.keys()]) {
+    for (const convId of this.evictionOrder([...this.views.keys()])) {
       if (this.viewBytes <= this.memoryBytes) return;
       if (this.dir === null) this.remove(convId);
       else if (!this.unwritten.has(convId)) this.drop(convId);
@@ -477,19 +495,11 @@ export class ViewCacheStore {
 
   private evict(): void {
     const entries = this.entries!;
-    while (entries.size > this.limits.maxEntries || (entries.size > 0 && this.bytes > this.limits.maxBytes)) {
-      let oldest: string | null = null;
-      let oldestPeek: string | null = null;
-      let opened = 0;
-      for (const [id, entry] of entries) {
-        if (oldest === null || entry.usedAt < entries.get(oldest)!.usedAt) oldest = id;
-        if (!entry.prefetchedOnly) opened++;
-        else if (oldestPeek === null || entry.usedAt < entries.get(oldestPeek)!.usedAt) oldestPeek = id;
-      }
-      // Give the latest selection its usual place in the LRU, but don't
-      // let older unclicked previews displace the chats kept current.
-      const olderPeeks = entries.size - opened > 1;
-      this.remove(opened <= WARM_SET && olderPeeks ? oldestPeek! : oldest!);
+    if (entries.size <= this.limits.maxEntries && this.bytes <= this.limits.maxBytes) return;
+    const lru = [...entries].sort((a, b) => a[1].usedAt - b[1].usedAt).map(([id]) => id);
+    for (const id of this.evictionOrder(lru)) {
+      this.remove(id);
+      if (entries.size <= this.limits.maxEntries && this.bytes <= this.limits.maxBytes) return;
     }
   }
 }

@@ -953,6 +953,25 @@ describe("copies kept current by pushes", () => {
     expect(store.get("b")).toBeNull();
   });
 
+  test("parsed copies keep recent opens and the newest preview when hovering a long list", async () => {
+    const dir = tempDir();
+    const first = new ViewCacheStore(dir);
+    first.put(view("opened"), 1_000);
+    await first.flush();
+    const bytes = statSync(join(dir, "opened@e.1@f.json")).size;
+    const store = new ViewCacheStore(dir, undefined, undefined, 2.5 * bytes);
+    await store.warm(2);
+    for (let i = 0; i < 8; i++) {
+      store.put(view("peek" + i), 2_000 + i, true);
+      await store.flush();
+    }
+    expect(store.ids()).toHaveLength(9);
+    rmSync(dir, { recursive: true });
+    expect(store.get("opened")?.convId).toBe("opened");
+    expect(store.get("peek7")?.convId).toBe("peek7");
+    expect(store.get("peek6")).toBeNull();
+  });
+
   test("warming older copies never makes them more recent than the last conversation opened", async () => {
     const dir = tempDir();
     const first = new ViewCacheStore(dir);
