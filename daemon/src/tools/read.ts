@@ -157,17 +157,20 @@ export async function readImageFile(filePath: string): Promise<ToolResult> {
 
     const rawBytes = await file.arrayBuffer();
     const sizeBytes = rawBytes.byteLength;
-    const base64 = Buffer.from(rawBytes).toString("base64");
+    // ImageMagick reads the file itself when converting it. Use the actual
+    // read length (including short reads) to avoid encoding discarded data.
+    const base64Size = 4 * Math.ceil(sizeBytes / 3);
     const ext = getExtension(filePath);
-
     const mediaType = SUPPORTED_MEDIA_TYPES[ext];
+    const original = mediaType && base64Size <= MAX_BASE64_BYTES ? rawBytes : null;
 
     // Check if we need compression: either too large in bytes, unsupported
     // format, or any dimension exceeds the many-image API limit (2000px).
     const dims = await getImageDimensions(filePath);
     const oversized = dims != null && (dims.width > MAX_DIMENSION_PX || dims.height > MAX_DIMENSION_PX);
 
-    if (base64.length <= MAX_BASE64_BYTES && mediaType && dims && !oversized && isValidImagePayload(mediaType, base64)) {
+    const base64 = original && dims && !oversized ? Buffer.from(original).toString("base64") : null;
+    if (base64 !== null && isValidImagePayload(mediaType, base64)) {
       const validation = await validateImageReadable(filePath);
       if (!validation.ok) {
         return {
@@ -185,15 +188,13 @@ export async function readImageFile(filePath: string): Promise<ToolResult> {
     // Need validation, compression, resize, or conversion to a provider-safe JPEG.
     const reasons: string[] = [];
     if (!mediaType) reasons.push(`format ${ext || "(none)"} needs conversion`);
-    if (base64.length > MAX_BASE64_BYTES) reasons.push(`base64 size ${formatMB(base64.length)} MB exceeds ${formatMB(MAX_BASE64_BYTES)} MB limit`);
+    if (base64Size > MAX_BASE64_BYTES) reasons.push(`base64 size ${formatMB(base64Size)} MB exceeds ${formatMB(MAX_BASE64_BYTES)} MB limit`);
     if (!dims) reasons.push("dimensions/readability could not be verified");
     if (oversized) reasons.push(`dimensions ${dims!.width}×${dims!.height} exceed ${MAX_DIMENSION_PX}px limit`);
-    if (mediaType && base64.length <= MAX_BASE64_BYTES && dims && !oversized && !isValidImagePayload(mediaType, base64)) {
-      reasons.push("payload failed image integrity checks");
-    }
+    if (base64 !== null) reasons.push("payload failed image integrity checks");
     const reason = reasons.join("; ") || "provider-safe validation required";
     log("info", `readImageFile: ${filePath} needs compression (${reason}, format: ${ext})`);
-    const result = await compressImage(filePath, base64.length);
+    const result = await compressImage(filePath, base64Size);
 
     if ("error" in result) {
       return { output: result.error, isError: true };
