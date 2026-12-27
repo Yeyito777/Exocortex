@@ -113,7 +113,7 @@ function findNextMatch(
  * whether it switched.
  */
 function showFoldedMatch(
-  state: RenderState, query: string, cursor: { row: number; col: number }, direction: SearchDirection, shownMatches: number,
+  state: RenderState, query: string, cursor: { row: number; col: number } | null, direction: SearchDirection, shownMatches: number,
 ): boolean {
   if (state.chatFocus === "btw" || state.showTurnWork || state.showToolOutput) return false;
   const folded = { lines: state.historyLines, lineAnchors: state.historyLineAnchors };
@@ -123,8 +123,13 @@ function showFoldedMatch(
   if (matches.length <= shownMatches) return false;
   // A page of just tools or notices has no visible row to map from.
   if (folded.lines.length) {
-    const from = mapHistoryRow(folded, full, Math.max(0, Math.min(cursor.row, folded.lines.length - 1))).row;
-    const match = findNextSortedMatch(matches, rowColToPos(fullIndex, from, cursor.col), direction);
+    // The prompt follows the full history, including any trailing hidden work.
+    let from = fullIndex.buffer.length;
+    if (cursor) {
+      const row = mapHistoryRow(folded, full, Math.max(0, Math.min(cursor.row, folded.lines.length - 1))).row;
+      from = rowColToPos(fullIndex, row, cursor.col);
+    }
+    const match = findNextSortedMatch(matches, from, direction);
     if (match == null || mapHistoryRow(full, folded, posToRowCol(fullIndex, match).row).exact) return false;
   }
   preserveViewportAcrossViewChange(state, () => {
@@ -170,7 +175,7 @@ function getSearchStartPos(search: SearchState, index: SearchIndex): number {
   if (search.originChatFocus === "history" || search.originChatFocus === "btw") {
     return rowColToPos(index, search.savedHistoryCursor.row, search.savedHistoryCursor.col);
   }
-  return Math.max(0, index.buffer.length - 1);
+  return index.buffer.length;
 }
 
 function replaceBarInput(state: RenderState, nextInput: string, nextCursorPos: number): void {
@@ -279,18 +284,14 @@ export function jumpToSearchMatch(state: RenderState, direction: SearchDirection
   let index = buildSearchIndex(state);
   let matches = findAllCaseInsensitiveMatchStarts(index.buffer, search.query);
 
-  const startPos = () => {
-    if (fromPrompt) return Math.max(0, index.buffer.length - 1);
-    // Unfolding remaps the history cursor to a different row.
-    const { cursor } = activeHistorySurface(state);
-    return rowColToPos(index, cursor.row, cursor.col);
-  };
-  const cursor = posToRowCol(index, startPos());
-  if (showFoldedMatch(state, search.query, cursor, direction, matches.length)) {
+  const cursor = () => fromPrompt ? null : activeHistorySurface(state).cursor;
+  if (showFoldedMatch(state, search.query, cursor(), direction, matches.length)) {
     index = buildSearchIndex(state);
     matches = findAllCaseInsensitiveMatchStarts(index.buffer, search.query);
   }
-  const matchPos = findNextSortedMatch(matches, startPos(), direction);
+  // Unfolding can remap the history cursor to a different row.
+  const start = cursor();
+  const matchPos = findNextSortedMatch(matches, start ? rowColToPos(index, start.row, start.col) : index.buffer.length, direction);
   if (matchPos == null) return false;
 
   search.highlightsVisible = true;

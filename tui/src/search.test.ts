@@ -1,15 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import { buildMessageLines } from "./conversation";
 import { stripAnsi } from "./historycursor";
+import { loadTurnWorkPreference, saveTurnWorkPreference } from "./diagnostics";
 import { handleFocusedKey } from "./focus";
 import { handleSidebarSearchBarKey, openSidebarSearchBar } from "./sidebarsearch";
 import { findSearchMatches, getSearchBarViewport, handleSearchBarKey, jumpToSearchMatch, openSearchBar } from "./search";
 import { createInitialState } from "./state";
 import type { RenderState } from "./state";
 
-function setupSearchState(): RenderState {
+function setupSearchState(messages?: RenderState["messages"]): RenderState {
   const state = createInitialState();
-  state.messages = [
+  state.showTurnWork = false;
+  state.messages = messages ?? [
     {
       role: "assistant",
       blocks: [{ type: "text", text: "alpha beta gamma" }],
@@ -20,9 +22,10 @@ function setupSearchState(): RenderState {
       blocks: [{ type: "text", text: "beta delta" }],
       metadata: null,
     },
-  ] as any;
+  ];
 
-  const { lines, wrapContinuation, messageBounds } = buildMessageLines(state, 80);
+  const { lines, lineAnchors, wrapContinuation, messageBounds } = buildMessageLines(state, 80);
+  state.historyLineAnchors = lineAnchors;
   state.historyLines = lines;
   state.historyWrapContinuation = wrapContinuation;
   state.historyMessageBounds = messageBounds;
@@ -90,6 +93,37 @@ describe("chat history search", () => {
     openSearchBar(state, direction);
     handleSearchBarKey(state, { type: "paste", text: "Needle" });
     expect(state.historyCursor).toEqual({ row: 0, col: 1 });
+  });
+
+  test.each(["forward", "backward"] as const)("a %s search from the prompt starts after trailing folded notices", direction => {
+    const previous = loadTurnWorkPreference();
+    const state = setupSearchState([
+      { role: "assistant", blocks: [{ type: "text", text: "Earlier Daemon restarted notice." }], metadata: null },
+      { role: "system", text: "✗ Daemon restarted", color: "error", metadata: null },
+    ]);
+    state.chatFocus = "prompt";
+    try {
+      openSearchBar(state, direction);
+      handleSearchBarKey(state, { type: "paste", text: "Daemon restarted" });
+      handleSearchBarKey(state, { type: "enter" });
+      expect(state.showTurnWork).toBe(direction === "backward");
+      expect(stripAnsi(state.historyLines[state.historyCursor.row])).toContain(
+        direction === "backward" ? "✗ Daemon restarted" : "Earlier Daemon restarted",
+      );
+    } finally {
+      saveTurnWorkPreference(previous);
+    }
+  });
+
+  test("a backward search from the prompt includes the last character", () => {
+    const state = setupSearchState();
+    state.historyLines = ["x x"];
+    state.chatFocus = "prompt";
+    openSearchBar(state, "backward");
+    handleSearchBarKey(state, { type: "char", char: "x" });
+    expect(state.historyCursor).toEqual({ row: 0, col: 2 });
+    handleSearchBarKey(state, { type: "enter" });
+    expect(state.historyCursor).toEqual({ row: 0, col: 2 });
   });
 
   test("live search moves the history cursor and Escape restores it", () => {
