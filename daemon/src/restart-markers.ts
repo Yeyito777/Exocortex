@@ -30,7 +30,7 @@ interface InterruptedStreamsFile {
 interface InterruptedTurn {
   turnId?: string;
   /** The report can retire before the interrupted child's history is readable. */
-  verifyTask?: { id: string; startedAt: number };
+  verifyTask?: { id: string; startedAt: number; cancelled?: true };
   /** Prevent the detached relay from independently reviving a stopped turn. */
   stopped?: true;
 }
@@ -73,12 +73,15 @@ function decodeTurns(file: Partial<InterruptedStreamsFile>): InterruptedTurns {
       turns.set(id, { turnId, stopped: true });
       continue;
     }
-    const turn = turns.get(id);
-    if (!turn) continue;
-    if (turnId) turn.turnId = turnId;
     const task = entry?.verifyTask;
+    const turn = turns.get(id);
+    if (turn && turnId) turn.turnId = turnId;
     if (typeof task?.id === "string" && task.id && Number.isFinite(task.startedAt)) {
-      turn.verifyTask = { id: task.id, startedAt: task.startedAt };
+      // A task-scoped cancellation is absent from the unconditional replay
+      // list, including for older daemons. A later owner turn may still win.
+      const verifyTask = { id: task.id, startedAt: task.startedAt };
+      if (task.cancelled === true) turns.set(id, { turnId, verifyTask: { ...verifyTask, cancelled: true } });
+      else if (turn) turn.verifyTask = verifyTask;
     }
   }
   return turns;
@@ -104,7 +107,7 @@ export function preparedTurns(): InterruptedTurns {
 }
 
 export function replayIds(turns: InterruptedTurns): string[] {
-  return [...turns].filter(([, turn]) => !turn.stopped).map(([id]) => id);
+  return [...turns].filter(([, turn]) => !turn.stopped && !turn.verifyTask?.cancelled).map(([id]) => id);
 }
 
 export function readInterruptedStreamIds(): string[] {

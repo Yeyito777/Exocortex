@@ -972,6 +972,96 @@ describe("quiet subagent notices", () => {
     },
   );
 
+  test.each(["task", "legacy", "sidecar only", "new prompt", "new journal", "manual replay", "stale notice", "unreadable again", "retry", "held replacement", "active replacement", "completed"])(
+    "a native abort cancels just the task left unreadable at restart (%s)", async mode => {
+      const { top, child, grandchild, runtime, server, handle } = family();
+      const markers = await import("./restart-markers");
+      const store = await import("./conversations");
+      const [{ id, task, childStartedAt }] = listPendingSubagentNotifications({ childConvId: child });
+      appendMessages(child, [createStoredUserMessage(task, "gpt-5.4", childStartedAt)]);
+      if (mode === "new prompt" || mode === "manual replay" || mode === "completed") {
+        appendMessages(child, [{ role: "assistant", content: "done", metadata: {
+          startedAt: childStartedAt, endedAt: 2, model: "gpt-5.4", tokens: 1,
+          subagentTaskResult: id, subagentTaskTurnId: "old",
+        } }]);
+        if (mode === "new prompt") appendMessages(child, [createStoredUserMessage("owner", "gpt-5.4", 3)]);
+      }
+      const path = pendingSubagentNotificationsPath(), tmp = `${markers.interruptedStreamsPath()}.${process.pid}.tmp`;
+      try {
+        await diskSettled(path);
+        const old = readFileSync(path, "utf8");
+        const turnId = mode === "legacy" ? undefined : mode === "manual replay" ? "manual" : "old";
+        if (mode !== "sidecar only") writeInterruptedTurns(new Map([[child, { turnId }]]));
+        resetConversationActivityForTest();
+        const progress = new Map([[id, { unreadable: { childConvId: child, startedAt: childStartedAt } }]]);
+        expect(recoverInterruptedStreams(server as never, [], progress)).toEqual([]);
+        expect(getConversationActivityCounts(top).subagentCount).toBe(1);
+        if (mode === "new journal") writeInterruptedTurns(new Map([[child, { turnId: "replacement" }]]));
+        const abort = () => getExocortexToolRuntime(server as never)!.execute({ abort: child }, top);
+        if (mode === "retry") {
+          mkdirSync(tmp);
+          const failed = await abort();
+          expect(failed.isError).toBe(true);
+          expect(failed.output).toContain("could not save");
+          rmSync(tmp, { recursive: true });
+        }
+        if (mode.endsWith("replacement")) {
+          const disk = await import("./disk-queue"), settle = disk.diskSettled;
+          const gate = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>();
+          const wait = spyOn(disk, "diskSettled").mockImplementationOnce(async (...args) => {
+            entered.resolve();
+            await gate.promise;
+            await settle(...args);
+          });
+          try {
+            const stop = abort();
+            await Promise.race([entered.promise, stop]);
+            expect(wait).toHaveBeenCalled();
+            expect(getConversationActivityCounts(top).subagentCount).toBe(0);
+            const next = runtime.begin({ convId: top }, child, "next", 9, 1, true);
+            setSubagentActive(top, child, true, { title: "next", startedAt: 9 });
+            if (mode === "held replacement") {
+              setSubagentActive(child, grandchild, true, { title: "lane", startedAt: 10 });
+              runtime.complete(child, text("Holding."));
+            } else setActiveJob(child, new AbortController(), 9);
+            gate.resolve();
+            expect((await stop).isError).toBe(false);
+            expect(listPendingSubagentNotifications({ childConvId: child })).toMatchObject([{
+              id: next.id, state: mode === "held replacement" ? "held" : "running",
+            }]);
+            expect(getConversationActivityCounts(top).subagentCount).toBe(1);
+            return;
+          } finally {
+            gate.resolve();
+            wait.mockRestore();
+          }
+        }
+        const stopped = await abort();
+        expect(stopped.isError).toBe(false);
+        if (mode !== "retry") expect(JSON.parse(stopped.output)).toMatchObject({ status: "aborted" });
+        expect(getConversationActivityCounts(top).subagentCount).toBe(0);
+        expect(markers.readInterruptedStreamIds()).toEqual(mode === "new journal" ? [child] : []);
+        if (mode === "stale notice") writeFileSync(path, old);
+        reloadPendingSubagentNotifications();
+        if (mode === "unreadable again") {
+          const read = spyOn(store, "completedTaskReply").mockImplementation(() => { throw new Error("unavailable"); });
+          try {
+            expect(recoverInterruptedStreams(server as never)).toEqual([]);
+            expect(markers.readInterruptedTurns().has(child)).toBe(true);
+          } finally { read.mockRestore(); }
+        }
+        const later = ["new prompt", "new journal", "manual replay"].includes(mode);
+        expect(recoverInterruptedStreams(server as never)).toEqual(later ? [child] : []);
+        expect(listPendingSubagentNotifications({ childConvId: child })).toEqual([]);
+        expect(markers.readInterruptedTurns().size).toBe(0);
+      } finally {
+        if (mode === "retry") rmSync(tmp, { recursive: true, force: true });
+        clearInterruptedStreamIds();
+        await handle.stop();
+      }
+    },
+  );
+
   test("a verified absent prompt is not read again after consuming restart markers", async () => {
     const { child, grandchild, server, handle } = family();
     const store = await import("./conversations");

@@ -105,7 +105,7 @@ import {
 } from "./subagent-notifications";
 import { beginDaemonShutdown, getDaemonShutdownMode } from "./daemon-lifecycle";
 import { directSendStored, noteDirectSendStored, runDirectSendOnce } from "./direct-send";
-import { acceptStreamStop, prepareCatchableShutdownForReplay } from "./restart-recovery";
+import { acceptStreamStop, cancelDeferredTaskReplays, prepareCatchableShutdownForReplay } from "./restart-recovery";
 import { PREPARE_RESTART_MAX_SETTLE_MS, writeActiveGoalRestartMarker } from "./restart-markers";
 import { buildBackgroundTaskNotificationText } from "./background-task-notifications";
 import { configureChronoService, cancelDeferredChronoSleep, hasPendingDeferredChronoSleep } from "./chrono-service";
@@ -1345,6 +1345,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     },
     beginParentNotification: notificationRuntime.begin,
     recordStreamStop: convId => acceptStreamStop({ type: "abort", convId, reason: "user" }),
+    cancelDeferredTaskReplays,
     completeParentNotification: notificationRuntime.complete,
     retargetNotifications: notificationRuntime.retarget,
     cannotStart: (provider) => {

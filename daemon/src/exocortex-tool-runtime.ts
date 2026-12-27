@@ -54,6 +54,7 @@ export interface ExocortexToolRuntimeDependencies {
   retargetNotifications?(childConvId: string, fromParentId: string, toParentId: string, subagentMaxDepth: number | null): number;
   /** Retract a prepared replay or stop an adopted session while its handoff is still identifiable. */
   recordStreamStop?(convId: string): void;
+  cancelDeferredTaskReplays?(cancelled: ReadonlyMap<string, string>): void;
   completeParentNotification?(childConvId: string, outcome: AssistantTurnOutcome): void;
   notifyParent?(parentConvId: string, childConvId: string, task: string, outcome: AssistantTurnOutcome): void;
   cannotStart?(provider: ProviderId): string | null;
@@ -189,6 +190,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
   // A second abort can arrive before the first cancellation is stored, or
   // after its write failed. In both cases the sleeper is already gone in memory.
   let unsavedSleepStop: symbol | undefined;
+  const unsavedTaskStops = new Map<string, string>(); // notification ID -> conversation ID
   /**
    * Stop a conversation's turn (live or suspended) and pause an active goal.
    * Automated input already queued for it (a parent's message, a
@@ -198,9 +200,15 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
    * it and gets this result, so no "stopped" notice follows.
    */
   const abortConversation = (convId: string): "aborted" | "paused" | "idle" => {
-    // A held notice's child is idle but listed as working; it is no longer.
+    // No turn callback will clear a task that recovery could not read.
+    const idle = !convStore.isStreaming(convId) && !hasPendingDeferredChronoSleep(convId);
+    let endedPending = false;
     for (const record of cancelRunningSubagentNotifications(convId)) {
-      if (record.state === "held" && record.trackAsSubagent) track(record.parentConvId, convId, false);
+      if (record.state === "running" && idle) {
+        unsavedTaskStops.set(record.id, convId);
+        endedPending = true;
+      }
+      if ((record.state === "held" || idle) && record.trackAsSubagent) track(record.parentConvId, convId, false);
     }
     // Delivery can be suspended during an unwind. Those entries still exist on disk.
     discardAbortedInputs(convId);
@@ -225,7 +233,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
     const endedSuspended = cancelSuspendedTurn(server, convId);
     if (endedSuspended) unsavedSleepStop = Symbol();
     controller?.abort();
-    return controller || admitting || endedSuspended ? "aborted" : pausing ? "paused" : "idle";
+    return controller || admitting || endedSuspended || endedPending ? "aborted" : pausing ? "paused" : "idle";
   };
   /**
    * Move subagents (and everything under them) under another parent. All
@@ -670,6 +678,8 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
           // Signal the whole tree before waiting. A successful abort must not
           // leave any of its queued work, reports or sleepers to start it again.
           try {
+            deps.cancelDeferredTaskReplays?.(unsavedTaskStops);
+            unsavedTaskStops.clear();
             await Promise.all([
               convStore.queuedChangesStored(), pendingSubagentNotificationsStored(),
               diskSettled(liveTurnsPath(), refreshRestartRecoverableJobs),

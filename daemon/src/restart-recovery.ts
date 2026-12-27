@@ -32,6 +32,7 @@ import { setSubagentActive } from "./conversation-activity";
 import { subagentTaskLabel } from "./subagent-policy";
 import { describeSubagentPendingWork, subagentAwaitsWake } from "./subagent-pending-work";
 import {
+  acknowledgeSubagentNotification,
   canFinishSubagentAdmission,
   clearPendingSubagentNotifications,
   getSubagentNotificationRuntime,
@@ -100,6 +101,21 @@ function trackReplay<T extends AssistantTurnOutcome>(
 // on disk. A newly admitted prompt supersedes only that chat's old record.
 // Successful boots never need synchronous marker I/O on this path.
 let unconsumedRecovery = false;
+
+/** An unreadable journal may belong to a later owner prompt. Cancel only
+ * the named task and let the next readable boot check that distinction. */
+export function cancelDeferredTaskReplays(cancelled: ReadonlyMap<string, string>): void {
+  if (!unconsumedRecovery || !cancelled.size) return;
+  const turns = readInterruptedTurns();
+  let changed = false;
+  for (const [taskId, id] of cancelled) {
+    const task = turns.get(id)?.verifyTask;
+    if (task?.id !== taskId || task.cancelled) continue;
+    task.cancelled = true;
+    changed = true;
+  }
+  if (changed) writeInterruptedTurns(turns);
+}
 
 export function journalLiveTurns(ids: string[]): void {
   if (unconsumedRecovery && ids.length && !getDaemonShutdownMode()) {
@@ -341,6 +357,7 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
   // so a second boot cannot start the task again.
   let settledStop = false;
   for (const [id, turn] of interrupted) {
+    if (turn.verifyTask?.cancelled && acknowledgeSubagentNotification(turn.verifyTask.id)) settledStop = true;
     if (!turn.stopped) continue;
     const { ready, removed } = settlePendingSubagentNotifications(id, { ok: false, aborted: true, blocks: [] });
     if (ready.length || removed.length) settledStop = true;
@@ -375,13 +392,17 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
   // A previous startup may have paid the report before it could check
   // whether this journal entry belonged to the finished task or a later turn.
   for (const [id, { verifyTask, stopped }] of interrupted) {
-    if (!verifyTask || stopped || checked.has(verifyTask.id) || !convStore.hasConversation(id)) continue;
+    if (!verifyTask || stopped || (!verifyTask.cancelled && checked.has(verifyTask.id)) || !convStore.hasConversation(id)) continue;
     try {
       const reply = convStore.completedTaskReply(id, verifyTask.startedAt, verifyTask.id);
-      if (reply) markFinished(id, reply);
+      if (reply) {
+        markFinished(id, reply);
+        if (verifyTask.cancelled && !finishedTurns.has(id)) convIds.push(id);
+      }
     } catch (error) {
       log("error", `restart-recovery: still cannot verify interrupted task in ${id}: ${error}`);
       unreadable.set(id, verifyTask);
+      if (verifyTask.cancelled) convIds.push(id); // Retain the unresolved check below.
     }
   }
   const runningNotifications = persistedRunningNotifications.filter((record) => {
