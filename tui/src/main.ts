@@ -2076,27 +2076,8 @@ function completePendingVoiceTranscription(submission: SubmittedVoiceTranscripti
     // Ctrl-W can recall the clip and a route change can retire it.
     if (!pendingVoiceSubmissions.has(submission)) return;
     if (failure === null) return sendVoiceTranscript(submission, finalText);
-    restoreVoiceTranscript(submission, finalText, failure);
+    failPendingVoiceTranscription(submission, failure, finalText, true);
   });
-}
-
-function restoreVoiceTranscript(submission: SubmittedVoiceTranscription, finalText: string, failure: string): void {
-  const visible = isPendingVoiceVisible(submission);
-  pendingVoiceSubmissions.delete(submission);
-  removePendingVoiceEcho(submission);
-  if (submission.convId) {
-    restoreRefusedPrompt(state, { convId: submission.convId, startedAt: submission.startedAt,
-      message: { ...submission.message, text: finalText } }, failure);
-  } else if (!visible) {
-    state.keptDrafts.set({ ...submission.message, text: finalText }, null);
-    pushSystemMessage(state, `✗ Message not sent. Kept in this window. ${failure}`, theme.error);
-  } else {
-    state.inputBuffer = state.inputBuffer ? `${state.inputBuffer}\n${finalText}` : finalText;
-    state.cursorPos = state.inputBuffer.length;
-    state.pendingImages.push(...(submission.images ?? []));
-  }
-  invalidateHistoryRenderCache(state);
-  scheduleRender();
 }
 
 /** The local recorder can finish while its chat is hidden or its link
@@ -2135,7 +2116,7 @@ function sendVoiceTranscript(submission: SubmittedVoiceTranscription, finalText:
     effort: submission.effort, fastMode: submission.fastMode, pendingAI: null,
   });
   if (inlineCommands.error) {
-    restoreVoiceTranscript(submission, finalText, inlineCommands.error);
+    failPendingVoiceTranscription(submission, inlineCommands.error, finalText, visible);
     return;
   }
   syncInlineCommandChanges(inlineCommands, submission.convId);
@@ -2261,21 +2242,29 @@ function sendVoiceTranscript(submission: SubmittedVoiceTranscription, finalText:
   scheduleRender();
 }
 
-function failPendingVoiceTranscription(submission: SubmittedVoiceTranscription, message: string, recovery: string): void {
+function failPendingVoiceTranscription(
+  submission: SubmittedVoiceTranscription, reason: string, recovery: string, alreadyReported = false,
+): void {
   const visible = isPendingVoiceVisible(submission);
   const occupied = state.inputBuffer || state.pendingImages.length || state.replyTarget || state.queuePrompt;
-  if (visible && occupied) {
-    // New typing and its attachments belong to a different message.
-    pendingVoiceSubmissions.delete(submission);
-    removePendingVoiceEcho(submission);
-    state.keptDrafts.set({ ...submission.message, text: recovery }, submission.convId);
-    invalidateHistoryRenderCache(state);
-    scheduleRender();
+  pendingVoiceSubmissions.delete(submission);
+  removePendingVoiceEcho(submission);
+  const message = { ...submission.message, text: recovery };
+  if (visible ? occupied : !submission.convId) {
+    // Never join a failed correction (including its images and reply) to
+    // newer typing, even when transcription beat the original edit receipt.
+    state.keptDrafts.set(message, submission.convId);
+    if (alreadyReported) pushSystemMessage(state, "Message not sent. Draft kept.", theme.warning);
+  } else if (submission.convId) {
+    restoreRefusedPrompt(state, { convId: submission.convId, startedAt: submission.startedAt, message }, reason);
   } else {
-    restoreVoiceTranscript(submission, recovery, message);
-    if (!visible && !submission.convId) return;
+    state.inputBuffer = recovery;
+    state.cursorPos = recovery.length;
+    state.pendingImages.push(...(submission.images ?? []));
   }
-  pushSystemMessage(state, `✗ Message not sent. Draft kept. ${message}`, theme.error);
+  if (!alreadyReported) pushSystemMessage(state, `✗ Message not sent. Draft kept. ${reason}`, theme.error);
+  invalidateHistoryRenderCache(state);
+  scheduleRender();
 }
 
 function recallSelectedPendingVoiceTranscription(): boolean {

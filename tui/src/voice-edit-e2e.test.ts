@@ -60,6 +60,32 @@ for (const queued of [true, false]) {
     expect(sends()).toEqual([expect.objectContaining({ type: "send_message", convId, text: expect.stringContaining("spoken change") })]);
   }, 15_000);
 
+  test(`a refused dictated ${operation} keeps the correction separate from newer typing`, async () => {
+    if (process.platform === "win32") return;
+    const { proc, finish, decline, sends, prompt, rows, broadcast, images } = await dictateEdit(queued, queued);
+    proc.stdin.write("\x1b[200~newer words\x1b[201~");
+    await waitFor(() => prompt().includes("newer words"));
+    await finish();
+    await decline();
+    broadcast({ type: "auth_status", message: "receipt processed" });
+    await waitFor(() => rows().includes("receipt processed"));
+    expect(sends()).toEqual([]);
+    expect(prompt()).toContain("newer words");
+    expect(prompt()).not.toContain("spoken change");
+    proc.stdin.write("\x17");
+    await waitFor(() => rows().includes("Edit message:"));
+    proc.stdin.write("\r");
+    await waitFor(() => !rows().includes("Edit message:"));
+    expect(prompt()).toContain("spoken change");
+    expect(prompt()).not.toContain("newer words");
+    expect(sends()).toEqual([]);
+    if (queued) {
+      proc.stdin.write("\r");
+      await waitFor(() => sends().length);
+      expect(sends()).toEqual([expect.objectContaining({ type: "send_message", text: expect.stringContaining("spoken change"), images })]);
+    }
+  }, 15_000);
+
   for (const before of [true, false]) test(`a refused ${operation} ${before ? "before" : "after"} transcription returns the correction`, async () => {
     if (process.platform === "win32") return;
     const { finish, decline, sends, prompt } = await dictateEdit(queued);
