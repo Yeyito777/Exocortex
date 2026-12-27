@@ -1008,6 +1008,12 @@ describe("bash intentional background-task stop detection", () => {
     expect(intentionalBackgroundTaskStopPidsForTest("taskkill /T /F /PID 1234")).toEqual([1234]);
   });
 
+  test("compact probes and job control options still need completion notifications", () => {
+    expect(intentionalBackgroundTaskStopPidsForTest("kill -n0 1234; /bin/kill -s0 5678; kill -00 42")).toEqual([]);
+    expect(intentionalBackgroundTaskStopPidsForTest("/bin/kill -sCONT 1234; /bin/kill -sSIGSTOP 5678")).toEqual([]);
+    expect(intentionalBackgroundTaskStopPidsForTest("kill -n9 1234; /bin/kill -sTERM 5678")).toEqual([1234, 5678]);
+  });
+
   test("job control signals and window updates leave tasks running", () => {
     expect(intentionalBackgroundTaskStopPidsForTest("kill -STOP -- -1234; kill -s SIGCONT 1234")).toEqual([]);
     expect(intentionalBackgroundTaskStopPidsForTest("kill --signal=WINCH 1234")).toEqual([]);

@@ -107,6 +107,10 @@ for (const signal of ["SIGSTOP", "SIGTSTP", "SIGCONT", "SIGTTIN", "SIGTTOU", "SI
   if (number !== undefined) nonTerminatingSignals.add(String(number));
 }
 
+function isNonTerminatingSignal(signal: string): boolean {
+  return nonTerminatingSignals.has(signal.toUpperCase().replace(/^0+(?=\d)/, ""));
+}
+
 /**
  * Extract literal PIDs from direct process-termination commands.
  *
@@ -152,7 +156,10 @@ export function intentionalBackgroundTaskStopPidsForTest(command: string): numbe
       if (!arg.startsWith("-")) return false;
       const signal = arg === "-s" || arg === "-n" || arg === "--signal"
         ? options[index + 1] : arg.replace(/^(?:--signal=|-)/, "");
-      return !!signal && nonTerminatingSignals.has(signal.toUpperCase());
+      if (!signal) return false;
+      // Bash accepts -n0, and /bin/kill accepts -s0 and -sCONT. Check
+      // the whole signal too, since -stop and -sigcont are names.
+      return isNonTerminatingSignal(signal) || (/^-[ns]/.test(arg) && isNonTerminatingSignal(arg.slice(2)));
     })) continue;
 
     let afterOptions = false;
