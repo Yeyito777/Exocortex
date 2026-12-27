@@ -22,7 +22,7 @@ import { pendingTurnNotices, turnNoticeMessages, type TurnNotice } from "../turn
 import { geminiProxyAlias, reportGeminiProxy } from "../providers/gemini/transport";
 import { isProxyableProvider } from "@exocortex/shared/provider-proxy";
 import { getAuthInfo, hasConfiguredCredentials } from "../auth";
-import { getLastUsage, handleUsageHeaders } from "../usage";
+import { consumeUsageReset, getLastUsage, handleUsageHeaders } from "../usage";
 import { configuredProviderProxies, ProviderProxyManager, setActiveProviderProxyManager } from "./manager";
 import { proxiedProviderUrl, providerProxyRoute, resetProviderProxyRoutesForTest } from "./route";
 import { fakeSsh, loggedIn, stubAuth } from "./testing";
@@ -218,7 +218,34 @@ describe("/proxy manager", () => {
     expect(await manager.ready("anthropic")).toEqual(loggedIn);
   });
 
-  test("retiring a link keeps the result of an already sent usage reset", async () => {
+  test("a confirmed reset does not wait for a stalled usage refresh after leaving a shared proxy", async () => {
+    const checking = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const ssh = fakeSsh({ deps: { auth: stubAuth({ async status(provider, options) {
+      if (provider === "openai" && options?.refreshUsage) {
+        checking.resolve();
+        await release.promise;
+      }
+      return loggedIn;
+    } }) } });
+    const { manager } = makeManager(ssh.spawn);
+    await manager.set("anthropic", "box");
+    await manager.set("openai", "box");
+    const reset = consumeUsageReset("openai");
+    try {
+      await checking.promise;
+      manager.off("openai");
+      expect(await Promise.race([reset, new Promise(resolve => setImmediate(() => resolve("waiting")))])).toEqual({
+        outcome: "reset", windowsReset: 1,
+      });
+      expect(await manager.ready("anthropic")).toEqual(loggedIn);
+    } finally {
+      release.resolve();
+      await reset;
+    }
+  });
+
+  test.each(["off", "switch"])("retiring a link keeps a sent reset without refreshing a replacement (%s)", async action => {
     const sent = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const ssh = fakeSsh({ deps: { auth: stubAuth({ consumeReset: async () => {
@@ -228,12 +255,14 @@ describe("/proxy manager", () => {
     } }) } });
     const { manager } = makeManager(ssh.spawn);
     await manager.set("openai", "box");
-    const reset = manager.consumeReset("openai");
+    const reset = consumeUsageReset("openai");
     await sent.promise;
-    manager.off("openai");
+    if (action === "off") manager.off("openai");
+    else await manager.set("openai", "next");
     release.resolve();
     await expect(reset).resolves.toEqual({ outcome: "reset", windowsReset: 1 });
     expect(ssh.spawned[0].commands.filter(command => command.type === "provider_proxy_consume_reset")).toHaveLength(1);
+    expect(ssh.spawned[1]?.commands.some(command => command.refreshUsage)).toBeFalsy();
   });
 
   test("retiring a link lets an already running remote_bash return its output", async () => {

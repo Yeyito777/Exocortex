@@ -67,7 +67,7 @@ export async function consumeUsageReset(
   const hooks = providerProxyHooks();
   if (route && hooks) {
     const result = await hooks.consumeReset(route.provider);
-    await hooks.refreshUsage(route.provider).catch(() => null);
+    if (providerProxyRoute(provider) === route) await hooks.refreshUsage(route.provider).catch(() => null);
     return result as { outcome: UsageResetOutcome; windowsReset: number; remainingResets?: number };
   }
   const consumeReset = getProviderAdapter(provider).usage.consumeReset;

@@ -480,7 +480,7 @@ export class ProviderProxyManager {
   async refreshUsage(provider: ProxyableProviderId): Promise<UsageData | null> {
     const link = this.linkFor(provider);
     if (!link || link.state !== "connected") return getProxiedUsage(provider);
-    await link.status(provider, true);
+    await this.checkRoute(provider, link, undefined, signal => link.status(provider, true, signal));
     return getProxiedUsage(provider);
   }
 
