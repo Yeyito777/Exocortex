@@ -262,6 +262,14 @@ function pad(text: string, width: number): string {
   return padRightToWidth(text, width);
 }
 
+// One frame of conversation rows, bounded by the visible list. A history
+// glide can draw many frames while only a handful of agents change badges.
+interface ConversationRow {
+  inputs: unknown[];
+  payload: string;
+}
+const conversationRows = new WeakMap<SidebarState, ConversationRow[]>();
+
 export function renderSidebar(
   sidebar: SidebarState,
   totalRows: number,
@@ -343,6 +351,8 @@ export function renderSidebar(
   scrollOffset = Math.max(0, Math.min(scrollOffset, Math.max(0, displayRows.length - listRows)));
   sidebar.scrollOffset = scrollOffset;
 
+  const previous = conversationRows.get(sidebar);
+  const visible: ConversationRow[] = [];
   for (let i = 0; i < listRows; i++) {
     const di = scrollOffset + i;
 
@@ -403,6 +413,7 @@ export function renderSidebar(
     let notificationsMuted = false;
     let explicitlyMuted = false;
     let unreadMessages = 0;
+    let inputs: unknown[] | undefined;
 
     if (item?.type === "up") {
       rawTitle = "..";
@@ -458,6 +469,19 @@ export function renderSidebar(
         subagentIcon = subagentIndicator(work.subagents);
         backgroundTaskIcon = backgroundTaskIndicator(work.commands);
         chronoTaskIcon = chronoTaskIndicator(countChronoTasks(conv.tasks));
+      }
+      // Compare the actual indicators, so task, queue and inherited mute
+      // changes are reflected even if the summary object stayed the same.
+      inputs = [
+        conv.title, conv.marked, explicitlyMuted, unreadMessages, streamIcon, streamIconColor,
+        subagentIcon, backgroundTaskIcon, chronoTaskIcon, placement.conversations,
+        prefix, isSelected, isVisual, isPendingDelete, isCurrent, theme.name, borderFg,
+      ];
+      const old = previous?.[i];
+      if (old && sameInputs(old.inputs, inputs)) {
+        visible[i] = old;
+        rows.push(old.payload);
+        continue;
       }
       starIcon = conv.marked ? "★ " : "";
       const mark = getMarkFromTitle(conv.title);
@@ -531,7 +555,9 @@ export function renderSidebar(
       (notificationBadge ? ` ${notificationBadge.text}` : "") +
       theme.reset + borderBg + borderFg + "│" + theme.reset,
     );
+    if (inputs) visible[i] = { inputs, payload: rows[rows.length - 1]! };
   }
+  conversationRows.set(sidebar, visible);
 
   if (sidebar.search?.barOpen) {
     const { line } = getSidebarSearchBarViewport(sidebar.search, innerWidth);
