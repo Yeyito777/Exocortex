@@ -3,6 +3,8 @@ import { createStartingBtw } from "./btw/state";
 import { captureRender } from "./testhelpers/smoothframes";
 import { buildMessageLines } from "./conversation";
 import { computeBottomLayout } from "./chatlayout";
+import { toggleSidebar } from "./focus";
+import { SIDEBAR_WIDTH } from "./sidebar";
 import {
   preserveViewportAcrossHistoryMutation,
   preserveViewportAcrossHistoryPrepend,
@@ -228,6 +230,57 @@ describe("a view change at the bottom", () => {
     expect(state.layout.totalLines).toBeGreaterThanOrEqual(20);
     expect(state.layout.totalLines).toBeLessThan(200);
     expect(state.historyLines.map(stripAnsi).join("\n")).toContain("answer-199");
+  });
+
+  for (const change of ["resize", "toggle sidebar"] as const) {
+    test(`${change} reflows only the visible end when typing at the bottom`, () => {
+      const state = longChat();
+      state.sidebar.open = false;
+      state.chatFocus = "history";
+      captureRender(state);
+      expect(state.historyLines.length).toBeGreaterThan(200);
+      state.chatFocus = "prompt";
+      state.inputBuffer = "writing a prompt ".repeat(6);
+      if (change === "resize") preserveViewportAcrossResize(state, 44, 28);
+      else toggleSidebar(state);
+      const width = change === "resize" ? 44 : state.cols - SIDEBAR_WIDTH;
+      expect(state.deferredHistoryRender?.width).toBe(width);
+      expect(state.deferredHistoryRender?.complete).toBe(false);
+      expect(state.layout.totalLines).toBeLessThan(200);
+      expect(state.layout.messageAreaHeight).toBe(computeBottomLayout(state, width, state.rows).messageAreaHeight);
+      const last = state.historyLines.slice(-state.layout.messageAreaHeight);
+      expect(last.map(stripAnsi).join("\n")).toContain("answer-199");
+      captureRender(state);
+      expect(state.scrollOffset).toBe(0);
+      expect(state.historyLines.slice(-state.layout.messageAreaHeight)).toEqual(last);
+    });
+  }
+
+  test("Ctrl+S keeps the history cursor on its reply while the sidebar has focus", () => {
+    const state = longChat();
+    state.sidebar.open = false;
+    state.chatFocus = "history";
+    captureRender(state);
+    state.historyCursor.row = state.historyLines.findIndex(line => stripAnsi(line).includes("answer-198"));
+    expect(state.historyCursor.row).toBeGreaterThan(0);
+    for (let step = 0; step < 2; step++) {
+      toggleSidebar(state);
+      captureRender(state);
+      expect(stripAnsi(state.historyLines[state.historyCursor.row]!)).toContain("answer-198");
+    }
+  });
+
+  test("resizing before an opening suffix grows maps the cursor from the rows on screen", () => {
+    const state = longChat();
+    state.sidebar.open = false;
+    captureRender(state);
+    expect(state.deferredHistoryRender?.complete).toBe(false);
+    state.chatFocus = "history";
+    state.historyCursor.row = state.historyLines.findIndex(line => stripAnsi(line).includes("answer-198"));
+    expect(state.historyCursor.row).toBeGreaterThan(0);
+    preserveViewportAcrossResize(state, 44, 28);
+    captureRender(state);
+    expect(stripAnsi(state.historyLines[state.historyCursor.row]!)).toContain("answer-198");
   });
 
   test("keeps the history cursor's row when the cursor is in the history", () => {

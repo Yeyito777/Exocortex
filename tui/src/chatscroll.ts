@@ -287,20 +287,45 @@ function remapSearchOrigin(
 }
 
 export function preserveViewportAcrossResize(state: RenderState, nextCols: number, nextRows: number): void {
+  reflowViewport(state, () => {
+    state.cols = nextCols;
+    state.rows = nextRows;
+  });
+}
+
+/** Opening and closing the sidebar changes the chat width just like a resize. */
+export function toggleSidebarPreservingViewport(state: RenderState): void {
+  reflowViewport(state, () => { state.sidebar.open = !state.sidebar.open; });
+}
+
+function reflowViewport(state: RenderState, resize: () => void): void {
   markRelayout(state);
   const oldMessageAreaHeight = state.layout.messageAreaHeight;
-  const sidebarW = state.sidebar.open ? SIDEBAR_WIDTH : 0;
-  // Thumbnail heights depend on terminal rows. Capture both dimensions
-  // of the old layout before updating either one.
-  const oldRender = oldMessageAreaHeight > 0 && state.layout.totalLines > 0
-    ? buildMessageLines(state, Math.max(1, state.cols - sidebarW))
-    : null;
-  state.cols = nextCols;
-  state.rows = nextRows;
-  if (!oldRender) return;
+  if (oldMessageAreaHeight <= 0 || state.layout.totalLines <= 0) {
+    resize();
+    return;
+  }
 
-  const newChatW = Math.max(1, nextCols - sidebarW);
-  const { messageAreaHeight: newMessageAreaHeight } = computeBottomLayout(state, newChatW, nextRows);
+  const chatWidth = () => Math.max(1, state.cols - (state.sidebar.open ? SIDEBAR_WIDTH : 0));
+  const resizeAndMeasure = () => {
+    resize();
+    state.layout.messageAreaHeight = computeBottomLayout(state, chatWidth(), state.rows).messageAreaHeight;
+  };
+  // At a prompt pinned to the bottom, only reflow enough recent turns
+  // to fill the new area. Ctrl+S can return from the sidebar straight
+  // into the history, so keep its cursor even while the sidebar has focus.
+  if (state.chatFocus === "prompt" && !state.pendingHistoryNavigation && !state.conversationScroll.pendingRestore
+    && mutateAtBottom(state, resizeAndMeasure)) return;
+
+  // Use the rows the reader sees. A freshly opened chat may have laid out
+  // only a suffix, whose row numbers would mean something else in a full
+  // build. Measure any missing anchors before thumbnail heights change.
+  const oldRender = state.historyLines.length === state.layout.totalLines && state.historyLineAnchors.length === state.layout.totalLines
+    ? { lines: state.historyLines, lineAnchors: state.historyLineAnchors }
+    : buildMessageLines(state, chatWidth());
+  resizeAndMeasure();
+  const newChatW = chatWidth();
+  const newMessageAreaHeight = state.layout.messageAreaHeight;
   const newRender = buildMessageLines(state, newChatW);
   const newAnchorIndex = buildAnchorIndex(newRender.lineAnchors);
   const newLineIndex = buildRenderedLineIndex(newRender.lines);
@@ -337,77 +362,9 @@ export function preserveViewportAcrossResize(state: RenderState, nextCols: numbe
   state.historyMessageBounds = newRender.messageBounds;
   state.historyLineAnchors = newRender.lineAnchors;
   state.layout.totalLines = newRender.lines.length;
-  state.layout.messageAreaHeight = newMessageAreaHeight;
-}
-
-/**
- * Toggle the sidebar without losing the user's semantic position in history.
- *
- * Opening or closing the sidebar changes the chat width and can rewrap nearly
- * every message. Treat it like a resize rather than relying on the generic
- * line-count adjustment performed during render, which cannot tell which newly
- * wrapped row corresponds to the content that was at the top of the viewport.
- * A bottom-pinned viewport deliberately remains bottom-pinned.
- */
-export function toggleSidebarPreservingViewport(state: RenderState): void {
-  markRelayout(state);
-  const oldMessageAreaHeight = state.layout.messageAreaHeight;
-  const oldSidebarW = state.sidebar.open ? SIDEBAR_WIDTH : 0;
-  const oldChatW = Math.max(1, state.cols - oldSidebarW);
-  const oldRender = oldMessageAreaHeight > 0 && state.layout.totalLines > 0
-    ? buildMessageLines(state, oldChatW)
-    : null;
-  const oldViewStart = oldRender
-    ? getViewStartFor(oldRender.lines.length, oldMessageAreaHeight, state.scrollOffset)
-    : 0;
-  const oldCursorRow = state.historyCursor.row;
-  const oldVisualAnchorRow = state.historyVisualAnchor.row;
-
-  state.sidebar.open = !state.sidebar.open;
-
-  if (!oldRender) return;
-
-  const newSidebarW = state.sidebar.open ? SIDEBAR_WIDTH : 0;
-  const newChatW = Math.max(1, state.cols - newSidebarW);
-  const { messageAreaHeight: newMessageAreaHeight } = computeBottomLayout(state, newChatW, state.rows);
-  const newRender = buildMessageLines(state, newChatW);
-  const newAnchorIndex = buildAnchorIndex(newRender.lineAnchors);
-  const newLineIndex = buildRenderedLineIndex(newRender.lines);
-  remapSearchOrigin(state, oldRender, newRender, row =>
-    remapRenderedRow(row, oldRender.lines, oldRender.lineAnchors, newRender.lines, newAnchorIndex, newLineIndex),
-    newMessageAreaHeight);
-
-  if (state.scrollOffset > 0) {
-    const newViewStart = remapRenderedRow(
-      oldViewStart,
-      oldRender.lines,
-      oldRender.lineAnchors,
-      newRender.lines,
-      newAnchorIndex,
-      newLineIndex,
-    );
-    state.scrollOffset = getScrollOffsetForViewStart(newRender.lines.length, newMessageAreaHeight, newViewStart);
-  }
-
-  state.historyCursor = {
-    ...state.historyCursor,
-    row: remapRenderedRow(oldCursorRow, oldRender.lines, oldRender.lineAnchors, newRender.lines, newAnchorIndex, newLineIndex),
-  };
-  state.historyVisualAnchor = {
-    ...state.historyVisualAnchor,
-    row: remapRenderedRow(oldVisualAnchorRow, oldRender.lines, oldRender.lineAnchors, newRender.lines, newAnchorIndex, newLineIndex),
-  };
-
-  // Prime the render caches so the next frame does not also apply its generic
-  // total-line delta adjustment.
-  state.historyLines = newRender.lines;
-  state.historyWrapContinuation = newRender.wrapContinuation;
-  state.historyWrapJoiners = newRender.wrapJoiners;
-  state.historyCopyLines = newRender.copyLines;
-  state.historyMessageBounds = newRender.messageBounds;
-  state.historyLineAnchors = newRender.lineAnchors;
-  state.layout.totalLines = newRender.lines.length;
-  state.layout.messageAreaHeight = newMessageAreaHeight;
+  // Keep these exact rows when Ctrl+S moves focus to the sidebar.
+  // Starting a new suffix would clamp the remapped cursor to its end.
+  rememberHistoryRender(state, newChatW, newRender);
 }
 
 /**
