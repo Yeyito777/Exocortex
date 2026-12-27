@@ -784,6 +784,7 @@ const adaptiveUserBubbleWidthCache = new WeakMap<UserMessageFlowDocument, Map<nu
 
 interface UserTextRowTake {
   text: string;
+  textWidth: number;
   sourceStart: number;
   nextOffset: number;
 }
@@ -827,6 +828,7 @@ export interface AdaptiveUserMessageRow {
 /** One laid-out bubble row before alignment and background are applied. */
 interface UserBubbleRow {
   text: string;
+  textWidth: number;
   sourceStart: UserMessageFlowCursor;
   nextCursor: UserMessageFlowCursor;
   cols: number;
@@ -873,7 +875,7 @@ function userBubbleInnerWidth(cols: number): number {
  * shrink as wider, off-screen rows are scrolled away, so always measure a
  * constant-width layout of the complete source document instead.
  */
-function fullUserMessageBubbleWidth(document: UserMessageFlowDocument, cols: number): number {
+function fullUserMessageBubbleWidth(document: UserMessageFlowDocument, cols: number, knownContentWidth?: number): number {
   let widthsByCols = adaptiveUserBubbleWidthCache.get(document);
   if (!widthsByCols) {
     widthsByCols = new Map();
@@ -882,8 +884,9 @@ function fullUserMessageBubbleWidth(document: UserMessageFlowDocument, cols: num
   const cached = widthsByCols.get(cols);
   if (cached !== undefined) return cached;
 
-  const rows = layoutUserMessageRows(document, { lineIndex: 0, offset: 0 }, userMessageFlowEnd(document), () => cols);
-  const longestLine = rows.reduce((max, row) => Math.max(max, termWidth(row.text)), 0);
+  const longestLine = knownContentWidth
+    ?? layoutUserMessageRows(document, { lineIndex: 0, offset: 0 }, userMessageFlowEnd(document), () => cols)
+      .reduce((max, row) => Math.max(max, row.textWidth), 0);
   const bubbleWidth = Math.min(userBubbleMaxWidth(cols), longestLine + USER_BUBBLE_PADDING * 2);
   widthsByCols.set(cols, bubbleWidth);
   return bubbleWidth;
@@ -906,9 +909,10 @@ function trimUserTextStart(text: string, start: number, end: number): number {
  * space just past the width (a row that ends exactly at the width).
  */
 function takeUserTextRow(text: string, sourceStart: number, sourceEnd: number, width: number): UserTextRowTake {
-  const [fitEnd] = sliceByWidthFrom(text, sourceStart, Math.max(1, width));
+  const [fitEnd, fitWidth] = sliceByWidthFrom(text, sourceStart, Math.max(1, width));
   if (fitEnd >= sourceEnd) {
-    return { text: text.slice(sourceStart, sourceEnd), sourceStart, nextOffset: sourceEnd };
+    const line = text.slice(sourceStart, sourceEnd);
+    return { text: line, textWidth: fitEnd === sourceEnd ? fitWidth : termWidth(line), sourceStart, nextOffset: sourceEnd };
   }
 
   const fit = text.slice(sourceStart, fitEnd);
@@ -927,8 +931,10 @@ function takeUserTextRow(text: string, sourceStart: number, sourceEnd: number, w
     }
   }
 
+  const line = text.slice(sourceStart, breakAt);
   return {
-    text: text.slice(sourceStart, breakAt),
+    text: line,
+    textWidth: fitEnd === breakAt ? fitWidth : termWidth(line),
     sourceStart,
     nextOffset: trimUserTextStart(text, breakAt, sourceEnd),
   };
@@ -961,8 +967,9 @@ function layoutUserMessageRows(
 
     if (cursor.lineIndex >= hardLines.length) {
       const nextCursor = { lineIndex: cursor.lineIndex + 1, offset: 0 };
+      const text = badges[cursor.lineIndex - hardLines.length] ?? "";
       rows.push({
-        text: badges[cursor.lineIndex - hardLines.length] ?? "",
+        text, textWidth: termWidth(text),
         sourceStart: cursor, nextCursor, cols, cont: false, join: "", badge: true,
       });
       cursor = nextCursor;
@@ -972,7 +979,7 @@ function layoutUserMessageRows(
     const hardLine = hardLines[cursor.lineIndex];
     if (hardLine.length === 0) {
       const nextCursor = { lineIndex: cursor.lineIndex + 1, offset: 0 };
-      rows.push({ text: "", sourceStart: cursor, nextCursor, cols, cont: false, join: "", badge: false });
+      rows.push({ text: "", textWidth: 0, sourceStart: cursor, nextCursor, cols, cont: false, join: "", badge: false });
       cursor = nextCursor;
       continue;
     }
@@ -990,6 +997,7 @@ function layoutUserMessageRows(
     const refs = document.refs && rowRefs(document.refs[cursor.lineIndex], cursor.offset, row.text.length);
     rows.push({
       text: row.text,
+      textWidth: row.textWidth,
       sourceStart: cursor,
       nextCursor,
       cols,
@@ -1014,22 +1022,25 @@ function paintUserBubbleRows(
   rows: readonly UserBubbleRow[],
   background: string,
   side: BubbleSide,
+  complete = false,
 ): { lines: string[]; texts: UserMessageRowText[] } {
   const lines: string[] = [];
   const texts: UserMessageRowText[] = [];
   for (let runStart = 0; runStart < rows.length;) {
     const cols = rows[runStart].cols;
-    let runEnd = runStart + 1;
-    while (runEnd < rows.length && rows[runEnd].cols === cols) runEnd++;
+    let runEnd = runStart;
+    let visibleContentWidth = 0;
+    while (runEnd < rows.length && rows[runEnd].cols === cols) {
+      visibleContentWidth = Math.max(visibleContentWidth, rows[runEnd++].textWidth);
+    }
 
     const maxBubbleWidth = userBubbleMaxWidth(cols);
-    const visibleContentWidth = Math.max(
-      ...rows.slice(runStart, runEnd).map(row => termWidth(row.text)),
-    );
     const bubbleWidth = Math.min(
       maxBubbleWidth,
       Math.max(
-        fullUserMessageBubbleWidth(document, cols),
+        // The canonical layout already covers the complete document at
+        // one width. Only a partial viewport needs to measure beyond it.
+        fullUserMessageBubbleWidth(document, cols, complete ? visibleContentWidth : undefined),
         visibleContentWidth + USER_BUBBLE_PADDING * 2,
       ),
     );
@@ -1039,7 +1050,7 @@ function paintUserBubbleRows(
     for (let index = runStart; index < runEnd; index++) {
       const row = rows[index];
       // The text sits flush against the bubble's outer edge: right at the right, left at the left.
-      const slack = " ".repeat(Math.max(0, inner - termWidth(row.text)));
+      const slack = " ".repeat(Math.max(0, inner - row.textWidth));
       const edge = " ".repeat(USER_BUBBLE_PADDING);
       const padLeft = side === "left" ? edge : slack + edge;
       const padRight = side === "left" ? slack + edge : edge;
@@ -1110,7 +1121,7 @@ function renderUserMessageDocument(
   side: BubbleSide,
 ): { result: WrapResult; starts: UserMessageFlowCursor[]; texts: UserMessageRowText[] } {
   const rows = layoutUserMessageRows(document, { lineIndex: 0, offset: 0 }, userMessageFlowEnd(document), () => cols);
-  const { lines, texts } = paintUserBubbleRows(document, rows, background, side);
+  const { lines, texts } = paintUserBubbleRows(document, rows, background, side, true);
   return {
     result: {
       lines,

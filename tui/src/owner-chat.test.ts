@@ -1695,6 +1695,17 @@ function reaction(emoji: string, target: { id: string; excerpt: string }, starte
 }
 
 describe("replies and reactions", () => {
+  test("a long quoted paste and a reaction align with bounded stack use", () => {
+    const state = chatState();
+    state.chatBubbles = "right";
+    const message = typed("x\n".repeat(4096) + "tail", "ask01");
+    message.metadata!.replyTo = { id: "abc01", author: "agent", excerpt: "earlier", at: 400 };
+    state.messages = [message, reaction("👍", { id: "ask01", excerpt: "tail" })];
+    const built = buildMessageLines(state, 100);
+    const segments = built.lineAnchors.map(row => row.segment);
+    expect(segments.indexOf("reaction_chip") - segments.indexOf("reply_quote")).toBe(4098);
+  });
+
   test("a reply quotes what it answers in one row right above it: the excerpt, no name (chats are one-to-one)", () => {
     const state = chatState();
     state.messages = [

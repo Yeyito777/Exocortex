@@ -2,6 +2,7 @@ import { heapStats } from "bun:jsc";
 import { describe, expect, spyOn, test } from "bun:test";
 import * as highlighting from "./markdown/highlight";
 import * as formatting from "./markdown/formatting";
+import * as textwidth from "./textwidth";
 import {
   renderAdaptiveUserMessageRows,
   renderBlockCached,
@@ -52,6 +53,17 @@ describe("rehydrated block render caching", () => {
       expect(result.lines).toHaveLength(4097);
       expect(result.cont.slice(-2)).toEqual([true, false]);
       expect(stripAnsi(result.lines.at(-1)!)).toBe("  y");
+    }
+  });
+
+  test("a complete user bubble measures its width from the rows it just wrapped", () => {
+    const wrap = spyOn(textwidth, "sliceByWidthFrom");
+    try {
+      const result = renderUserMessage("reply 🦋\n".repeat(100), 100);
+      expect(result.lines).toHaveLength(101);
+      expect(wrap.mock.calls.length).toBeLessThanOrEqual(result.lines.length);
+    } finally {
+      wrap.mockRestore();
     }
   });
 
