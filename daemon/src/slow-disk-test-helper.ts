@@ -7,6 +7,9 @@ export const stopDisk = (path: string, maxMs = 4_000) => holdDisk(path, maxMs, f
 /** As stopDisk, but on and off until `release`, `ms` each: half the commits wait. */
 export const slowDisk = (path: string, ms: number) => holdDisk(path, ms, true);
 
+type LockWorker = Worker & { ref(): void; unref(): void };
+let idle: LockWorker | undefined;
+
 async function holdDisk(path: string, maxMs: number, repeat: boolean): Promise<{ release(): void }> {
   const flag = new Int32Array(new SharedArrayBuffer(4));
   // In a thread of its own, so that the main thread may block on a write meanwhile.
@@ -15,23 +18,40 @@ async function holdDisk(path: string, maxMs: number, repeat: boolean): Promise<{
     onmessage = ({ data: { path, flag, maxMs, repeat } }) => {
       const db = new Database(path);
       db.exec("PRAGMA busy_timeout=5000");
-      do {
-        db.exec("BEGIN IMMEDIATE");
-        postMessage("held");
+      db.exec("BEGIN IMMEDIATE");
+      postMessage("held");
+      for (;;) {
         Atomics.wait(flag, 0, 0, maxMs);
         db.exec("COMMIT");
-      } while (repeat && Atomics.wait(flag, 0, 0, maxMs) === "timed-out");
+        if (!repeat || Atomics.wait(flag, 0, 0, maxMs) !== "timed-out") break;
+        db.exec("BEGIN IMMEDIATE");
+      }
       db.close();
+      postMessage("done");
     };`;
-  const url = URL.createObjectURL(new Blob([source], { type: "application/javascript" }));
-  const worker = new Worker(url, { type: "module" });
-  await new Promise((resolve, reject) => {
-    worker.onmessage = resolve;
-    worker.onerror = reject;
-    worker.postMessage({ path, flag, maxMs, repeat });
-  });
-  URL.revokeObjectURL(url);
-  (worker as Worker & { unref(): void }).unref();
+  // Reuse one idle thread only after it closes its database. A second
+  // lock may need to start while the first one is still held.
+  const url = idle ? undefined : URL.createObjectURL(new Blob([source], { type: "application/javascript" }));
+  const worker = idle ?? new Worker(url!, { type: "module" }) as LockWorker;
+  idle = undefined;
+  worker.ref();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      worker.onmessage = ({ data }) => {
+        if (data === "held") resolve();
+        else if (idle) worker.terminate();
+        else idle = worker;
+      };
+      worker.onerror = error => {
+        worker.terminate();
+        reject(error);
+      };
+      worker.postMessage({ path, flag, maxMs, repeat });
+    });
+  } finally {
+    if (url) URL.revokeObjectURL(url);
+  }
+  worker.unref();
   return { release() { Atomics.store(flag, 0, 1); Atomics.notify(flag, 0); } };
 }
 
