@@ -14,9 +14,10 @@ import { isClientOnlyHistoryRow, isOfflineSend } from "./sendecho";
 import { samePendingVoiceEcho } from "./pendingvoice";
 import { waitingQuote } from "./chatreply";
 import type { KeyEvent } from "./input";
-import type { UserMessage } from "./messages";
+import { isQueuedObligation, type UserMessage } from "./messages";
+import { queueContentHash } from "@exocortex/shared/history-delta";
 import type { Event, UnwindConversationCommand } from "./protocol";
-import type { RenderState, EditMessageItem } from "./state";
+import type { RenderState, EditMessageItem, QueuedMessage } from "./state";
 import {
   EDIT_INDEX_QUEUED,
   clearPendingAI,
@@ -239,8 +240,33 @@ function reviewedTail(state: RenderState, em: NonNullable<RenderState["editMessa
     fingerprint: last.unwindFingerprint };
 }
 
+type ReviewedQueue = NonNullable<UnwindConversationCommand["expectedQueue"]>;
+
+function sameQueueItem(item: EditMessageItem, current: QueuedMessage): boolean {
+  const original = item.queuedMessage;
+  return !!original && original.timing === current.timing && item.text === current.text && original.replyTo === current.replyTo
+    && (item.images?.length ?? 0) === (current.images?.length ?? 0)
+    && !current.images?.some((image, i) => !image.base64 || image.base64 !== item.images?.[i]?.base64
+      || image.mediaType !== item.images?.[i]?.mediaType);
+}
+
+/** Queue changes in other chats and notices retained across a rewind do not affect this cut. */
+function reviewedQueue(state: RenderState, items: EditMessageItem[]): ReviewedQueue | null {
+  const seen = new Map<string, EditMessageItem>();
+  for (const item of items) if (item.queuedMessage?.id) seen.set(item.queuedMessage.id, item);
+  const expected: ReviewedQueue = [];
+  for (const q of state.queuedMessages) {
+    if (q.convId !== state.convId || !q.id || isQueuedObligation(q.automation)) continue;
+    const item = seen.get(q.id);
+    if (!item || !sameQueueItem(item, q)) return null;
+    expected.push({ id: q.id, timing: q.timing, content: queueContentHash(q) });
+  }
+  return expected;
+}
+
 export type EditConfirmResult =
-  | { action: "edit_sent"; text: string; userMessageIndex: number; expectedStartedAt?: number; targetFingerprint?: string; expectedLastUser: ReviewedTail }
+  | { action: "edit_sent"; text: string; userMessageIndex: number; expectedStartedAt?: number;
+      targetFingerprint?: string; expectedLastUser: ReviewedTail; expectedQueue: ReviewedQueue }
   | { action: "edit_queued"; text: string; queuedMessage: NonNullable<EditMessageItem["queuedMessage"]> }
   | { action: "edit_waiting" }
   | { action: "stale_queue" }
@@ -268,10 +294,7 @@ export function confirmEditMessage(state: RenderState): EditConfirmResult {
     ? state.queuedMessages.find(q => selected.id ? q.id === selected.id : q === selected)
     : undefined;
   if (item.isQueued && (!queued || queued.convId !== (state.convId ?? state.pendingQueuedDraftConvId)
-      || queued.text !== item.text || queued.replyTo !== selected?.replyTo
-      || (queued.images?.length ?? 0) !== (item.images?.length ?? 0)
-      || queued.images?.some((image, i) => !image.base64 || image.base64 !== item.images?.[i]?.base64
-        || image.mediaType !== item.images?.[i]?.mediaType))) {
+      || !sameQueueItem(item, queued))) {
     return { action: "stale_queue" };
   }
 
@@ -279,6 +302,7 @@ export function confirmEditMessage(state: RenderState): EditConfirmResult {
   // stays open. Never cut at that slot on the strength of its clock alone.
   let target: UserMessage | undefined;
   let expectedLastUser: ReviewedTail | null = null;
+  let expectedQueue: ReviewedQueue | null = null;
   if (item.keptDraft) {
     if (!item.message || state.keptDrafts.get(item.message) !== state.convId || !state.keptDrafts.delete(item.message)) return { action: "stale_message" };
     target = item.message;
@@ -293,6 +317,8 @@ export function confirmEditMessage(state: RenderState): EditConfirmResult {
         || row.contextCheckpoint?.editable === false) return { action: "stale_message" };
     expectedLastUser = reviewedTail(state, em, at, item.userMessageIndex);
     if (!expectedLastUser) return { action: "stale_message" };
+    expectedQueue = reviewedQueue(state, em.items);
+    if (!expectedQueue) return { action: "stale_queue" };
     target = row;
   }
 
@@ -331,6 +357,7 @@ export function confirmEditMessage(state: RenderState): EditConfirmResult {
     text: item.text,
     userMessageIndex: item.userMessageIndex,
     expectedLastUser: expectedLastUser!,
+    expectedQueue: expectedQueue!,
     ...(typeof expectedStartedAt === "number" ? { expectedStartedAt } : {}),
     ...(targetFingerprint ? { targetFingerprint } : {}),
   };

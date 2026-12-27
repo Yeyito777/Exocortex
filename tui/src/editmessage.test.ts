@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { queueContentHash } from "@exocortex/shared/history-delta";
 import { takeReplyTarget } from "./chatreply";
 import {
   applyConversationUnwound,
@@ -236,6 +237,7 @@ describe("edit message modal", () => {
     const queued = { id: "q", convId: "c", text: "edit me", timing: "next-turn" as const, images: [image] };
     for (const replacement of [
       [], [{ ...queued, id: "other" }], [{ ...queued, text: "new" }],
+      [{ ...queued, timing: "message-end" as const }],
       [{ ...queued, images: [{ ...image, base64: "Qg==" }] }],
     ]) {
       const state = createInitialState();
@@ -335,7 +337,7 @@ describe("edit message modal", () => {
       action: "edit_sent",
       text: "editable tail",
       userMessageIndex: 1,
-      expectedLastUser: { index: 1 },
+      expectedLastUser: { index: 1 }, expectedQueue: [],
     });
     expect(state.contextTokens).toBe(42_123);
   });
@@ -633,6 +635,36 @@ describe("confirming an edit replaces the draft", () => {
     });
   });
 
+  test.each(["new", "edited", "timing", "image"])("queue change (%s) while choosing a sent prompt preserves the draft", change => {
+    const state = editing([]);
+    state.convId = "chat";
+    state.messages = [{ role: "user", text: "selected", metadata: null }];
+    const entry = { id: "one", convId: "chat", text: "reviewed", timing: "message-end" as const, images: [draftImage] };
+    state.queuedMessages = [entry];
+    openEditMessageModal(state);
+    state.editMessagePrompt!.selection = 0;
+    if (change === "new") state.queuedMessages.push({ ...entry, id: "two" });
+    if (change === "edited") state.queuedMessages[0] = { ...entry, text: "edited" };
+    if (change === "timing") state.queuedMessages[0] = { ...entry, timing: "next-turn" };
+    if (change === "image") state.queuedMessages[0] = { ...entry, images: [{ ...draftImage, base64: "BBB" }] };
+    expect(confirmEditMessage(state).action).toBe("stale_queue");
+    expect(state.inputBuffer).toBe("my draft");
+  });
+
+  test("rewind includes only the reviewed queue of this chat, without retransmitting images", () => {
+    const state = editing([]);
+    state.convId = "chat";
+    state.messages = [{ role: "user", text: "selected", metadata: null }];
+    const entry = { id: "one", convId: "chat", text: "reviewed", timing: "steer" as const, images: [draftImage] };
+    state.queuedMessages = [entry];
+    openEditMessageModal(state);
+    state.editMessagePrompt!.selection = 0;
+    state.queuedMessages.push({ ...entry, convId: "other", id: "two" },
+      { ...entry, id: "wake", automation: { kind: "chrono_wake" } });
+    const result = confirmEditMessage(state);
+    expect(result.action === "edit_sent" && result.expectedQueue).toEqual([{ id: entry.id, timing: entry.timing, content: queueContentHash(entry) }]);
+  });
+
   test("edits the same live prompt after a backfill and uses its refreshed fingerprint", () => {
     const state = editing([]);
     state.historyStartUserIndex = 1;
@@ -645,7 +677,7 @@ describe("confirming an edit replaces the draft", () => {
     state.messages = [{ role: "user", text: "older", metadata: null }, { ...local, unwindFingerprint: "current" }];
     expect(confirmEditMessage(state)).toEqual({
       action: "edit_sent", text: "local", userMessageIndex: 1, expectedStartedAt: 2, targetFingerprint: "current",
-      expectedLastUser: { index: 1, startedAt: 2, messageId: "same", fingerprint: "current" },
+      expectedLastUser: { index: 1, startedAt: 2, messageId: "same", fingerprint: "current" }, expectedQueue: [],
     });
   });
 

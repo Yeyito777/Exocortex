@@ -1313,6 +1313,7 @@ export class DaemonClient {
   unwindConversation(
     convId: string, userMessageIndex: number, expectedStartedAt?: number, targetFingerprint?: string,
     expectedLastUser?: ReplayableUnwindCommand["expectedLastUser"],
+    expectedQueue?: ReplayableUnwindCommand["expectedQueue"],
   ): string {
     const reqId = `unwind_${++this.nextReqId}_${Date.now()}`;
     this.send({
@@ -1324,6 +1325,7 @@ export class DaemonClient {
       expectedStartedAt,
       targetFingerprint,
       expectedLastUser,
+      expectedQueue,
     });
     return reqId;
   }

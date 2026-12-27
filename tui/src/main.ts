@@ -2363,7 +2363,7 @@ function confirmSelectedEditMessage(): void {
     }
     // The daemon's unwindTo handles abort internally if streaming,
     // waits for the stream to stop, then truncates.
-    const reqId = daemon.unwindConversation(convId, er.userMessageIndex, er.expectedStartedAt, er.targetFingerprint, er.expectedLastUser);
+    const reqId = daemon.unwindConversation(convId, er.userMessageIndex, er.expectedStartedAt, er.targetFingerprint, er.expectedLastUser, er.expectedQueue);
     if (optimisticallyUnwound) pendingEdits.set(convId, { convId, reqId });
   }
 }

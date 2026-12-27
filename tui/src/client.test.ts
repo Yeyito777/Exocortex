@@ -534,7 +534,8 @@ describe("DaemonClient commands", () => {
     internal._connected = true;
 
     const expectedLastUser = { index: 3, startedAt: 456, messageId: "seen", fingerprint: "row" };
-    const reqId = client.unwindConversation("conv-1", 1, 123, "target", expectedLastUser);
+    const expectedQueue = [{ id: "reviewed", timing: "message-end" as const, content: "digest" }];
+    const reqId = client.unwindConversation("conv-1", 1, 123, "target", expectedLastUser, expectedQueue);
     const original = JSON.parse(writes[0]) as Extract<Command, { type: "unwind_conversation" }>;
     expect(internal.unresolvedUnwindCommands.size).toBe(1);
 
@@ -544,7 +545,7 @@ describe("DaemonClient commands", () => {
     expect(replayed[0]).toMatchObject({
       type: "unwind_conversation",
       reqId,
-      operationId: original.operationId, expectedLastUser,
+      operationId: original.operationId, expectedLastUser, expectedQueue,
     });
 
     internal.onData(Buffer.from(`${JSON.stringify({
