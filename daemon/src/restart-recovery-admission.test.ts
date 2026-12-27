@@ -371,3 +371,30 @@ test("an acknowledged detached task survives restart while its first turn is sti
     for (const id of [child, parent]) convStore.remove(id);
   }
 });
+
+test("manual replay refused while a child streams does not complete its pending report", async () => {
+  const parent = crypto.randomUUID(), child = crypto.randomUUID();
+  const sendTo = mock(() => {});
+  const server = { broadcast() {}, sendToSubscribers() {}, sendTo } as never;
+  const handle = createHandler(server);
+  try {
+    for (const id of [parent, child]) convStore.create(id, "openai", "gpt-5.5");
+    const pending = beginPendingSubagentNotification({ convId: parent }, child, "working", 1000, 0);
+    convStore.appendMessages(child, [{
+      role: "user", content: "working",
+      metadata: { startedAt: 1000, endedAt: 1000, model: "gpt-5.5", tokens: 0 },
+    }]);
+    for (const id of [parent, child]) convStore.setActiveJob(id, new AbortController(), 1000);
+    await handle({} as never, { type: "replay_conversation", convId: child, startedAt: 2000 });
+    expect(sendTo).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ type: "error", message: "Already streaming" }));
+    expect(reloadPendingSubagentNotifications()).toEqual([pending]);
+    expect(convStore.getQueuedMessages(parent)).toEqual([]);
+  } finally {
+    await handle.stop();
+    resetPendingSubagentNotificationsForTest();
+    for (const id of [parent, child]) {
+      convStore.clearActiveJob(id);
+      convStore.remove(id);
+    }
+  }
+});

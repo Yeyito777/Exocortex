@@ -1954,6 +1954,16 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     text.trim() === name ? null : `Usage: ${name}`
   );
 
+  // A refused replay never owned the running turn. Its report belongs to the
+  // winner, which might even have started another task by the time we return.
+  const finishReplay = (pending: PendingSubagentNotification | undefined, outcome: AssistantTurnOutcome, queueId?: string) => {
+    if (!pending || outcome.notificationsSettled || outcome.error === "Already streaming") return;
+    // A queued retry will still run, and a withdrawn command didn't run at all.
+    if (queueId && (isRetryableRefusal(outcome.error ?? "") || !convStore.getQueuedMessageById(queueId))) return;
+    const running = listPendingSubagentNotifications({ childConvId: pending.childConvId, state: "running" });
+    if (running.some(record => record.id === pending.id)) notificationRuntime.complete(pending.childConvId, outcome);
+  };
+
   const queuedCommandDefinitions = new Map<string, QueuedCommandDefinition>([
     ["/replay", {
       validate: noArgumentQueuedCommand("/replay"),
@@ -1987,7 +1997,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
                 queueEntryId: entry.id,
               },
             );
-        notificationRuntime.complete(entry.convId, outcome);
+        finishReplay(pending, outcome, entry.id);
         return outcome;
       },
     }],
@@ -3634,7 +3644,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
               buildOrchestrationCallbacks(cmd.convId),
               { subagentMaxDepth: pending?.subagentMaxDepth ?? null },
             );
-        notificationRuntime.complete(cmd.convId, outcome);
+        finishReplay(pending, outcome);
         break;
       }
 
