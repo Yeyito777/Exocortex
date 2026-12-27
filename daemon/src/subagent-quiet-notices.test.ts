@@ -29,7 +29,7 @@ import { invalidateCredentialsCache } from "./auth";
 import { clearProviderAuth, saveProviderAuth } from "./store";
 import {
   acknowledgeSubagentNotification, getSubagentNotificationRuntime, listPendingSubagentNotifications, pendingSubagentNotificationsPath,
-  markSubagentNotificationsReported, reloadPendingSubagentNotifications, resetPendingSubagentNotificationsForTest, resolveUncertainNotifications, settlePendingSubagentNotifications,
+  mayHaveBeenDelivered, notificationDeliveryFailed, markSubagentNotificationsReported, reloadPendingSubagentNotifications, resetPendingSubagentNotificationsForTest, resolveUncertainNotifications, settlePendingSubagentNotifications,
 } from "./subagent-notifications";
 
 /** Like real orchestration, an accepted turn removes its queue entry and acknowledges the notice it carries. */
@@ -744,6 +744,57 @@ describe("quiet subagent notices", () => {
         gate.resolve();
         write.mockRestore();
         unsubscribe?.();
+        await handle.stop();
+      }
+    },
+  );
+
+  test.each(["stored", "missing", "failed", "renewed"])(
+    "reparent checks an uncertain report against the previous parent's cold history (%s)", async mode => {
+      const { top, child, runtime, server: s, handle } = family();
+      const manager = mkId("new-parent");
+      create(manager, "openai", "gpt-5.4", manager);
+      for (const chat of [top, manager]) setActiveJob(chat, new AbortController(), Date.now());
+      const store = await import("./conversations");
+      const lookup = store.askOffThread;
+      const read = spyOn(store, "askOffThread");
+      try {
+        runtime.complete(child, text("Report."));
+        const [entry] = getQueuedMessages(top);
+        const id = entry.subagentNotificationId!;
+        removeQueuedMessageById(entry.id);
+        if (mode === "stored") appendMessages(top, [createStoredUserMessage(entry.text, "gpt-5.4", Date.now(), undefined, { subagentNotificationId: id })]);
+        // Delivery ended before acknowledging the notice. Its former
+        // parent has since left the cache, and the next retry is pending.
+        notificationDeliveryFailed(id);
+        clearActiveJob(top);
+        store.flushAll();
+        store.conversationCacheInternalsForTest.evictClean();
+        expect(store.getCached(top)).toBeUndefined();
+        read.mockImplementation(async (question, ...args) => {
+          if (question === "hasMessageMetadata" && args[0] === top) {
+            if (mode === "failed") throw new Error("receipt read failed");
+            if (mode === "renewed") notificationDeliveryFailed(id);
+          }
+          return lookup(question, ...args);
+        });
+        const exo = getExocortexToolRuntime(s as never)!;
+        const move = await exo.execute({ reparent: { conversations: [child], parent: manager } }, manager);
+        const refused = mode === "failed" || mode === "renewed";
+        expect(move.isError).toBe(refused);
+        expect(getSummary(child)?.parentConversationId).toBe(refused ? top : manager);
+        if (refused) {
+          expect(mayHaveBeenDelivered(id)).toBe(true);
+          expect(listPendingSubagentNotifications({ childConvId: child })).toMatchObject([{ id, parentConvId: top }]);
+        } else {
+          await resolveUncertainNotifications();
+          runtime.deliverReady(child);
+        }
+        await queuedChangesStored();
+        const reports = [...getQueuedMessages(top), ...getQueuedMessages(manager)].filter(item => item.subagentNotificationId === id);
+        expect(reports.map(report => report.convId)).toEqual(mode === "missing" ? [manager] : []);
+      } finally {
+        read.mockRestore();
         await handle.stop();
       }
     },
