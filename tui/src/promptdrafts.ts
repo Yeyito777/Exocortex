@@ -129,7 +129,7 @@ export class DraftFile {
     const cutoff = this.now() - MAX_DRAFT_AGE_MS;
     const kept = orphans.filter((orphan, index) => {
       if (index < MAX_DRAFT_FILES && orphan.mtimeMs >= cutoff) return true;
-      rmSync(orphan.path, { force: true });
+      this.removeOrphan(orphan.path);
       return false;
     });
     for (const orphan of kept) {
@@ -143,7 +143,7 @@ export class DraftFile {
         continue;
       }
       if (draft === null) {
-        rmSync(orphan.path, { force: true });
+        this.removeOrphan(orphan.path);
         continue;
       }
       try {
@@ -156,6 +156,11 @@ export class DraftFile {
       return draft;
     }
     return null;
+  }
+
+  private removeOrphan(path: string): void {
+    try { rmSync(path, { force: true }); }
+    catch { this.leaveInPlace(path); }
   }
 
   private tempOwnerAlive(name: string): boolean {

@@ -115,6 +115,27 @@ describe("prompt drafts", () => {
     expect(readdirSync(dir)).toEqual([]);
   });
 
+  test.each(["damaged", "expired"])("a refused cleanup of %s drafts cannot prevent startup or overwrite it", kind => {
+    if (process.platform === "win32" || process.getuid?.() === 0) return;
+    const dir = tempDir();
+    mkdirSync(dir);
+    const path = join(dir, "100.json");
+    const original = kind === "damaged" ? "{partial" : JSON.stringify({ format: 1, text: "old", cursor: 3 });
+    writeFileSync(path, original);
+    if (kind === "expired") utimesSync(path, 1, 1);
+    const store = new PromptDraftStore(dir, { pid: 100, isAlive: dead });
+    chmodSync(dir, 0o500);
+    try {
+      expect(store.claim()).toBeNull();
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+    store.observe("fresh", 4);
+    store.flushSync();
+    expect(readFileSync(path, "utf8")).toBe(original);
+    expect(new PromptDraftStore(dir, { pid: 101, isAlive: dead }).claim()?.text).toBe("fresh");
+  });
+
   test("a temporarily unreadable draft waits for another start, even across an exec", () => {
     if (process.platform === "win32" || process.getuid?.() === 0) return;
     for (const owner of [100, 200]) {
