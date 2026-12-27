@@ -18,6 +18,7 @@ import { dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { conversationsDir, trashDir, isWindows } from "@exocortex/shared/paths";
 import type {
+  ApiContentBlock,
   Block,
   Conversation,
   ConversationBtw,
@@ -278,6 +279,7 @@ const SPLIT_ROW_BYTES = 48 * 1024;
 export type WholeDisplayHead = Omit<StoredDisplayHistoryPage, "entries"> & { readRevision: string | null };
 
 type ToolOutputRow = { tool_call_id: string; message_sequence: number; ordinal: number };
+type ToolOutputGroup = { sequence?: number; parts: ApiContentBlock[] };
 
 /** What splitStoredEntry makes of an entry stored whole. */
 export interface SplitEntry {
@@ -4034,10 +4036,18 @@ export class SqliteConversationStore implements ConversationRepository {
       if (!this.has(id)) return;
       yield true;
       const rows = this.toolOutputRows(id);
-      // Ask for four batches at once. Still verify and keep only 32 results at a time.
+      const group: ToolOutputGroup = { parts: [] };
+      // Ask for four batches at once. Build only 32 results at a time.
       for (let start = 0; start < rows.length; start += 32) {
         if (start % 128 === 0) this.ahead?.toolResults(id, rows.slice(start, start + 128));
-        yield* this.verifiedToolOutputs(id, rows.slice(start, start + 32));
+        const outputs = this.verifiedToolOutputs(id, rows.slice(start, start + 32), group);
+        // Keep a verified message only while its results span two batches
+        // of this same ordered read and SQLite snapshot.
+        if (rows[start + 32]?.message_sequence !== group.sequence) {
+          group.sequence = undefined;
+          group.parts = [];
+        }
+        yield* outputs;
       }
     } finally { this.db.exec("ROLLBACK"); }
   }
@@ -4074,12 +4084,17 @@ export class SqliteConversationStore implements ConversationRepository {
     `).all(id, ...(ids ?? []));
   }
 
-  private verifiedToolOutputs(id: string, rows: readonly ToolOutputRow[]): ToolOutputInfo[] {
-    const verified=this.verifiedMessages(id,[...new Set(rows.map(row=>row.message_sequence))].sort((a,b)=>a-b));
+  private verifiedToolOutputs(id: string, rows: readonly ToolOutputRow[], group: ToolOutputGroup = { parts: [] }): ToolOutputInfo[] {
+    const sequences = new Set(rows.map(row => row.message_sequence));
+    if (group.sequence !== undefined) sequences.delete(group.sequence);
+    const verified = this.verifiedMessages(id, [...sequences].sort((a, b) => a - b));
     return rows.map((row) => {
-      const message=verified.get(row.message_sequence)!;
-      const parts=Array.isArray(message.content)?message.content.filter(part=>part.type==="tool_result"):[];
-      const part=parts[row.ordinal];
+      if (row.message_sequence !== group.sequence) {
+        const message = verified.get(row.message_sequence)!;
+        group.sequence = row.message_sequence;
+        group.parts = Array.isArray(message.content) ? message.content.filter(part => part.type === "tool_result") : [];
+      }
+      const part = group.parts[row.ordinal];
       if(!part || part.type!=="tool_result" || part.tool_use_id!==row.tool_call_id)throw new ConversationIntegrityError("Tool-output index does not match its verified message");
       const raw=part.content;
       const output = typeof raw === "string"

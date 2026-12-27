@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, readdirSync, readlinkSync, rmSync } from "node:fs";
 import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -120,6 +120,30 @@ test("a whole chat and its tool output read in pieces are what one read gives, a
   expect(await openWholeDisplay("none", path)).toBeNull();
   expect(await openAllToolOutputs("none", path)).toBeNull();
 }, 15_000);
+
+test("parallel results across read batches verify their message once and check every index", () => {
+  const conv = createConversation("parallel", "anthropic", "claude-opus-5-5");
+  const calls = Array.from({ length: 65 }, (_, i) => ({
+    type: "tool_use" as const, id: `t${i}`, name: "read", input: { file_path: `file${i}` },
+  }));
+  conv.messages.push(
+    { role: "user", metadata: null, content: "read these" },
+    { role: "assistant", metadata: null, content: calls },
+    { role: "user", metadata: null, content: calls.map(({ id }) => ({
+      type: "tool_result", tool_use_id: id, content: [{ type: "text", text: `output ${id}` }],
+    })) },
+  );
+  store.save(conv);
+  const verify = spyOn(store as unknown as { verifyMessage: () => unknown }, "verifyMessage");
+  try {
+    expect([...store.readAllToolOutputs(conv.id)]).toEqual([
+      true, ...calls.map(({ id }) => ({ toolCallId: id, output: `output ${id}` })),
+    ]);
+    expect(verify).toHaveBeenCalledTimes(1);
+    store.db.exec("UPDATE tool_outputs SET tool_call_id='wrong' WHERE ordinal=64");
+    expect(() => [...store.readAllToolOutputs(conv.id)]).toThrow("Tool-output index");
+  } finally { verify.mockRestore(); }
+});
 
 test("other events of the client wait for the read's line, a second read for the first", async () => {
   const conv = chat(200);
