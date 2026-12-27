@@ -100,6 +100,104 @@ test("while one is looked up, those behind it keep their order, and taking it ba
   for (const read of onMainThread) expect(read).not.toHaveBeenCalled();
 });
 
+test.each(["full", "exited", "changed", "hash", "replay", "stopped", "permanent"])(
+  "a cold queue admission only retries a transient worker failure (%s)", async mode => {
+    const task = "already here";
+    const id = cold(prompt(task, LONG_AGO)), peer = cold(prompt("peer", LONG_AGO));
+    const key = crypto.randomUUID(), other = crypto.randomUUID();
+    const retry = mode !== "permanent" && mode !== "stopped";
+    const send = orchestrator.orchestrateSendMessage, replay = orchestrator.orchestrateReplayConversation;
+    const load = loader.loadConversationOffThread;
+    const read = spyOn(loader, "loadConversationOffThread").mockImplementation((...args) => {
+      if (args[0] !== id || mode === "changed" || mode === "hash") return load(...args);
+      if (mode === "permanent") throw new Error("stored message failed verification");
+      if (mode === "full") {
+        // Keep the actual worker busy through this tick, without 128 real chats.
+        fills = Array.from({ length: 128 }, (_, n) => load(`absent-${n}`).catch(() => null));
+        return load(...args);
+      }
+      const waiting = load(...args);
+      if (mode === "stopped") convStore.clearStreamHandoff(id);
+      loader.stopConversationLoader("Conversation loader exited");
+      return waiting;
+    });
+    let prepares = 0;
+    const prepare = loader.prepareArchiveHashes;
+    const hashing = spyOn(loader, "prepareArchiveHashes").mockImplementation(async (...args) => {
+      if (mode === "hash" && ++prepares === 2) throw new Error("Transcript changed during off-thread hashing");
+      return prepare(...args);
+    });
+    const adopt = persistence.adoptLoadedConversation;
+    const adoption = spyOn(persistence, "adoptLoadedConversation").mockImplementation(result =>
+      mode === "changed" && result.conversation.id === id ? false : adopt(result));
+    let fills: Promise<unknown>[] = [], attempts = 0, atPeer = 0, shift = 0;
+    let failed: orchestrator.AssistantTurnOutcome | undefined;
+    const delivered: string[] = [];
+    const now = Date.now;
+    const clock = spyOn(Date, "now").mockImplementation(() => now() + shift);
+    const publish = (queueId: string) => {
+      if (queueId === other) {
+        atPeer = attempts;
+        shift = 6_000; // Only after the unrelated chat got through the backoff.
+      }
+      convStore.removeDeliveredMessages([queueId]);
+      delivered.push(queueId);
+      return { ok: true, blocks: [], tokens: 0, durationMs: 1, endedAt: Date.now(), notificationsSettled: true };
+    };
+    const admission = spyOn(orchestrator, "orchestrateSendMessage").mockImplementation(async (...args) => {
+      if (args[3] === id && ++attempts === 1) {
+        if (mode === "hash") args[6] = { ...args[6], streamMessageFn: async () => { throw new Error("unexpected dispatch"); } };
+        return failed = await send(...args);
+      }
+      return publish(args[8]!.queueEntryId!);
+    });
+    const resume = spyOn(orchestrator, "orchestrateReplayConversation").mockImplementation(async (...args) => {
+      if (++attempts === 1) return failed = await replay(...args);
+      return publish(key);
+    });
+    const broadcast = spyOn(server, "broadcast");
+    setQueuePumpDelayForTest(1);
+    try {
+      if (mode === "replay") {
+        beginPendingSubagentNotification({ convId: peer }, id, task, LONG_AGO, 0);
+        await convStore.pushGlobalIdleQueuedMessage(id, "/replay", undefined, {
+          id: key, waitTarget: { type: "conversation", convId: id, label: "child" }, command: { name: "/replay" },
+        });
+      } else {
+        await queue(id, key);
+        expect(events.find(event => event.reqId === key)?.type).toBe("ack");
+      }
+      await until(() => !!failed && !convStore.isStreaming(id));
+      await Promise.all(fills);
+      if (mode === "full") expect(failed!.error).toContain("Conversation loader queue is full");
+      if (mode === "changed") expect(failed!.error).toContain("kept changing");
+      if (mode === "hash") {
+        expect(failed!.error).toContain("Transcript changed");
+        expect(convStore.get(id)!.messages.some(message => message.role === "system" && String(message.content).includes("Transcript changed"))).toBe(false);
+      }
+      if (mode === "replay") expect(listPendingSubagentNotifications({ childConvId: id })).toMatchObject([{ state: "running" }]);
+      await convStore.queuedChangesStored();
+      expect(!!convStore.getQueuedMessageById(key)).toBe(retry);
+      expect(persistence.loadQueuedMessages().some(entry => entry.id === key)).toBe(retry);
+      const notices = broadcast.mock.calls.map(([event]) => event).filter(event => event.type === "queue_notice");
+      expect(notices).toHaveLength(retry ? 0 : 1);
+      await queue(peer, other);
+      await until(() => delivered.length === (retry ? 2 : 1));
+      expect(atPeer).toBe(1);
+      expect(delivered).toEqual(retry ? [other, key] : [other]);
+    } finally {
+      setQueuePumpDelayForTest(null);
+      clock.mockRestore();
+      admission.mockRestore();
+      resume.mockRestore();
+      hashing.mockRestore();
+      read.mockRestore();
+      adoption.mockRestore();
+      broadcast.mockRestore();
+    }
+  },
+);
+
 test("taking back an entry while its reconnect retry is still being looked up", async () => {
   const id = cold(prompt("before", LONG_AGO - 1));
   const retry = Promise.withResolvers<void>();

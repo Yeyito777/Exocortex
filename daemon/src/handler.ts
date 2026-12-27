@@ -249,8 +249,9 @@ export function cliDelegationAutomation(
 }
 
 /** Why a turn could not start yet, as opposed to never: whoever asked for it keeps it and tries again. */
-function isRetryableRefusal(error: string): boolean {
-  return error.includes("Not authenticated")
+function isRetryableRefusal({ error = "", retryableAdmission }: AssistantTurnOutcome): boolean {
+  return retryableAdmission === true
+    || error.includes("Not authenticated")
     || error.includes("Already streaming")
     // Preparing an unwind gates admission before the cut is verified. A
     // committed cut removes its own queue entries, a refused one keeps them.
@@ -448,7 +449,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       // detached-send notification. A lost admission must remain retryable;
       // settling by child id here would falsely report that active send failed.
       // A turn that ran settled its own notices; its errors are never refusals.
-      if (!outcome.ok && !outcome.notificationsSettled && isRetryableRefusal(outcome.error ?? "")) {
+      if (!outcome.ok && !outcome.notificationsSettled && isRetryableRefusal(outcome)) {
         throw new Error(`Deferred Chrono sleep replay for ${sleep.conversationId} lost turn admission: ${outcome.error}`);
       }
       if (!outcome.suspended && canFinishSubagentAdmission(sleep.conversationId, notificationId)) {
@@ -2086,7 +2087,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
                 queueEntryId: entry.id,
               },
             );
-        const retrying = !outcome.ok && isRetryableRefusal(outcome.error ?? "") && convStore.getQueuedMessageById(entry.id);
+        const retrying = !outcome.ok && isRetryableRefusal(outcome) && convStore.getQueuedMessageById(entry.id);
         if (!retrying) finishReplay(entry.convId, pending, outcome);
         return outcome;
       },
@@ -2153,8 +2154,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       // retrying forever and blocking FIFO progress.
       if (!outcome.ok && convStore.getQueuedMessageById(entry.id)) {
         const error = outcome.error ?? "unknown error";
-        if (isRetryableRefusal(error)) {
-          // Authentication/account mutation is recoverable user state. Keep the
+        if (isRetryableRefusal(outcome)) {
+          // A cold read or an account change can recover. Keep the
           // durable queue entry and retry at a low cadence instead of dropping
           // accepted intent or hot-looping while no client is connected.
           queueRetryAfter.set(entry.id, Date.now() + 5_000);

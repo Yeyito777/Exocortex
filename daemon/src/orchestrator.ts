@@ -235,6 +235,8 @@ export interface AssistantTurnOutcome {
   daemonRestart?: boolean;
   /** Shutdown refused admission before the turn could install a job. */
   shutdownRefused?: boolean;
+  /** This attempt failed before accepting input. A queue or wake can retry it. */
+  retryableAdmission?: true;
   /** A queued turn was withdrawn before it could accept its input. */
   queueWithdrawn?: boolean;
   /** The turn ended at a deferred Chrono sleep and will continue by replay later. */
@@ -573,8 +575,23 @@ async function orchestrateAdmittedAssistantTurn(
     if (client) server.sendTo(client, { type: "error", reqId, convId, message });
     return { ok: false, blocks: [], tokens: 0, durationMs: Date.now() - startedAt, endedAt: Date.now(), error: message };
   };
-  const couldNotLoad = (error: unknown) => refuse(`Could not load verified conversation: ${error instanceof Error ? error.message : String(error)}`);
   const handoffLost = () => !acceptedHandoffToken || convStore.getStreamHandoffToken(convId) !== acceptedHandoffToken;
+  const couldNotLoad = (error: unknown, phase: "load" | "prepare" = "load"): AssistantTurnOutcome => {
+    const reason = error instanceof Error ? error.message : String(error);
+    const message = `Could not ${phase} verified conversation: ${reason}`;
+    if (phase === "prepare" && !options.queueEntryId) return reportSendError(message);
+    // A saturated or replaced worker, or a stale read, says nothing about
+    // the prompt's validity. Keep actual verification failures terminal.
+    if (reason === "Conversation loader queue is full" || reason === "Conversation loader timed out"
+        || reason === "Conversation loader exited" || reason === "Conversation loader stopped"
+        || reason.startsWith("Conversation loader failed: ")
+        || reason === "Transcript changed during off-thread hashing"
+        || reason === `Conversation ${convId} kept changing during asynchronous loading`) {
+      if (handoffLost()) return refuse("Turn handoff cancelled.");
+      return { ...refuse(message), retryableAdmission: true };
+    }
+    return phase === "load" ? refuse(message) : reportSendError(message);
+  };
   const { manualCompaction = false } = options;
   // Only a switch waiting at admission belongs to this turn. Commands that
   // arrive during workspace preparation already see us as streaming and
@@ -890,7 +907,7 @@ async function orchestrateAdmittedAssistantTurn(
       });
       if (!blockedByKey && !options.replyAwaited) stampQueuedSubagentQuestion(convId, acceptedUserMessage, admittedText);
     } catch (error) {
-      return reportSendError(`Could not prepare verified conversation: ${error instanceof Error ? error.message : String(error)}`);
+      return couldNotLoad(error, "prepare");
     }
   }
 
