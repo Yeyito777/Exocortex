@@ -322,8 +322,13 @@ export function killProcessGroup(pid: number): boolean {
       return false;
     }
   } else {
+    const owner = trackedBackgroundProcesses.get(pid);
     try { process.kill(-pid, "SIGTERM"); } catch { return false; }
     setTimeout(() => {
+      // The shell may have exited with descendants still in the group.
+      // A different task claiming its PID proves that group is gone.
+      const current = trackedBackgroundProcesses.get(pid);
+      if (current && current !== owner) return;
       try { process.kill(-pid, "SIGKILL"); } catch { /* process already exited */ }
     }, KILL_GRACE_MS);
     return true;

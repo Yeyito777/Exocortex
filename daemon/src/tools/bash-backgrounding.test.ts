@@ -1,4 +1,4 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { describe, expect, jest, spyOn, test } from "bun:test";
 import type { ChildProcessWithoutNullStreams } from "child_process";
 import { EventEmitter } from "events";
 import { PassThrough } from "stream";
@@ -7,7 +7,7 @@ import * as files from "fs/promises";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import { tmpdir } from "os";
-import { bash, executeBashBackgroundable, intentionalBackgroundTaskStopPidsForTest, setIsolatedBashRunnerPathForTest } from "./bash";
+import { bash, executeBashBackgroundable, intentionalBackgroundTaskStopPidsForTest, killProcessGroup, setIsolatedBashRunnerPathForTest, trackRecoveredBackgroundProcess } from "./bash";
 import { gate } from "./bash-test-helpers";
 import * as shellRunner from "./shell-runner";
 import type { ActiveToolBackgrounder, BackgroundTaskCompletion } from "./types";
@@ -704,6 +704,28 @@ describe("bash explicit backgrounding", () => {
       }
     });
   }
+
+  test.skipIf(isWindows).each([true, false])("PID reuse during the SIGTERM grace period (replacement=%s)", replaced => {
+    const pid = 2147483647;
+    const track = (id: string) => trackRecoveredBackgroundProcess(pid, "owner", id, backgroundTaskRecordPath(id));
+    const original = track("fixture-original");
+    const kill = spyOn(process, "kill").mockReturnValue(true);
+    let current: ReturnType<typeof track> | undefined;
+    jest.useFakeTimers();
+    try {
+      expect(killProcessGroup(pid)).toBe(true);
+      original.untrack();
+      if (replaced) current = track("fixture-replacement");
+      jest.advanceTimersByTime(1_000);
+      const signals = kill.mock.calls.filter(([target]) => target === -pid).map(([, signal]) => signal);
+      expect(signals).toEqual(replaced ? ["SIGTERM"] : ["SIGTERM", "SIGKILL"]);
+    } finally {
+      jest.useRealTimers();
+      kill.mockRestore();
+      current?.untrack();
+      original.untrack();
+    }
+  });
 
   test("PID reuse keeps an in-flight kill tied to its original completion", async () => {
     const old = await mockTask("earlier");
