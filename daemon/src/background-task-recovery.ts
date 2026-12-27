@@ -2,7 +2,7 @@ import {
   backgroundTaskCompletion,
   backgroundTasksDir,
   isBackgroundTaskNotificationSuppressed,
-  isForegroundTimeout,
+  wasCancelledBeforeDetach,
   listBackgroundTaskRecordPaths,
   listBackgroundTaskRecordPathsAsync,
   processIdentityMatches,
@@ -180,12 +180,12 @@ export class BackgroundTaskRecovery {
           continue;
         }
 
-        const foregroundTimeout = record.toolName === "bash" && isForegroundTimeout(recordPath);
+        const cancelledBeforeDetach = record.toolName === "bash" && wasCancelledBeforeDetach(recordPath);
         if (record.state === "running") {
           const runnerAlive = processIdentityMatches(record.runnerPid, record.runnerStartTime);
           // Leave the marker in place until the runner can no longer replace
-          // its record. It was already stopped by the foreground deadline.
-          if (foregroundTimeout && runnerAlive) continue;
+          // its record. The foreground call already requested a stop.
+          if (cancelledBeforeDetach && runnerAlive) continue;
           const commandAlive = processIdentityMatches(record.pid, record.processStartTime);
           // A runner outlives its shell while a job the shell left behind
           // holds the output, and records the completion itself after that.
@@ -221,7 +221,7 @@ export class BackgroundTaskRecovery {
           }
         }
 
-        if (foregroundTimeout) removeBackgroundTaskRecord(recordPath);
+        if (cancelledBeforeDetach) removeBackgroundTaskRecord(recordPath);
         else this.finish(recordPath, record);
       }
 

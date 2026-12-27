@@ -74,7 +74,7 @@ describe("bash cancellation during startup", () => {
   });
 });
 
-describe("bash timeout racing background acknowledgement", () => {
+describe("bash cancellation racing background acknowledgement", () => {
   test.skipIf(isWindows)("a stale manual control cannot request background after timeout", async () => {
     const { stdout, requests, dispose } = mockRunner();
     const timers = spyOn(globalThis, "setTimeout");
@@ -100,12 +100,14 @@ describe("bash timeout racing background acknowledgement", () => {
   const orders = [
     "deadline first", "ack first", "finished before deadline", "lost ack", "launcher closed before ack",
     "launcher closed after late ack", "launcher error", "late record", "restart", "recovery while running", "record removal fails",
+    "abort before ack", "abort before restart", "abort then lose launcher", "abort after ack",
   ] as const;
   for (const order of orders) {
     test.skipIf(isWindows)(order, async () => {
       const { stdin, stdout, requests, runner, dispose } = mockRunner();
       const timers = spyOn(globalThis, "setTimeout");
       const owner = "timeout-" + order;
+      const abort = order.startsWith("abort") ? new AbortController() : null;
       const pid = 2_147_483_600 + orders.indexOf(order);
       const directory = mkdtempSync(join(tmpdir(), "exo-timeout-"));
       const path = spyOn(taskState, "backgroundTaskRecordPath").mockReturnValue(join(directory, "task.json"));
@@ -123,7 +125,7 @@ describe("bash timeout racing background acknowledgement", () => {
         onComplete: () => { notices.push("recovered"); },
       }, { directory, daemonPid: -1, hasConversation: () => true, hasDeliveredCompletion: async () => false });
       try {
-        const pending = executeBashBackgroundable({ command: "fixture", timeout_seconds: 20 }, undefined, undefined, {
+        const pending = executeBashBackgroundable({ command: "fixture", timeout_seconds: 20 }, abort?.signal, undefined, {
           conversationId: owner,
           registerBackgrounder: value => { if (value) handler = value; },
           setBackgroundTaskActive: (_, value) => active.push(value),
@@ -135,7 +137,7 @@ describe("bash timeout racing background acknowledgement", () => {
         const { recordPath, ...fields } = metadata;
         const record: taskState.PersistedBackgroundTask = { ...fields, state: "running", version: 1, toolName: "bash", runnerPid: 0, pid };
         const ack = () => stdout.write('{"type":"backgrounded"}\n');
-        const detached = order === "ack first" || order === "finished before deadline";
+        const detached = order === "ack first" || order === "finished before deadline" || order === "abort after ack";
         const exit = order === "deadline first" || order === "ack first"
           ? { exitCode: null, signal: "SIGTERM" } : { exitCode: 0, signal: null };
         const finish = () => taskState.writeBackgroundTaskRecord(recordPath, {
@@ -144,9 +146,10 @@ describe("bash timeout racing background acknowledgement", () => {
         });
         if (order !== "late record") taskState.writeBackgroundTaskRecord(recordPath, record);
         if (detached) ack();
-        if (order !== "finished before deadline") deadline();
-        if (order === "deadline first" || order === "launcher closed after late ack") ack();
-        const launcherLost = order.startsWith("launcher") || order === "late record" || order === "recovery while running";
+        if (abort) abort.abort();
+        else if (order !== "finished before deadline") deadline();
+        if (order === "deadline first" || order === "launcher closed after late ack" || order === "abort before ack") ack();
+        const launcherLost = order.startsWith("launcher") || order === "late record" || order === "recovery while running" || order === "abort then lose launcher";
         if (launcherLost) {
           if (order === "launcher error") runner.emit("error", new Error("lost IPC"));
           runner.stderr.write("launcher failed");
@@ -158,7 +161,7 @@ describe("bash timeout racing background acknowledgement", () => {
           finish(); // A separate runner can still replace its own record after IPC loss.
         } else {
           finish();
-          if (order === "restart") {
+          if (order === "restart" || order === "abort before restart") {
             recovery.enableCompletionDelivery();
             await new Promise<void>(resolve => setImmediate(resolve));
             ack();
@@ -175,7 +178,7 @@ describe("bash timeout racing background acknowledgement", () => {
               removal.mockRestore();
             }
             expect(existsSync(recordPath)).toBe(true);
-            expect(taskState.isForegroundTimeout(recordPath)).toBe(true);
+            expect(taskState.wasCancelledBeforeDetach(recordPath)).toBe(true);
           } else close();
           runner.emit("close", 0, null);
         }
@@ -184,9 +187,9 @@ describe("bash timeout racing background acknowledgement", () => {
         recovery.enableCompletionDelivery();
         recovery.scan();
         await new Promise<void>(resolve => setImmediate(resolve));
-        expect(requests).toEqual(order === "finished before deadline" ? ["start", "background"] : ["start", "background", "stop"]);
-        expect(result.isError).toBe(!detached);
-        expect(result.output).toContain(detached ? "backgrounded" : "timed out");
+        expect(requests).toEqual(order === "finished before deadline" || order === "abort after ack" ? ["start", "background"] : ["start", "background", "stop"]);
+        expect(result.isError).toBe(!detached && !abort);
+        expect(result.output).toContain(detached ? "backgrounded" : abort ? "interrupted" : "timed out");
         if (!detached) expect(result.failureKind).toBeUndefined();
         if (!launcherLost && order !== "record removal fails") expect(cleanedAtClose).toBe(true);
         expect(active).toEqual(detached ? [true, false] : []);

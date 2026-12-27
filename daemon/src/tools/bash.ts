@@ -667,12 +667,21 @@ async function executeBashImpl(
       return true;
     }
 
+    function cancelPendingDetach(reason: "foreground-timeout" | "foreground-abort"): void {
+      // The runner writes a recovery record before acknowledging detach, and
+      // can replace it after loss of the launcher. This call stayed foreground.
+      if (!backgroundRequested || settled || !recoveryRecordPath) return;
+      try { suppressBackgroundTaskNotification(recoveryRecordPath, reason); }
+      catch (err) { log("warn", `bash: could not suppress cancelled task ${backgroundTaskId()}: ${err}`); }
+    }
+
     // ── Abort handling: kill entire process group on signal ────
     // Resolves immediately with elapsed time + partial output so the
     // agent loop doesn't block. The process cleanup continues in the
     // background via killProcessGroup.
     if (signal) {
       const onAbort = () => {
+        cancelPendingDetach("foreground-abort");
         if (bgTimer) clearTimeout(bgTimer);
         if (timeoutTimer) clearTimeout(timeoutTimer);
         clearRegisteredBackgrounder();
@@ -836,7 +845,9 @@ async function executeBashImpl(
       }
       if (event.type === "close") {
         // Only the protocol close guarantees the runner finished writing.
-        if (timedOut && backgroundRequested && !wasBackgrounded && recoveryRecordPath) removeBackgroundTaskRecord(recoveryRecordPath);
+        if ((timedOut || signal?.aborted) && backgroundRequested && !wasBackgrounded && recoveryRecordPath) {
+          removeBackgroundTaskRecord(recoveryRecordPath);
+        }
         void handleFinal(event.code ?? null, event.signal ?? null, Boolean(event.byteTruncated), event.outputError);
       }
     }
@@ -902,12 +913,7 @@ async function executeBashImpl(
 
     timeoutTimer = setTimeout(() => {
       timedOut = true;
-      // The runner writes a recovery record before acknowledging detach, and
-      // can replace it after loss of the launcher. This call stayed foreground.
-      if (backgroundRequested && !settled && recoveryRecordPath) {
-        try { suppressBackgroundTaskNotification(recoveryRecordPath, "foreground-timeout"); }
-        catch (err) { log("warn", `bash: could not suppress timed-out task ${backgroundTaskId()}: ${err}`); }
-      }
+      cancelPendingDetach("foreground-timeout");
       if (bgTimer) clearTimeout(bgTimer);
       clearRegisteredBackgrounder();
       writeRunnerRequest({ type: "stop" });

@@ -68,16 +68,18 @@ export function backgroundTaskSuppressionPath(recordPath: string): string {
   return `${recordPath}.suppress`;
 }
 
-export function suppressBackgroundTaskNotification(recordPath: string, reason: "suppressed" | "foreground-timeout" = "suppressed"): void {
+export function suppressBackgroundTaskNotification(recordPath: string, reason: "suppressed" | "foreground-timeout" | "foreground-abort" = "suppressed"): void {
   mkdirSync(dirname(recordPath), { recursive: true });
   writeFileSync(backgroundTaskSuppressionPath(recordPath), `${reason}\n`, { mode: 0o600 });
 }
 
-/** A foreground timeout never became a background task, even for the task catalog. */
-export function isForegroundTimeout(recordPath: string): boolean {
+/** A cancellation before detach never became a background task, even for the task catalog. */
+export function wasCancelledBeforeDetach(recordPath: string): boolean {
   if (!isBackgroundTaskNotificationSuppressed(recordPath)) return false;
-  try { return readFileSync(backgroundTaskSuppressionPath(recordPath), "utf8") === "foreground-timeout\n"; }
-  catch { return false; }
+  try {
+    const marker = readFileSync(backgroundTaskSuppressionPath(recordPath), "utf8");
+    return marker === "foreground-timeout\n" || marker === "foreground-abort\n";
+  } catch { return false; }
 }
 
 export function restoreBackgroundTaskNotification(recordPath: string): void {
