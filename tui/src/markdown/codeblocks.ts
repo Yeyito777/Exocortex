@@ -35,7 +35,9 @@ export const CODE_GUTTER = "▎";
 // this renderer does not implement full list-container parsing, accepting and
 // later stripping that container indent is the pragmatic markdown-compatible
 // behavior users expect in the TUI.
-export const FENCE_OPEN_RE = /^([ \t]*)(`{3,})[ \t]*([^`]*)[ \t]*$/;
+// Only start the info string after all padding. Another backtick later
+// on the line used to make the matcher split long padding three ways.
+export const FENCE_OPEN_RE = /^([ \t]*)(`{3,})[ \t]*((?![ \t])[^`]*)$/;
 
 /**
  * Detects if a line was produced by renderCodeBlock

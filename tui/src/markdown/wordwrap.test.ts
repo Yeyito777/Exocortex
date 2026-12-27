@@ -153,6 +153,17 @@ describe("markdown pipe lines that do not render as a table", () => {
 });
 
 describe("markdown fenced code block wrapping", () => {
+  test("distinguishes padded inline code from a padded fence without rechecking every split of the spaces", () => {
+    const pad = " \t".repeat(1024);
+    const rendered = markdownWordWrap([
+      "```" + pad + "value```",
+      "```" + pad + "bash   ",
+      "pwd",
+      "```" + pad,
+    ].join("\n"), 80, "\x1b[0m").lines.map(stripAnsi);
+    expect(rendered).toEqual([" value", "▎ bash", "▎ pwd"]);
+  });
+
   test("renders fenced code blocks nested under list items", () => {
     const input = [
       "3. **Build a local CLI tool**",
