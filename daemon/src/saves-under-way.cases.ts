@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { DaemonServer, type ConnectedClient } from "./server";
 import { createHandler } from "./handler";
 import * as convStore from "./conversations";
+import * as loader from "./conversation-loader";
 import * as persistence from "./persistence";
 import { sqliteConversationStorePath } from "./persistence";
 import * as orchestrator from "./orchestrator";
@@ -671,4 +672,94 @@ test.each(["reparent", "withdraw"])("%s while a parent is storing its queued not
   if (action === "withdraw") await client.wait(event => event.reqId === "withdraw" && event.type === "ack", "the late cancellation");
   expect(stored(id).filter(value => value === entry.text)).toHaveLength(1);
   expect(convStore.getQueuedMessages(manager)).toEqual([]);
+});
+
+test.each(["edit", "reparent", "withdraw by text"])("%s after a provider took a queued report but before the prompt save starts", async action => {
+  const { id, client } = await opened();
+  const child = convStore.generateId(), manager = convStore.generateId();
+  ids.push(child, manager);
+  for (const chat of [child, manager]) convStore.create(chat, "openai", "gpt-6.1-sol", "saves");
+  convStore.setActiveJob(manager, new AbortController(), ++clock);
+  const runtime = getSubagentNotificationRuntime(server)!;
+  let moved: number | undefined, response: Json | undefined, original: string | undefined, remained = false;
+  const scripted: orchestrator.OrchestrationCallbacks = {
+    ...callbacks,
+    streamMessageFn: async (_provider, _messages, _model, stream, options) => {
+      runtime.begin({ convId: id }, child, "report", ++clock, 1);
+      runtime.complete(child, { ok: true, blocks: [{ type: "text", text: "finished" }] });
+      await convStore.queuedChangesStored();
+      const inputs = options!.queuedInput!.pending();
+      original = inputs[0].text;
+      // A cold archive hash lookup separates the provider's receipt from the first disk save.
+      const gate = Promise.withResolvers<void>();
+      const prepare = spyOn(loader, "prepareArchiveHashes").mockImplementationOnce(() => gate.promise);
+      const claimed = stream.onQueuedInput!(inputs);
+      try {
+        if (action === "reparent") moved = runtime.retarget!(child, id, manager, 1);
+        else {
+          if (action === "edit") client.send({ type: "update_queued_message", reqId: "change", queueId: inputs[0].id, text: "edited", timing: "next-turn" });
+          else client.send({ type: "unqueue_message", reqId: "change", convId: id, text: original });
+          client.send({ type: "get_history_revisions", reqId: "barrier", convIds: [] });
+          await client.wait(event => event.reqId === "barrier", "the unrelated answer");
+          remained = convStore.getQueuedMessageById(inputs[0].id)?.text === original;
+        }
+      } finally {
+        gate.resolve();
+        prepare.mockRestore();
+        await claimed;
+      }
+      if (action !== "reparent") response = await client.wait(event => event.reqId === "change", "the late queue change");
+      return reply("read the report");
+    },
+  };
+  try {
+    const outcome = await orchestrator.orchestrateSendMessage(server, null, undefined, id, "second", ++clock, scripted);
+    expect(outcome.ok).toBe(true);
+    expect(stored(id).filter(value => value === original)).toHaveLength(1);
+    if (action === "reparent") expect(moved).toBe(0);
+    else {
+      expect(remained).toBe(true);
+      expect(response?.type).toBe(action === "edit" ? "error" : "ack");
+    }
+    expect(convStore.getQueuedMessages(manager)).toEqual([]);
+  } finally {
+    convStore.clearActiveJob(manager);
+    removePendingSubagentNotificationsForConversation(child);
+  }
+});
+
+test("a queue insert refused after provider receipt does not reject the prompt that reached history", async () => {
+  const { id } = await opened();
+  const allow = refuseWrites(path, "INSERT ON queued_messages", "instr(NEW.payload_json, 'taken first')");
+  let accepted: boolean | undefined, refused = false;
+  const scripted: orchestrator.OrchestrationCallbacks = {
+    ...callbacks,
+    streamMessageFn: async (_provider, _messages, _model, stream, options) => {
+      const delivery = convStore.pushQueuedMessage(id, "taken first", "next-turn").then(() => true, () => false);
+      const save = convStore.queuedChangesStored();
+      const gate = Promise.withResolvers<void>();
+      const prepare = spyOn(loader, "prepareArchiveHashes").mockImplementationOnce(() => gate.promise);
+      const claimed = stream.onQueuedInput!(options!.queuedInput!.pending());
+      try {
+        await save?.catch(() => { refused = true; });
+        await persistence.saved(id);
+      } finally {
+        gate.resolve();
+        prepare.mockRestore();
+        await claimed;
+      }
+      accepted = await delivery;
+      return reply("read it");
+    },
+  };
+  try {
+    const outcome = await orchestrator.orchestrateSendMessage(server, null, undefined, id, "second", ++clock, scripted);
+    expect(outcome.ok).toBe(true);
+    expect(refused).toBe(true);
+    expect(stored(id).filter(value => value === "taken first")).toHaveLength(1);
+    expect(accepted).toBe(true);
+    expect(convStore.getQueuedMessages(id)).toEqual([]);
+  } finally {
+    allow();
+  }
 });

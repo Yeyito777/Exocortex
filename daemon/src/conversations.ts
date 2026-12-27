@@ -70,7 +70,7 @@ export {
 } from "./streaming";
 export {
   getQueuedMessages, getQueuedMessageById, listQueuedMessages, listInternalQueuedMessages, hasQueuedUserSteer, hasQueuedNextTurn, waitsForTurnEnd,
-  pushQueuedMessage, pushGlobalIdleQueuedMessage, queuedMessageSettled, queuedChangesStored, steerGlobalIdleQueuedMessage, drainQueuedMessages,
+  storeTakenMessages, storingTakenMessage, pushQueuedMessage, pushGlobalIdleQueuedMessage, queuedMessageSettled, queuedChangesStored, steerGlobalIdleQueuedMessage, drainQueuedMessages,
   clearQueuedMessages, clearAllQueuedMessages, removeQueuedMessage, removeQueuedMessageById,
   removeQueuedMessagesById, removeDeliveredMessages, queuedMessageDelivered, madeSinceStart, updateQueuedMessage, moveQueuedMessage,
   persistQueuedMessagesSnapshot,
@@ -1012,7 +1012,8 @@ const inMemory = {
 
 /** A turn can have accepted a queued notice into its live transcript while the writer still holds the queue entry. */
 export function hasAcceptedSubagentNotification(id: string, notificationId: string): boolean {
-  return conversations.get(id)?.messages.findLast(message => message.metadata?.subagentNotificationId === notificationId) !== undefined;
+  return messageQueue.hasTakenSubagentNotification(id, notificationId)
+    || conversations.get(id)?.messages.findLast(message => message.metadata?.subagentNotificationId === notificationId) !== undefined;
 }
 
 export function hasUserTask(id: string, startedAt: number, task: string): boolean {

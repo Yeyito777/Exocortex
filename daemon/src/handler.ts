@@ -2281,6 +2281,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     if (arriving) await arriving;
     const convId = queueId && convStore.getQueuedMessageById(queueId)?.convId;
     if (convId && convStore.saving(convId)) await convStore.saved(convId).catch(() => {});
+    const taken = queueId && convStore.storingTakenMessage(queueId);
+    if (taken) await taken;
   };
   // Commands for one conversation take effect in arrival order. An inline
   // `/model` arrives as set_model … send_message in one burst; without this the
@@ -4312,11 +4314,12 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       }
 
       case "unqueue_message": {
-        await queueEntryTaken(cmd.queueId);
-        const entry = cmd.queueId ? convStore.getQueuedMessageById(cmd.queueId)
-          : cmd.convId && cmd.text ? queuedEntriesFor(cmd.convId).find(message => message.text === cmd.text) : undefined;
+        // Resolve legacy text-based requests once, before waiting. A second
+        // entry with identical text must not be removed if the first was taken.
+        const id = cmd.queueId || (cmd.convId && cmd.text ? queuedEntriesFor(cmd.convId).find(message => message.text === cmd.text)?.id : undefined);
+        await queueEntryTaken(id);
+        const entry = id ? convStore.getQueuedMessageById(id) : undefined;
         const ok = !!entry && convStore.removeQueuedMessageById(entry.id);
-        const id = entry?.id ?? cmd.queueId;
         // A queued child report also has a durable retry record. Cancel both
         // copies before acknowledging, or a restart can bring the report back.
         await Promise.all([convStore.queuedChangesStored(), id && withdrawQueuedSubagentNotification(id, entry?.subagentNotificationId)]);

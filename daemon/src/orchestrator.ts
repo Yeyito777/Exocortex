@@ -2146,7 +2146,7 @@ async function orchestrateAdmittedAssistantTurn(
       // potentially long mid-turn compaction or next provider request.
       persistCompletedTurnPrefix();
     },
-    async drainNextTurnMessages(taken, reason) {
+    drainNextTurnMessages: (taken, reason) => convStore.storeTakenMessages(taken, async () => {
       // A steer can interrupt generation before any tool call. Other input
       // must stay queued until a real boundary, even when a steer arrives.
       const steerOnly = reason === "preemption" && !preemptedAtBoundary;
@@ -2276,7 +2276,7 @@ async function orchestrateAdmittedAssistantTurn(
       steerRequested = hasQueuedSteer();
       preemptionsWithoutDelivery = 0;
       return apiMsgs;
-    },
+    }),
     takePreemptedOutput() {
       preemptionsWithoutDelivery += 1;
       // Same salvage rule as an interrupted stream, minus empty blocks: the

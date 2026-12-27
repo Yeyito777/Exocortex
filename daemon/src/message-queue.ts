@@ -46,6 +46,8 @@ const observers = new Set<() => void>();
 const deliverySuspended = new Set<string>();
 /** Entries added whose save is under way. A turn may take one already: what it does is stored behind them. */
 const arriving = new Map<string, Promise<void>>();
+/** A provider has already consumed the entry, even if preparing its prompt hasn't started a save yet. */
+const taken = new Map<string, Promise<void>>();
 /** Entries whose prompt this daemon stored, by ID. */
 const delivered = new Set<string>();
 const startedAt = Date.now();
@@ -161,9 +163,31 @@ async function add(entry: QueuedMessage): Promise<QueuedMessage> {
 async function withdraw(id: string, convId: string, error: unknown): Promise<void> {
   // A turn that has taken it stores it as a prompt, or leaves it here.
   await persistence.saved(convId).catch(() => {});
+  const receipt = taken.get(id);
+  if (receipt) await receipt;
   if (!messages.some(entry => entry.id === id)) return;
   mutateAndCommit(() => { messages = messages.filter(entry => entry.id !== id); });
   throw error;
+}
+
+/** For provider receipts only. A normal drain can still honor an edit or withdrawal until it starts writing. */
+export async function storeTakenMessages<T>(inputs: readonly { id: string }[] | undefined, store: () => Promise<T>): Promise<T> {
+  if (!inputs?.length) return store();
+  const settled = Promise.withResolvers<void>();
+  // A repeated receipt for the same entry must not release the first one's gate.
+  for (const { id } of inputs) if (!taken.has(id)) taken.set(id, settled.promise);
+  try {
+    return await store();
+  } finally {
+    for (const { id } of inputs) if (taken.get(id) === settled.promise) taken.delete(id);
+    settled.resolve();
+  }
+}
+
+export function storingTakenMessage(id: string): Promise<void> | undefined { return taken.get(id); }
+
+export function hasTakenSubagentNotification(convId: string, notificationId: string): boolean {
+  return taken.size > 0 && messages.some(entry => entry.convId === convId && entry.subagentNotificationId === notificationId && taken.has(entry.id));
 }
 
 /** For an entry that is being added: resolves once it is stored or refused. */

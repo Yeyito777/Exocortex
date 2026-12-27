@@ -22,6 +22,8 @@ import {
   removeQueuedMessageById,
   setMessageQueuePersistenceFailureForTest,
   setQueuedMessagesChangedListener,
+  storeTakenMessages,
+  storingTakenMessage,
   suspendQueuedMessageDelivery,
   resumeQueuedMessageDelivery,
   updateQueuedMessage,
@@ -40,6 +42,22 @@ afterAll(() => {
 });
 
 describe("durable daemon message queue", () => {
+  test("duplicate provider receipts cannot end a pending save and a refusal releases only its own entries", async () => {
+    const write = Promise.withResolvers<void>();
+    const first = storeTakenMessages([{ id: "a" }, { id: "b" }], () => write.promise);
+    const pending = storingTakenMessage("a");
+    expect(pending).toBeDefined();
+    await storeTakenMessages([{ id: "a" }, { id: "c" }], async () => {});
+    expect(storingTakenMessage("a")).toBe(pending);
+    expect(storingTakenMessage("b")).toBe(pending);
+    expect(storingTakenMessage("c")).toBeUndefined();
+    write.reject(new Error("save refused"));
+    await expect(first).rejects.toThrow("save refused");
+    await pending;
+    expect(storingTakenMessage("a")).toBeUndefined();
+    expect(storingTakenMessage("b")).toBeUndefined();
+  });
+
   test("tells observers of every change to what a conversation's turn would take, until they stop", () => {
     let changes = 0;
     const stop = observeQueuedMessages(() => { changes += 1; });
