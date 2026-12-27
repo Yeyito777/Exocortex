@@ -224,22 +224,32 @@ export async function readOpenAICompatibleStream(
   const decoder = new TextDecoder();
   let buffer = "";
 
-  while (true) {
-    let stallTimer: ReturnType<typeof setTimeout>;
-    const { done, value } = await Promise.race([
-      reader.read(),
-      new Promise<never>((_, reject) => {
-        stallTimer = setTimeout(() => reject(new Error(`No data for ${stallTimeoutMs / 1000}s`)), stallTimeoutMs);
-      }),
-    ]).finally(() => clearTimeout(stallTimer!));
-
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
-    const boundary = buffer.lastIndexOf("\n\n");
-    if (boundary === -1) continue;
-    const ready = buffer.slice(0, boundary);
-    buffer = buffer.slice(boundary + 2);
-    for (const event of parseEventData(ready)) handleStreamEvent(state, event, cb, providerLabel);
+  // Cancel settles the pending read. The underlying transport's cleanup
+  // may take longer and must neither delay a retry nor replace its error.
+  let stalled: Error | undefined;
+  const timer = setTimeout(() => {
+    stalled = new Error(`No data for ${stallTimeoutMs / 1000}s`);
+    void reader.cancel(stalled).catch(() => {});
+  }, stallTimeoutMs);
+  try {
+    while (true) {
+      timer.refresh();
+      const { done, value } = await reader.read();
+      if (stalled) throw stalled;
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+      const boundary = buffer.lastIndexOf("\n\n");
+      if (boundary === -1) continue;
+      const ready = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      for (const event of parseEventData(ready)) handleStreamEvent(state, event, cb, providerLabel);
+    }
+  } catch (error) {
+    if (!stalled) void reader.cancel(error).catch(() => {});
+    throw stalled ?? error;
+  } finally {
+    clearTimeout(timer);
+    reader.releaseLock();
   }
 
   buffer += decoder.decode();
