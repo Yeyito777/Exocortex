@@ -1,4 +1,4 @@
-import { describe, expect, mock, test } from "bun:test";
+import { describe, expect, mock, spyOn, test } from "bun:test";
 import { EventEmitter, once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
@@ -404,20 +404,38 @@ describe("usage fan-out", () => {
 test("answered() waits for clients that are asking, and no longer than its limit", async () => {
   const directory = await mkdtemp(join(tmpdir(), "exo-answered-")), path = join(directory, "s.sock");
   let handled = 0;
-  const server = new DaemonServer(path, () => { handled++; const end = performance.now() + 30; while (performance.now() < end) { /* busy */ } });
+  let ping = Promise.withResolvers<void>();
+  const server = new DaemonServer(path, () => { handled++; ping.resolve(); });
   await server.start();
   const socket = connect(path);
+  // Deliver a real request in each busy poll. A timer firing on the client
+  // does not guarantee the server read anything before the poll ended.
+  const interval = 10;
+  let clock = 0;
+  let requests = 3;
+  const now = spyOn(performance, "now").mockImplementation(() => clock);
+  const poll = spyOn(Bun, "sleep").mockImplementation(async ms => {
+    clock += Number(ms);
+    if (handled >= requests) return;
+    ping = Promise.withResolvers<void>();
+    socket.write('{"type":"ping"}\n');
+    await ping.promise;
+  });
   try {
-    await new Promise(resolve => socket.once("connect", resolve));
-    for (let i = 0; i < 3; i++) socket.write('{"type":"ping"}\n');
+    await once(socket, "connect");
     await server.answered(5_000);
     expect(handled).toBe(3);
-    const asking = setInterval(() => socket.write('{"type":"ping"}\n'), 1);
-    const from = performance.now();
-    await server.answered(150);
-    clearInterval(asking);
-    expect(performance.now() - from).toBeGreaterThanOrEqual(150);
+    expect(clock).toBe(4 * interval); // Three busy polls and one quiet poll.
+
+    const limit = 150;
+    requests += limit / interval + 1; // Still asking after the limit.
+    const from = clock;
+    await server.answered(limit);
+    expect(clock - from).toBe(limit);
+    expect(handled).toBe(requests - 1);
   } finally {
+    poll.mockRestore();
+    now.mockRestore();
     socket.destroy();
     await server.stop();
     await rm(directory, { recursive: true, force: true });

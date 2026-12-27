@@ -4,6 +4,7 @@ import { join } from "path";
 import { tmpdir } from "os";
 import { spawn } from "child_process";
 import { bash, executeBashBackgroundable } from "./bash";
+import { gate } from "./bash-test-helpers";
 import { backgroundTaskRecordPath, readBackgroundTaskRecord } from "../background-task-state";
 
 function isAlive(pid: number): boolean {
@@ -65,6 +66,7 @@ describe("bash process-tree timeout", () => {
   test("officially backgrounded runner survives loss of its original daemon channel", async () => {
     if (process.platform === "win32") return;
     const directory = mkdtempSync(join(tmpdir(), `exocortex-recoverable-runner-${process.pid}-`));
+    const held = gate();
     const markerPath = join(directory, "completed");
     const outputPath = join(directory, "output");
     const taskId = `bash:recoverable:${Date.now()}`;
@@ -105,15 +107,15 @@ describe("bash process-tree timeout", () => {
           }
           if (event.type === "backgrounded" && !backgroundAcknowledged) {
             backgroundAcknowledged = true;
-            // This is the exact channel loss caused by the old daemon exiting.
-            runner.stdin.end();
+            // Let the command finish only after the old daemon closes its channel.
+            runner.stdin.end(held.release);
           }
         }
       });
     });
     runner.stdin.write(JSON.stringify({
       type: "start",
-      command: `sleep 0.15; touch '${markerPath}'`,
+      command: `${held.wait}; touch '${markerPath}'`,
       outputPath,
       windows: false,
       terminateOnParentExit: true,
@@ -122,7 +124,11 @@ describe("bash process-tree timeout", () => {
       env: process.env,
     }) + "\n");
 
-    await closed;
+    try {
+      await closed;
+    } finally {
+      held.cleanup();
+    }
     expect(commandPid).toBeGreaterThan(0);
     expect(backgroundAcknowledged).toBe(true);
     expect(existsSync(markerPath)).toBe(true);
