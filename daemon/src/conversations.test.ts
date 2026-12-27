@@ -224,6 +224,19 @@ describe("folders", () => {
     expect(listSidebarState().conversations.find(summary => summary.id === id)?.folderId).toBe(folder.id);
   });
 
+  test("selected sidebar rows ignore missing IDs and keep listing order for ties across folders", async () => {
+    const { summaryRows } = await import("./conversations");
+    const left = createFolder("left")!, right = createFolder("right")!;
+    FOLDER_IDS.push(left.id, right.id);
+    const ids = Array.from({ length: 7 }, (_, i) => mkId(`tie-${i}`));
+    for (const [i, id] of ids.entries()) create(id, "openai", "gpt-5.4", id, undefined, false, i ? right.id : left.id);
+    expect(getSummary(ids[0])!.sortOrder).toBe(getSummary(ids[1])!.sortOrder);
+    for (const selection of [[ids[1], "missing", ids[0]], [ids[0], "missing", ids[2]]]) {
+      const selected = new Set(selection);
+      expect([...summaryRows(selected)]).toEqual(listSidebarState().conversations.filter(row => selected.has(row.id)));
+    }
+  });
+
   test("only applies mutedOnCreate when the daemon creates a top-level folder", () => {
     const created = ensureTopLevelFolder(`subagents-${Date.now()}`, { mutedOnCreate: true })!;
     FOLDER_IDS.push(created.id);

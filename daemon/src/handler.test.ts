@@ -958,7 +958,7 @@ describe("handler sidebar patches", () => {
     });
     try {
       for (const row of [id, visible]) create(row, "openai", "gpt-5.4", row);
-      const folder = store.createFolder("target", null, [], false)!;
+      const folder = ensureTopLevelFolder("subagents")!;
       const hidden = { type: "conversation" as const, id };
       const item = { type: "conversation" as const, id: visible };
       await handle({} as never, {
@@ -968,7 +968,7 @@ describe("handler sidebar patches", () => {
       expect(store.moveSidebarItems([item, hidden], folder.id)).toBe(true);
       expect(store.getSummary(visible)?.folderId).toBe(folder.id);
       expect(popUndoEntry()).toMatchObject({ type: "sidebar_items", items: [{ item }] });
-      store.createFolder("other", null, [hidden]);
+      store.createFolder("other", folder.id, [hidden]);
       expect(popUndoEntry()).toMatchObject({ type: "folder_created", movedItems: [] });
       // Previously a failed move left the memory-only ID in the undo stack.
       pushUndoEntry({ type: "sidebar_items", items: [hidden, item].map(item => ({
@@ -995,7 +995,7 @@ describe("handler sidebar patches", () => {
     });
     try {
       create(id, "openai", "gpt-5.4", id);
-      const folder = store.createFolder("target", null, [], false)!;
+      const folder = ensureTopLevelFolder("subagents")!;
       expect(store.moveSidebarItems([{ type: "conversation", id }], folder.id)).toBe(true);
       expect(load(id)?.folderId).toBe(folder.id);
       expect(await store.undoDeleteAsync()).toMatchObject({ type: "sidebar_state" });

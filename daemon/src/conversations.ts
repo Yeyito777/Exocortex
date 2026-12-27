@@ -3004,13 +3004,25 @@ export function visibleConversationIdsByTitle(matches: (title: string) => boolea
 }
 
 /** Keep the listing's tie order for a selection spanning several folders. */
-function selectedRows<T extends { id: string }>(all: ReadonlyMap<string, T>, ids?: ReadonlySet<string>): T[] {
+function selectedRows<T extends { id: string; sortOrder: number }>(all: ReadonlyMap<string, T>, ids?: ReadonlySet<string>): T[] {
   if (!ids) return [...all.values()];
   if (ids.size === 1) {
     const row = all.get(ids.values().next().value!);
     return row ? [row] : [];
   }
   const selected: T[] = [];
+  if (ids.size * 2 < all.size) {
+    const orders = new Set<number>();
+    for (const id of ids) {
+      const row = all.get(id);
+      if (!row) continue;
+      selected.push(row);
+      if (Number.isFinite(row.sortOrder)) orders.add(row.sortOrder);
+    }
+    // Distinct keys sort identically regardless of insertion order.
+    if (orders.size === selected.length) return selected;
+    selected.length = 0;
+  }
   for (const row of all.values()) if (ids.has(row.id)) selected.push(row);
   return selected;
 }
@@ -3379,32 +3391,31 @@ export function moveSidebarItems(
   let moved = false;
   let folderChanged = false;
   const changedConversationIds: string[] = [];
-  const seen = new Set<string>();
+  const movingConversations = new Set<string>(), movingFolders = new Set<string>();
   const movableItems: SidebarItemRef[] = [];
   for (const item of items) {
-    const key = sidebarItemKey(item);
-    if (seen.has(key)) continue;
-    seen.add(key);
+    const moving = item.type === "conversation" ? movingConversations : movingFolders;
+    if (moving.has(item.id)) continue;
     if (item.type === "folder" && (item.id === safeParent || isDescendantFolder(item.id, safeParent))) continue;
     if (item.type === "conversation" && isEphemeralConversation(item.id)) continue;
     if (item.type === "conversation" && !summaries.has(item.id) && !conversations.has(item.id)) continue;
     if (item.type === "folder" && !folders.has(item.id)) continue;
+    moving.add(item.id);
     movableItems.push(item);
   }
   if (movableItems.length === 0) return false;
   const undoSnapshots = recordUndo ? sidebarItemSnapshots(movableItems) : [];
 
-  const movingKeys = new Set(movableItems.map(sidebarItemKey));
-  const destinationEntries = sidebarEntries(safeParent).filter(entry => !movingKeys.has(sidebarItemKey({ type: entry.type, id: entry.id })));
   const preservedPinned = options.preservePinned ? getItemPinned(movableItems[0]) : undefined;
   const hasHomogeneousPinnedState = preservedPinned !== undefined && movableItems.every(item => getItemPinned(item) === preservedPinned);
-  const anchorEntries = hasHomogeneousPinnedState
-    ? destinationEntries.filter(entry => entry.pinned === preservedPinned)
-    : destinationEntries;
-  const beforeEntry = before && getItemParent(before) === safeParent
-    ? anchorEntries.find(entry => entry.type === before.type && entry.id === before.id)
-    : undefined;
-  const beforeIndex = beforeEntry ? anchorEntries.findIndex(entry => entry.type === beforeEntry.type && entry.id === beforeEntry.id) : -1;
+  // Top placement needs only the lowest unpinned order. For an anchor or
+  // bottom placement, exclude the moved rows even in their own folder.
+  const anchor = before && getItemParent(before) === safeParent ? before : undefined;
+  const anchorEntries = anchor || options.placement === "bottom" ? sidebarEntries(safeParent).filter(entry =>
+    (!hasHomogeneousPinnedState || entry.pinned === preservedPinned)
+    && !(entry.type === "conversation" ? movingConversations : movingFolders).has(entry.id)) : [];
+  const beforeIndex = anchor ? anchorEntries.findIndex(entry => entry.type === anchor.type && entry.id === anchor.id) : -1;
+  const beforeEntry = anchorEntries[beforeIndex];
   const previousEntry = beforeIndex > 0 ? anchorEntries[beforeIndex - 1] : undefined;
 
   let startOrder: number;
@@ -3415,8 +3426,7 @@ export function moveSidebarItems(
       : beforeEntry.sortOrder - movableItems.length;
     step = previousEntry ? (beforeEntry.sortOrder - previousEntry.sortOrder) / (movableItems.length + 1) : 1;
   } else if (options.placement === "bottom") {
-    const placementEntries = hasHomogeneousPinnedState ? anchorEntries : destinationEntries;
-    const maxOrder = placementEntries.reduce((max, entry) => Math.max(max, entry.sortOrder), -Infinity);
+    const maxOrder = anchorEntries.reduce((max, entry) => Math.max(max, entry.sortOrder), -Infinity);
     startOrder = maxOrder === -Infinity ? 0 : maxOrder + 1;
     step = 1;
   } else {
