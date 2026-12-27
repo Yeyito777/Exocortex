@@ -12,6 +12,7 @@ import type { RenderState } from "./state";
 import { commandList, getCommandArgs, type CompletionItem } from "./commands";
 import { macroList, getMacroArgs, isBuiltInMacroName, macroEnvironmentForState } from "./macros";
 import { INLINE_COMMANDS, getInlineCommandArgs } from "./inlineeffort";
+import { slashWordFrom, wordFrom, type WordPosition } from "./commandwords";
 import { queueTargetMatcher, queueTargetCompletionItems, type QueueTargetAtMatch } from "./queuetargets";
 
 // ── Types ───────────────────────────────────────────────────────────
@@ -445,27 +446,7 @@ function rewritesQueueTarget(replacement: string): boolean {
   return /^\/queue\s/i.test(replacement);
 }
 
-export interface WordPosition {
-  word: string;
-  start: number;
-  end: number;
-}
-
-/** The first word at or after an offset. */
-export function wordFrom(text: string, from: number): WordPosition | null {
-  const words = /\S+/g;
-  words.lastIndex = from;
-  const match = words.exec(text);
-  return match && { word: match[0], start: match.index, end: match.index + match[0].length };
-}
-
-/** The first word starting with "/" at or after an offset. Every key asks, so a long prompt is not split into words. */
-export function slashWordFrom(text: string, from: number): WordPosition | null {
-  for (let at = text.indexOf("/", from); at !== -1; at = text.indexOf("/", at + 1)) {
-    if (at === 0 || /\s/.test(text[at - 1])) return wordFrom(text, at);
-  }
-  return null;
-}
+export { slashWordFrom, wordFrom, type WordPosition } from "./commandwords";
 
 export interface SlashRoot extends WordPosition {
   /** A matched /queue target is literal, including any slash words inside it. */

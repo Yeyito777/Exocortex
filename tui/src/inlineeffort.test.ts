@@ -89,6 +89,17 @@ describe("inline /effort command", () => {
 
     expect(tryCommand("/effort high\nanswer this", state)).toBeNull();
   });
+
+  test("skips ordinary paste text, paths, and URLs while finding whole command words", () => {
+    const state = stateWithEfforts();
+    const code = "From https://example.org/effort high, see /fast/on or src/queue in a/b. ".repeat(600);
+    const text = code + "OK.\n/effort\nmedium\n/fast on\nEnd";
+    expect(previewInlineCommands(text, state)).toEqual({
+      text: code + "OK.\nEnd", efforts: ["medium"], fastModes: [true],
+    });
+    expect(previewInlineCommands("  /model openai", state)).not.toHaveProperty("error");
+    expect(previewInlineCommands(code + "/model openai", state).error).toContain("Usage: /model");
+  });
 });
 
 describe("inline /fast command", () => {

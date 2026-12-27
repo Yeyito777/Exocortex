@@ -2,6 +2,7 @@ import type { FastMode } from "@exocortex/shared/messages";
 import { DAYBREAK_MODEL_ID, DAYBREAK_RETIRED_MODEL, DAYBREAK_UNAVAILABLE, isDaybreakModelId } from "@exocortex/shared/daybreak";
 import type { RenderState } from "./state";
 import type { SubmittedPrompt } from "./slashsearch";
+import { slashWordFrom, wordFrom, type WordPosition } from "./commandwords";
 import { normalizeEffortForModel, type EffortLevel, type ProviderId, type ModelId } from "./messages";
 import { getModelInfo, isStreaming, pushSystemMessage } from "./state";
 import { availableProviders, effortItems, providerAllowsCustomModels, providerModels, providerSupportsFastMode, supportedEfforts } from "./commands/shared";
@@ -62,12 +63,6 @@ interface ParsedInlineCommands {
   actions: InlineAction[];
 }
 
-interface WordPosition {
-  word: string;
-  start: number;
-  end: number;
-}
-
 export function getInlineCommandArgs(state: RenderState, commandName?: string): Record<string, CompletionItem[]> {
   const registry: Record<string, CompletionItem[]> = {};
   if (!commandName || commandName === "/model") Object.assign(registry, modelCommandArgs(state));
@@ -83,16 +78,6 @@ export function getInlineCommandArgs(state: RenderState, commandName?: string): 
 
 export function getInlineEffortArgs(state: RenderState): Record<string, CompletionItem[]> {
   return getInlineCommandArgs(state);
-}
-
-function wordsIn(text: string): WordPosition[] {
-  const words: WordPosition[] = [];
-  const wordRe = /\S+/g;
-  let match: RegExpExecArray | null;
-  while ((match = wordRe.exec(text)) !== null) {
-    words.push({ word: match[0], start: match.index, end: match.index + match[0].length });
-  }
-  return words;
 }
 
 /** Remove modifiers from right to left, joining the retained pieces once.
@@ -138,7 +123,6 @@ function parseInlineCommands(prompt: string | SubmittedPrompt, state: RenderStat
   // Only scalar selection fields are changed during preview. Never persist
   // preferences or mutate RenderState until every modifier has been validated.
   const simulated = { ...state };
-  const words = wordsIn(text);
   let matchTarget: ReturnType<typeof queueTargetMatcher> | undefined;
   const spans: Array<{ start: number; end: number }> = [];
   const actions: InlineAction[] = [];
@@ -150,14 +134,18 @@ function parseInlineCommands(prompt: string | SubmittedPrompt, state: RenderStat
     result: { text, efforts: [], fastModes: [], error }, actions: [],
   });
 
-  for (let i = 0; i < words.length; i++) {
-    const command = words[i];
-    const arg = words[i + 1];
+  // The pasted body may be large. Read words only for command arguments,
+  // starting each scan after the last consumed word or literal queue title.
+  let from = 0;
+  let command: WordPosition | null;
+  while ((command = slashWordFrom(text, from))) {
+    from = command.end;
 
     if (command.word === "/model") {
-      const modelArg = words[i + 2];
+      const arg = wordFrom(text, from);
+      const modelArg = arg && wordFrom(text, arg.end);
       // Preserve standalone /model and /model <provider> informational views.
-      if (i === 0 && words.length <= 2) continue;
+      if (!modelArg && command.start === text.search(/\S/)) continue;
       if (!arg || !modelArg || arg.word.startsWith("/") || modelArg.word.startsWith("/")) {
         return reject("Usage: /model <provider> <model>");
       }
@@ -180,21 +168,24 @@ function parseInlineCommands(prompt: string | SubmittedPrompt, state: RenderStat
       changedModel = true;
       actions.push({ type: "model", provider, model });
       spans.push({ start: command.start, end: modelArg.end });
-      i += 2;
+      from = modelArg.end;
       continue;
     }
 
-    if (command.word === "/effort" && arg && supportedEfforts(simulated).some(candidate => candidate.effort === arg.word)) {
+    if (command.word === "/effort") {
+      const arg = wordFrom(text, from);
+      if (!arg || !supportedEfforts(simulated).some(candidate => candidate.effort === arg.word)) continue;
       const effort = arg.word as EffortLevel;
       simulated.effort = effort;
       efforts.push(effort);
       actions.push({ type: "effort", effort });
       spans.push({ start: command.start, end: arg.end });
-      i++;
+      from = arg.end;
       continue;
     }
 
     if ((command.word === "/fast" && providerSupportsFastMode(simulated)) || command.word === "/ultrafast") {
+      const arg = wordFrom(text, from);
       const rawArg = arg?.word.toLowerCase();
       const hasExplicitArg = rawArg === "on" || rawArg === "off";
       const tier = command.word === "/ultrafast" ? "ultrafast" : true;
@@ -206,7 +197,7 @@ function parseInlineCommands(prompt: string | SubmittedPrompt, state: RenderStat
       fastModes.push(enabled);
       actions.push({ type: "fast", enabled, label: tier === "ultrafast" ? "Ultrafast" : "Fast" });
       spans.push({ start: command.start, end: hasExplicitArg && arg ? arg.end : command.end });
-      if (hasExplicitArg) i++;
+      if (hasExplicitArg && arg) from = arg.end;
       continue;
     }
 
@@ -216,7 +207,7 @@ function parseInlineCommands(prompt: string | SubmittedPrompt, state: RenderStat
       queue = target?.target ?? { type: "global" };
       const spanEnd = target?.end ?? command.end;
       spans.push({ start: command.start, end: spanEnd });
-      while (i + 1 < words.length && words[i + 1].start < spanEnd) i++;
+      from = spanEnd;
     }
   }
 
