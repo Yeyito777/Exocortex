@@ -144,6 +144,10 @@ describe("/chrono display", () => {
     expect(formatChronoResult({ ...result, action: "create", created: schedule }, NOW)).toBe("Scheduled 3f2a1b9c  16:00 (in 30m) · once · check the build");
     expect(formatChronoResult({ ...result, action: "cancel", schedules: [], cancelled: [{ id: schedule.id, title: schedule.title }] }, NOW))
       .toBe("Cancelled 3f2a1b9c · check the build");
+    expect(formatChronoResult({
+      ...result, action: "cancel", schedules: [], cancelled: [{ id: schedule.id, title: schedule.title }],
+      warning: "A wake already in delivery may still arrive.",
+    }, NOW)).toBe("Cancelled 3f2a1b9c · check the build\nA wake already in delivery may still arrive.");
     expect(formatChronoResult({ ...result, action: "list", schedules: [{ ...schedule, kind: "command", payload: "make  test", status: "running" }] }, NOW))
       .toBe("Chrono schedules (1):\n  3f2a1b9c  16:00 (in 30m) · once · running · !make test");
     expect(formatChronoResult({ ...result, action: "list", schedules: [] }, NOW)).toContain("No Chrono schedules");

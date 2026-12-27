@@ -6,12 +6,11 @@
 import { chronoShortId } from "@exocortex/shared/chrono";
 import type { ChronoCommand, ChronoRepeat, ChronoResultEvent, ChronoScheduleSummary } from "@exocortex/shared/protocol";
 import {
-  cancelChronoSchedule,
+  cancelOwnedChronoSchedules,
   createChronoSchedule,
   listChronoSchedules,
   queuedChronoWakeScheduleIds,
   type ChronoSchedule,
-  chronoSaved,
   savedSchedule,
 } from "./chrono-service";
 
@@ -95,13 +94,11 @@ export async function runChronoCommand(cmd: ChronoCommand): Promise<{ event?: Ch
     ]);
     const matched = matchScheduleIds(optionalString(cmd.scheduleId) ?? "", [...cancellable]);
     if (!matched.ids) return { error: matched.error };
-    const cancelled: Array<{ id: string; title: string }> = [];
-    for (const id of matched.ids) {
-      const outcome = cancelChronoSchedule(id, cmd.convId);
-      if (outcome.cancelled) cancelled.push(outcome.cancelled);
-    }
-    await chronoSaved();
-    return result({ cancelled });
+    const outcomes = await cancelOwnedChronoSchedules(matched.ids, cmd.convId);
+    const cancelled = outcomes.flatMap(outcome => outcome.cancelled ?? []);
+    const warning = outcomes.flatMap(outcome => outcome.warning ?? outcome.error ?? []).join("\n");
+    if (!cancelled.length) return { error: warning };
+    return result({ cancelled, ...(warning ? { warning } : {}) });
   }
 
   return { error: "Invalid Chrono action. Use list, create, or cancel." };

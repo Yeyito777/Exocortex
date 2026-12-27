@@ -2673,6 +2673,8 @@ export interface ChronoResultEvent {
   schedules: ChronoScheduleSummary[];
   created?: ChronoScheduleSummary;
   cancelled?: Array<{ id: string; title: string }>;
+  /** Some queued wakes could not be recalled along with their schedules. */
+  warning?: string;
 }
 
 export interface ConversationUpdatedEvent {

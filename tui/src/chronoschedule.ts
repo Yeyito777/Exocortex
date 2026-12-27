@@ -324,9 +324,10 @@ export function formatChronoResult(event: ChronoResultEvent, now = Date.now()): 
   if (event.created) return `Scheduled ${formatChronoSchedule(event.created, now)}`;
   if (event.cancelled) {
     const [only] = event.cancelled;
-    return event.cancelled.length === 1
+    const status = event.cancelled.length === 1
       ? `Cancelled ${chronoShortId(only.id)} · ${only.title}`
       : `Cancelled ${event.cancelled.length} Chrono schedules.`;
+    return event.warning ? `${status}\n${event.warning}` : status;
   }
   return formatChronoList(event.schedules, now);
 }

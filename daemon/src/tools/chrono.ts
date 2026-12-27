@@ -2,7 +2,7 @@ import { runsOwnAgentLoop } from "@exocortex/shared/messages";
 import type { Tool, ToolResult } from "./types";
 import {
   adoptChronoSchedule,
-  cancelChronoSchedule,
+  cancelOwnedChronoSchedules,
   chronoCallDetails,
   chronoCallTaskId,
   createChronoSchedule,
@@ -500,17 +500,16 @@ async function execute(input: Record<string, unknown>, context: Parameters<Tool[
     if (ids.length > MAX_CANCEL_SCHEDULE_IDS) {
       return { output: `cancel accepts at most ${MAX_CANCEL_SCHEDULE_IDS} schedule ids per call; got ${ids.length}. Nothing was cancelled.`, isError: true };
     }
-    const results = ids.map(id => cancelChronoSchedule(id, convId));
-    await chronoSaved();
+    const results = await cancelOwnedChronoSchedules(ids, convId);
     if (ids.length === 1) {
       const [result] = results;
       return result.cancelled
-        ? { output: `Cancelled Chrono schedule: ${result.cancelled.id} (${result.cancelled.title})`, isError: false }
+        ? { output: `Cancelled Chrono schedule: ${result.cancelled.id} (${result.cancelled.title})${result.warning ? `\n${result.warning}` : ""}`, isError: false }
         : { output: result.error ?? "Chrono schedule not found.", isError: true };
     }
     const cancelled = results.filter(result => result.cancelled).length;
     const lines = results.map((result, index) => result.cancelled
-      ? `cancelled: ${result.cancelled.id} (${result.cancelled.title})`
+      ? `cancelled: ${result.cancelled.id} (${result.cancelled.title})${result.warning ? `\n${result.warning}` : ""}`
       : `error: ${result.error ?? `Chrono schedule not found: ${ids[index]}`}`);
     return {
       output: `Cancelled ${cancelled} of ${ids.length} Chrono schedules:\n${lines.join("\n")}`,

@@ -1209,7 +1209,57 @@ export function queuedChronoWakeScheduleIds(conversationId: string): string[] {
     && entry.automation.sourceId ? [entry.automation.sourceId] : []);
 }
 
-export function cancelChronoSchedule(id: string, ownerConversationId?: string): { cancelled?: { id: string; title: string }; error?: string } {
+/** A claimed prompt may already be at the provider, even while it still appears in the queue. */
+async function withdrawQueuedWake(queueId: string, conversationId: string, scheduleId: string): Promise<boolean> {
+  if (convStore.storingTakenMessage(queueId)) return false;
+  let stored: Promise<void> | false | undefined;
+  const changed = await convStore.tryChangeQueuedInput(queueId, () => {
+    const entry = convStore.getQueuedMessageById(queueId);
+    if (entry?.convId !== conversationId || entry.automation?.sourceId !== scheduleId
+        || (entry.automation.kind !== "chrono_wake" && entry.automation.kind !== "chrono_hard_wake")) return false;
+    stored = convStore.pullBackQueuedMessage(queueId, () => undefined);
+    return !!stored;
+  });
+  await stored;
+  return changed;
+}
+
+type ChronoCancellation = { cancelled?: { id: string; title: string }; error?: string; warning?: string };
+
+/** Stop future occurrences immediately, then confirm the schedule and each queued withdrawal independently. */
+export async function cancelOwnedChronoSchedules(ids: string[], owner: string): Promise<ChronoCancellation[]> {
+  const attempts = ids.map(id => {
+    const scheduled = schedules.get(id)?.ownerConversationId === owner;
+    const withdrawals: Promise<boolean>[] = [];
+    const result = cancelSchedule(id, owner, entries => {
+      for (const entry of entries) withdrawals.push(withdrawQueuedWake(entry.id, entry.convId, id));
+    });
+    return { id, scheduled, result, stored: Promise.allSettled(withdrawals) };
+  });
+  const saveError = await chronoSaved().then(() => null, error => String(error));
+  return Promise.all(attempts.map(async ({ id, scheduled, result, stored }) => {
+    const receipts = await stored;
+    if (!result.cancelled) return result;
+    if (saveError) return { error: `Could not confirm cancellation of ${id} on disk. It may run after restart. ${saveError}` };
+    const failure = receipts.find(receipt => receipt.status === "rejected");
+    const warning = failure
+      ? `A queued wake for ${id} may still arrive because its removal failed. ${String(failure.reason)}`
+      : receipts.some(receipt => receipt.status === "fulfilled" && !receipt.value)
+        ? `A wake for ${id} could not be recalled and may still arrive.` : undefined;
+    if (!warning) return result;
+    return scheduled ? { ...result, warning } : { error: warning };
+  }));
+}
+
+export function cancelChronoSchedule(id: string, ownerConversationId?: string): ChronoCancellation {
+  return cancelSchedule(id, ownerConversationId, entries => convStore.removeQueuedMessagesById(entries.map(entry => entry.id)));
+}
+
+function cancelSchedule(
+  id: string,
+  ownerConversationId: string | undefined,
+  withdraw: (entries: { id: string; convId: string }[]) => void,
+): ChronoCancellation {
   const foundSchedule = schedules.get(id);
   const schedule = foundSchedule && (!ownerConversationId || foundSchedule.ownerConversationId === ownerConversationId)
     ? foundSchedule
@@ -1223,7 +1273,7 @@ export function cancelChronoSchedule(id: string, ownerConversationId?: string): 
     && entry.automation.sourceId === id
     && (!ownerConversationId || schedule || occurrences.length > 0 || entry.convId === ownerConversationId));
   if (!schedule && occurrences.length === 0 && queuedWakes.length === 0) return { error: `Chrono schedule not found: ${id}` };
-  if (queuedWakes.length > 0) convStore.removeQueuedMessagesById(queuedWakes.map(entry => entry.id));
+  if (queuedWakes.length > 0) withdraw(queuedWakes);
   if (!schedule && occurrences.length === 0) {
     return { cancelled: { id, title: defaultChronoTitle({ message: queuedWakes[0]!.text.replace(/^\[chrono [^\n]*\n/, "") }) } };
   }

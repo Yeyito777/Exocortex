@@ -1,9 +1,12 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { mkdirSync, rmSync } from "node:fs";
 import type { ChronoCommand } from "@exocortex/shared/protocol";
 import { create, getQueuedMessages, remove } from "./conversations";
-import { clearAllQueuedMessages } from "./message-queue";
+import { clearAllQueuedMessages, holdQueuedInputs, observeQueuedMessages, pushQueuedMessage } from "./message-queue";
+import * as persistence from "./persistence";
+import { chrono } from "./tools/chrono";
 import { runChronoCommand } from "./chrono-commands";
-import { chronoInternalsForTest, createChronoSchedule, listChronoSchedules, startChronoService } from "./chrono-service";
+import { chronoInternalsForTest, chronoSaved, createChronoSchedule, listChronoSchedules, startChronoService } from "./chrono-service";
 import { resetConversationActivityForTest } from "./conversation-activity";
 
 const ids: string[] = [];
@@ -110,6 +113,131 @@ describe("/chrono daemon command", () => {
     expect(getQueuedMessages(convId)).toEqual([]);
     expect(getQueuedMessages(other)).toHaveLength(1);
   });
+
+  for (const surface of ["command", "tool"] as const) {
+    const cancel = async (convId: string, scheduleId: string) => {
+      if (surface === "tool") {
+        const result = await chrono.execute({ action: "cancel", schedule_id: scheduleId }, { conversationId: convId });
+        return { ok: !result.isError, message: result.output };
+      }
+      const result = await run(convId, { action: "cancel", scheduleId });
+      return {
+        ok: result.event?.cancelled?.some(item => item.id === scheduleId) === true,
+        message: result.error ?? result.event?.warning ?? "",
+      };
+    };
+    const enqueue = (convId: string, scheduleId: string) => pushQueuedMessage(
+      convId, "fired", "next-turn", undefined, null, undefined, `${scheduleId}:due`, Date.now(),
+      { kind: "chrono_wake", sourceId: scheduleId },
+    );
+
+    test.each(["stored", "refused"] as const)(`${surface} cancellation waits for its own queued wake removal (%s)`, async mode => {
+      const owner = makeConversation("late-refusal"), peer = makeConversation("peer");
+      const scheduleId = "chrono:synthetic";
+      const entry = await enqueue(owner, scheduleId);
+      const blocked = Promise.withResolvers<void>();
+      const write = spyOn(persistence, "saveQueuedMessages").mockReturnValueOnce(blocked.promise);
+      let settled = false;
+      try {
+        const pending = cancel(owner, scheduleId).finally(() => { settled = true; });
+        await enqueue(peer, "chrono:peer");
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(write).toHaveBeenCalledTimes(2);
+        expect(settled).toBe(false);
+        if (mode === "stored") blocked.resolve();
+        else blocked.reject(new Error("queue save refused"));
+        const result = await pending;
+        expect(result.ok).toBe(mode === "stored");
+        if (mode === "refused") expect(result.message).toContain("queue save refused");
+        expect(getQueuedMessages(owner).map(item => item.id)).toEqual(mode === "stored" ? [] : [entry.id]);
+        expect(getQueuedMessages(peer).map(item => item.id)).toEqual(["chrono:peer:due"]);
+        expect(persistence.loadQueuedMessages().map(item => item.id)).toEqual(mode === "stored"
+          ? ["chrono:peer:due"] : [entry.id, "chrono:peer:due"]);
+      } finally {
+        write.mockRestore();
+        blocked.resolve();
+      }
+    });
+
+    test(`${surface} refuses to confirm a schedule cancellation it could not save`, async () => {
+      const owner = makeConversation("refused-schedule");
+      const schedule = createChronoSchedule({ ownerConversationId: owner, afterSeconds: 600, message: "later" }).schedule!;
+      await chronoSaved();
+      const file = chronoInternalsForTest.statePath();
+      rmSync(file);
+      mkdirSync(file);
+      try {
+        const result = await cancel(owner, schedule.id);
+        expect(result.ok).toBe(false);
+        expect(result.message).toContain("may run after restart");
+      } finally {
+        rmSync(file, { recursive: true, force: true });
+      }
+    });
+
+    test(`${surface} leaves an independent wake and its save alone`, async () => {
+      const owner = makeConversation("unblocked"), peer = makeConversation("busy");
+      const schedule = createChronoSchedule({ ownerConversationId: owner, afterSeconds: 600, message: "later" }).schedule!;
+      const blocked = Promise.withResolvers<void>();
+      const write = spyOn(persistence, "saveQueuedMessages").mockReturnValueOnce(blocked.promise);
+      const pending = enqueue(peer, "chrono:foreign");
+      try {
+        expect((await cancel(owner, schedule.id)).ok).toBe(true);
+        expect(write).toHaveBeenCalledTimes(1);
+      } finally {
+        blocked.resolve();
+        write.mockRestore();
+        await pending;
+      }
+    });
+
+    test(`${surface} batch counts only the cancellations it can confirm`, async () => {
+      const owner = makeConversation("mixed");
+      const pending = await enqueue(owner, "chrono:offered");
+      const removed = await enqueue(owner, "chrono:retractable");
+      const unsubscribe = observeQueuedMessages(() => {}, owner, { has: id => id === pending.id });
+      try {
+        if (surface === "command") {
+          const outcome = await run(owner, { action: "cancel", scheduleId: "all" });
+          expect(outcome.event?.cancelled?.map(item => item.id)).toEqual([removed.automation!.sourceId!]);
+          expect(outcome.event?.warning).toContain("may still arrive");
+        } else {
+          const result = await chrono.execute({
+            action: "cancel", schedule_ids: ["chrono:offered", "chrono:retractable"],
+          }, { conversationId: owner });
+          expect(result.output).toContain("Cancelled 1 of 2");
+          expect(result.output).toContain("may still arrive");
+        }
+        expect(getQueuedMessages(owner).map(item => item.id)).toEqual([pending.id]);
+      } finally {
+        unsubscribe();
+      }
+    });
+
+    test.each(["offered", "taken", "recurring", "retracted"] as const)(
+      `${surface} cancellation distinguishes a queued wake already in delivery (%s)`, async mode => {
+        const owner = makeConversation("in-delivery");
+        const scheduleId = mode === "recurring" ? createChronoSchedule({
+          ownerConversationId: owner, afterSeconds: 600, message: "future", repeat: { unit: "hour" },
+        }).schedule!.id : "chrono:synthetic";
+        const entry = await enqueue(owner, scheduleId);
+        const unsubscribe = observeQueuedMessages(() => {}, owner, {
+          has: id => id === entry.id && mode !== "taken",
+          ...(mode === "retracted" ? { withdraw: async (_id: string, change: () => boolean) => change() } : {}),
+        });
+        using receipt = mode === "taken" ? holdQueuedInputs([entry]) : null;
+        try {
+          const result = await cancel(owner, scheduleId);
+          expect(result.ok).toBe(mode === "recurring" || mode === "retracted");
+          expect(listChronoSchedules(owner)).toEqual([]);
+          if (mode !== "retracted") expect(result.message).toContain("may still arrive");
+          expect(getQueuedMessages(owner).map(item => item.id)).toEqual(mode === "retracted" ? [] : [entry.id]);
+        } finally {
+          unsubscribe();
+        }
+      },
+    );
+  }
 
   test("asks for more of an ambiguous id", async () => {
     const convId = makeConversation("ambiguous");
