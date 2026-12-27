@@ -276,6 +276,11 @@ interface RawWrapResult {
  */
 function wrapParagraphRaw(paragraph: string, width: number, bgRestore?: string): RawWrapResult {
   if (paragraph === "") return { lines: [""], join: [""] };
+  // If even the markers fit, later formatting can only make an ASCII
+  // line shorter. Leave whitespace normalization to the word loop.
+  if (paragraph.length <= width && !/[^\x20-\x7e]|^ |  | $/.test(paragraph)) {
+    return { lines: [paragraph], join: [""] };
+  }
 
   // In markdown mode, measure visible width excluding markers.
   // In plain mode, measure raw terminal width.

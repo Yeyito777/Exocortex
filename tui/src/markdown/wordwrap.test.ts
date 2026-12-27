@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import * as formatting from "./formatting";
 import { markdownWordWrap } from "./wordwrap";
 import { renderDisplayMath } from "./math";
 import { termWidth, visibleLength } from "../textwidth";
@@ -8,6 +9,20 @@ function stripAnsi(s: string): string {
 }
 
 describe("markdown inline formatting across wraps", () => {
+  test("short ASCII list items skip measuring individual words before formatting", () => {
+    const lines = Array.from({ length: 80 }, (_, i) => "- check **response " + i + "** now");
+    const measure = spyOn(formatting, "stripMarkdown");
+    try {
+      const wrapped = markdownWordWrap(lines.join("\n"), 32, "\x1b[0m");
+      expect(wrapped.lines.map(stripAnsi)).toEqual(lines.map(line => line.replaceAll("**", "")));
+      expect(measure).not.toHaveBeenCalled();
+    } finally {
+      measure.mockRestore();
+    }
+    expect(markdownWordWrap("a  b\tc", 20).lines).toEqual(["a b c"]);
+    expect(markdownWordWrap("中文 中文", 6).lines).toEqual(["中文", "中文"]);
+  });
+
   test("keeps bold formatting when a span crosses a soft wrap", () => {
     const result = markdownWordWrap("**this should be bold**", 16, "\x1b[0m");
 
