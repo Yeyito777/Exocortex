@@ -355,7 +355,7 @@ export function handleConversationLoaded(
   // two legacy snapshots). The viewport fetches missing results on demand.
   const preservedToolOutputs = sameConversation && !event.toolOutputsIncluded && state.loadedHistoryRev === event.historyRev
     ? collectDisplayedToolResultOutputs(state)
-    : new Map();
+    : [];
 
   // A reconnect can cross a turn boundary. Do not merge an old partial
   // response into the next turn or show it again below its final answer.
@@ -507,7 +507,7 @@ export function handleConversationLoaded(
   restoreUnconfirmedSends(state, event.convId, Date.now(), daemon);
   restoreFailedSends(state, event.convId);
 
-  const preservedToolOutputResult = preservedToolOutputs.size > 0
+  const preservedToolOutputResult = preservedToolOutputs.length > 0
     ? applyPreservedToolResultOutputs(state, preservedToolOutputs)
     : { patchedOutputs: 0, patchedToolNames: 0 };
   if (preservedToolOutputResult.patchedOutputs > 0) {

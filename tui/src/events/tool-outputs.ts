@@ -10,20 +10,16 @@
  * return without its body, so only empty or failed lookups need a retry guard.
  */
 import { getViewStart, preserveViewportAcrossHistoryMutation } from "../chatscroll";
-import type { Block } from "../messages";
+import { matchToolOutputs, type Block, type ToolResultBlock } from "../messages";
 import type { Event, ToolOutputInfo } from "../protocol";
 import type { RenderState } from "../state";
+import { forEachToolResult } from "./disk-sync";
 import { trimHistoryAboveView } from "./history-trim";
 import type { DaemonActions } from "./types";
 
-type ToolResultBlock = Extract<Block, { type: "tool_result" }>;
-
-function forEachToolResult(state: RenderState, visit: (block: ToolResultBlock) => void): void {
-  for (const message of state.messages) {
-    if (message.role !== "assistant") continue;
-    for (const block of message.blocks) if (block.type === "tool_result") visit(block);
-  }
-  for (const block of state.pendingAI?.blocks ?? []) if (block.type === "tool_result") visit(block);
+// One genuinely empty result must not block a later call with the same ID.
+function requestKey(block: ToolResultBlock): string {
+  return block.outputRef === undefined ? `id:${block.toolCallId}` : `ref:${block.outputRef}`;
 }
 
 /**
@@ -48,7 +44,7 @@ export function omittedToolOutputIdsNearViewport(state: RenderState, { retry = f
   const omitted = new Set<string>();
   forEachToolResult(state, (block) => {
     if (block.output !== "" || !nearby.has(block.toolCallId)) return;
-    if (retry || !state.requestedToolOutputIds.has(block.toolCallId)) omitted.add(block.toolCallId);
+    if (retry || !state.requestedToolOutputIds.has(requestKey(block))) omitted.add(block.toolCallId);
   });
   return [...omitted];
 }
@@ -56,7 +52,10 @@ export function omittedToolOutputIdsNearViewport(state: RenderState, { retry = f
 /** Issue one fetch. Only the newest request clears the in-flight gate. */
 export function requestToolOutputs(state: RenderState, daemon: Pick<DaemonActions, "loadToolOutputs">, toolCallIds: string[]): void {
   if (!state.convId || toolCallIds.length === 0) return;
-  for (const id of toolCallIds) state.requestedToolOutputIds.add(id);
+  const requested = new Set(toolCallIds);
+  forEachToolResult(state, block => {
+    if (block.output === "" && requested.has(block.toolCallId)) state.requestedToolOutputIds.add(requestKey(block));
+  });
   if (state.toolOutputsRequestId) state.supersededToolOutputRequests.add(state.toolOutputsRequestId);
   state.toolOutputsLoading = true;
   state.toolOutputsRequestId = daemon.loadToolOutputs(state.convId, toolCallIds) ?? null;
@@ -69,13 +68,22 @@ export function requestVisibleToolOutputs(state: RenderState, daemon: Pick<Daemo
 }
 
 export function applyToolOutputs(state: RenderState, outputs: ToolOutputInfo[]): void {
-  const byId = new Map(outputs.map((item) => [item.toolCallId, item.output]));
-  // A nonempty body suppresses further requests by itself. If a folded
-  // refresh drops the block, the newly expanded copy needs its own lookup.
-  for (const [id, output] of byId) if (output) state.requestedToolOutputIds.delete(id);
-  forEachToolResult(state, (block) => {
-    const next = byId.get(block.toolCallId);
-    if (next !== undefined) block.output = next;
+  const requested = new Set(outputs.map(body => body.toolCallId));
+  const results: ToolResultBlock[] = [];
+  const legacy = outputs.some(body => body.outputRef === undefined);
+  forEachToolResult(state, (block, live) => {
+    if (!requested.has(block.toolCallId)) return;
+    // A position-aware server marks compact live blocks too. An unmarked
+    // streaming result has its actual body, which can legitimately be empty.
+    if (live && block.outputRef === undefined && (!legacy || block.output)) return;
+    results.push(block);
+  });
+  matchToolOutputs(results, outputs, (block, body) => {
+    // A streamed result that arrived during the fetch is already authoritative.
+    if (block.output || !body.output) return;
+    block.output = body.output;
+    // After folding or paging it out, the compact copy needs another lookup.
+    state.requestedToolOutputIds.delete(requestKey(block));
   });
 }
 

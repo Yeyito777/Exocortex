@@ -1,52 +1,9 @@
 import { log } from "../log";
-import type { Block } from "../messages";
+import { matchToolOutputs, type Block, type ToolResultBlock } from "../messages";
 import type { RenderState } from "../state";
 import { blockCanCover, blockStats } from "./streaming-snapshot";
 
 type DiskSyncSource = "conversation_loaded" | "history_updated";
-
-interface PreservedToolResultOutput {
-  toolCallId: string;
-  toolName: string;
-  output: string;
-  isError: boolean;
-}
-
-interface ToolOutputPreserveResult {
-  patchedOutputs: number;
-  patchedToolNames: number;
-}
-
-function collectToolOutputsFromBlocks(blocks: Block[], out: Map<string, PreservedToolResultOutput>): void {
-  for (const block of blocks) {
-    if (block.type !== "tool_result") continue;
-    out.set(block.toolCallId, {
-      toolCallId: block.toolCallId,
-      toolName: block.toolName,
-      output: block.output,
-      isError: block.isError,
-    });
-  }
-}
-
-function applyToolOutputsToBlocks(blocks: Block[], preserved: Map<string, PreservedToolResultOutput>): ToolOutputPreserveResult {
-  let patchedOutputs = 0;
-  let patchedToolNames = 0;
-  for (const block of blocks) {
-    if (block.type !== "tool_result") continue;
-    const local = preserved.get(block.toolCallId);
-    if (!local || local.isError !== block.isError) continue;
-    if (local.output && (!block.output || local.output.length > block.output.length)) {
-      block.output = local.output;
-      patchedOutputs += 1;
-    }
-    if (!block.toolName && local.toolName) {
-      block.toolName = local.toolName;
-      patchedToolNames += 1;
-    }
-  }
-  return { patchedOutputs, patchedToolNames };
-}
 
 function cloneBlock(block: Block): Block {
   return structuredClone(block);
@@ -115,32 +72,35 @@ export function capturePendingBlocks(state: RenderState): PendingSnapshot | null
   };
 }
 
-export function collectDisplayedToolResultOutputs(state: RenderState): Map<string, PreservedToolResultOutput> {
-  const preserved = new Map<string, PreservedToolResultOutput>();
-  for (const msg of state.messages) {
-    if (msg.role === "assistant") collectToolOutputsFromBlocks(msg.blocks, preserved);
+export function forEachToolResult(state: RenderState, visit: (block: ToolResultBlock, live: boolean) => void): void {
+  for (const message of state.messages) {
+    if (message.role !== "assistant") continue;
+    for (const block of message.blocks) if (block.type === "tool_result") visit(block, false);
   }
-  if (state.pendingAI) collectToolOutputsFromBlocks(state.pendingAI.blocks, preserved);
-  return preserved;
+  for (const block of state.pendingAI?.blocks ?? []) if (block.type === "tool_result") visit(block, true);
 }
 
-export function applyPreservedToolResultOutputs(
-  state: RenderState,
-  preserved: Map<string, PreservedToolResultOutput>,
-): ToolOutputPreserveResult {
+export function collectDisplayedToolResultOutputs(state: RenderState): ToolResultBlock[] {
+  const results: ToolResultBlock[] = [];
+  forEachToolResult(state, block => results.push(block));
+  return results;
+}
+
+export function applyPreservedToolResultOutputs(state: RenderState, preserved: ToolResultBlock[]) {
   let patchedOutputs = 0;
   let patchedToolNames = 0;
-  for (const msg of state.messages) {
-    if (msg.role !== "assistant") continue;
-    const result = applyToolOutputsToBlocks(msg.blocks, preserved);
-    patchedOutputs += result.patchedOutputs;
-    patchedToolNames += result.patchedToolNames;
-  }
-  if (state.pendingAI) {
-    const result = applyToolOutputsToBlocks(state.pendingAI.blocks, preserved);
-    patchedOutputs += result.patchedOutputs;
-    patchedToolNames += result.patchedToolNames;
-  }
+  matchToolOutputs(collectDisplayedToolResultOutputs(state), preserved, (block, local) => {
+    // A live call can have the same ID as a stored result outside the window.
+    if (local.isError !== block.isError || local.outputRef !== block.outputRef) return;
+    if (local.output && !block.output) {
+      block.output = local.output;
+      patchedOutputs++;
+    }
+    if (!block.toolName && local.toolName) {
+      block.toolName = local.toolName;
+      patchedToolNames++;
+    }
+  });
   return { patchedOutputs, patchedToolNames };
 }
 

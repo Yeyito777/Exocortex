@@ -467,7 +467,7 @@ export function handleEvent(
       // results): outputs held here may no longer be what the daemon has, so
       // nothing is carried over and the viewport loader fetches them afresh.
       const preservedToolOutputs = event.toolOutputsIncluded || event.resetHistoryWindow
-        ? new Map()
+        ? []
         : collectDisplayedToolResultOutputs(state);
       if (event.resetHistoryWindow) {
         clearToolOutputRequests(state);
@@ -586,7 +586,7 @@ export function handleEvent(
         // is remapped against the final layout. A result absent locally (notably
         // a deferred Chrono sleep interrupted by a user message) is fetched by
         // the viewport loader instead.
-        if (preservedToolOutputs.size > 0) {
+        if (preservedToolOutputs.length > 0) {
           applyPreservedToolResultOutputs(state, preservedToolOutputs);
         }
       });

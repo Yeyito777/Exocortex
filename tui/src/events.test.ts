@@ -1,12 +1,12 @@
 import { openEditMessageModal, confirmEditMessage } from "./editmessage";
-import { describe, expect, setSystemTime, test } from "bun:test";
+import { describe, expect, mock, setSystemTime, test } from "bun:test";
 import { imageIdForBytes } from "@exocortex/shared/image-sniff";
 import { browserOpenCommand, handleEvent, type DaemonActions } from "./events";
 import { CONTEXT_COMPACTION_FINISHED_KIND, CONTEXT_COMPACTION_FINISHED_TEXT, createPendingAI, type ConversationSummary, type FolderSummary } from "./messages";
 import { createInitialState, isStreaming, canInterrupt, LOCAL_STOP_HOLD_MS, markStoppedLocally, noteConversationOpenRequest, settleConversationRead, resetDraftConversationState, type RenderState } from "./state";
 import { buildMessageLines } from "./conversation";
 import { getViewStartFor } from "./chatscroll";
-import { requestToolOutputs, requestVisibleToolOutputs } from "./events/tool-outputs";
+import { applyToolOutputs, requestToolOutputs, requestVisibleToolOutputs } from "./events/tool-outputs";
 import { requestElidedBlocksIfNeeded } from "./events/elided-blocks";
 import { subtractLoadedAssistantPrefix } from "./events/streaming-snapshot";
 import { prepareConversationOpen } from "./conversationscroll";
@@ -1734,6 +1734,79 @@ describe("disk sync of the shown conversation", () => {
         { type: "tool_result", toolCallId: "call-1", toolName: "bash", output: "full output", isError: false },
       ],
     });
+  });
+
+  test.each(["all", "middle", "legacy"])("reused provider call IDs keep each output in its own turn (%s)", view => {
+    const state = createInitialState();
+    state.convId = "chat";
+    const blocks = (n: number, output = "") => [
+      { type: "tool_call" as const, toolCallId: "call_0", toolName: "bash", input: {}, summary: "run" },
+      { type: "tool_result" as const, toolCallId: "call_0", toolName: "bash", isError: false, output,
+        ...(view === "legacy" ? {} : { outputRef: String(n) }) },
+    ];
+    const outputs = ["older", "middle", "latest"].map((output, n) =>
+      ({ toolCallId: "call_0", output, ...(view === "legacy" ? {} : { outputRef: String(n) }) }));
+    const indexes = view === "middle" ? [1] : [0, 1, 2];
+    const rows = () => indexes.map(n => ({ type: "ai" as const, blocks: blocks(n), metadata: null }));
+    const load = () => handleEvent({
+      type: "conversation_loaded", convId: "chat", provider: "openai", model: "gpt-5.5", effort: "high", fastMode: false,
+      entries: rows(), toolOutputsIncluded: false, contextTokens: null,
+    }, state, daemon);
+    const bodies = () => assistantBlocks(state).flatMap(b => b.type === "tool_result" ? [b.output] : []);
+    load();
+    applyToolOutputs(state, outputs);
+    expect(bodies()).toEqual(indexes.map(i => outputs[i].output));
+    load();
+    expect(bodies()).toEqual(indexes.map(i => outputs[i].output));
+  });
+
+  test("a late body lookup for an earlier call never replaces a live tool result with that ID", () => {
+    const state = createInitialState();
+    state.pendingAI = createPendingAI(123, "gpt-5.5");
+    const result = (output: string) => ({ type: "tool_result" as const, toolCallId: "call_0", toolName: "bash", isError: false, output });
+    state.pendingAI.blocks = [result("live")];
+    state.messages = [{ role: "assistant", blocks: [result("")], metadata: null }];
+    applyToolOutputs(state, [{ toolCallId: "call_0", output: "older" }]);
+    expect(assistantBlocks(state)).toEqual([result("older")]);
+    expect(state.pendingAI.blocks).toEqual([result("live")]);
+  });
+
+  test("a stored reply cannot fill a genuinely empty live result after the old page is hidden", () => {
+    const state = createInitialState();
+    state.pendingAI = createPendingAI(123, "gpt-5.5");
+    state.pendingAI.blocks = [{ type: "tool_result", toolCallId: "call_0", toolName: "bash", isError: false, output: "" }];
+    applyToolOutputs(state, [{ toolCallId: "call_0", outputRef: "2", output: "earlier" }]);
+    expect(state.pendingAI.blocks[0]).toMatchObject({ output: "" });
+  });
+
+  test("a partial legacy page cannot choose between two earlier bodies with the same call ID", () => {
+    const state = createInitialState();
+    const block = { type: "tool_result" as const, toolCallId: "id", toolName: "bash", isError: false, output: "" };
+    state.messages = [{ role: "assistant", blocks: [block], metadata: null }];
+    applyToolOutputs(state, ["one", "two"].map(output => ({ toolCallId: "id", output })));
+    expect(block.output).toBe("");
+  });
+
+  test("an empty body blocks retries only for its own position", () => {
+    const state = createInitialState();
+    state.convId = "chat";
+    state.showToolOutput = true;
+    const loadToolOutputs = mock(() => "fetch");
+    const add = (outputRef: string) => state.messages.push({ role: "assistant", metadata: null, blocks: [
+      { type: "tool_call", toolCallId: "run", toolName: "bash", input: {}, summary: "run" },
+      { type: "tool_result", toolCallId: "run", outputRef, toolName: "bash", isError: false, output: "" },
+    ] });
+    add("1");
+    presentHistory(state);
+    requestVisibleToolOutputs(state, { loadToolOutputs });
+    handleEvent({ type: "tool_outputs_loaded", reqId: "fetch", convId: "chat",
+      outputs: [{ toolCallId: "run", outputRef: "1", output: "" }] }, state, daemon);
+    requestVisibleToolOutputs(state, { loadToolOutputs });
+    expect(loadToolOutputs).toHaveBeenCalledTimes(1);
+    add("7");
+    presentHistory(state);
+    requestVisibleToolOutputs(state, { loadToolOutputs });
+    expect(loadToolOutputs).toHaveBeenCalledTimes(2);
   });
 
   function outputReload() {
