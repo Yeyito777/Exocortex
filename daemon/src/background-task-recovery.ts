@@ -190,7 +190,7 @@ export class BackgroundTaskRecovery {
           // A runner outlives its shell while a job the shell left behind
           // holds the output, and records the completion itself after that.
           if (runnerAlive && (commandAlive || this.adopted.has(recordPath) || runnerVerified(record))) {
-            this.adopt(recordPath, record);
+            this.adopt(recordPath, record, commandAlive);
             continue;
           }
 
@@ -236,14 +236,16 @@ export class BackgroundTaskRecovery {
     }
   }
 
-  private adopt(recordPath: string, record: PersistedBackgroundTask): void {
+  private adopt(recordPath: string, record: PersistedBackgroundTask, commandAlive: boolean): void {
     const existing = this.adopted.get(recordPath);
     if (existing) {
       existing.record = record;
       return;
     }
 
-    const tracking = trackRecoveredBackgroundProcess(record.pid, record.ownerConversationId, record.taskId, recordPath);
+    // A surviving runner can still be stopped, but an exited shell's PID
+    // can already belong to another task. Don't take over its kill tracking.
+    const tracking = trackRecoveredBackgroundProcess(commandAlive ? record.pid : undefined, record.ownerConversationId, record.taskId, recordPath);
     const stop = (suppressCompletionNotification: boolean): boolean => {
       const current = readBackgroundTaskRecord(recordPath) ?? record;
       if (current.state !== "running" || !stopTaskProcesses(current)) return false;

@@ -417,7 +417,7 @@ describe("bash explicit backgrounding", () => {
     }
   });
 
-  function recoveredTask() {
+  function recoveredTask(shellExited = false) {
     const directory = mkdtempSync(join(tmpdir(), "exo-recovered-stop-"));
     const taskId = "bash:2147483647:adopted";
     const recordPath = backgroundTaskRecordPath(taskId, directory);
@@ -427,7 +427,7 @@ describe("bash explicit backgrounding", () => {
       outputPath: join(directory, "output"), cwd: directory,
     };
     taskState.writeBackgroundTaskRecord(recordPath, record);
-    const identity = spyOn(taskState, "processIdentityMatches").mockReturnValue(true);
+    const identity = spyOn(taskState, "processIdentityMatches").mockImplementation(pid => !shellExited || pid === record.runnerPid);
     const completions: BackgroundTaskCompletion[] = [];
     const recovery = new BackgroundTaskRecovery({
       onConversationChanged: () => {},
@@ -477,6 +477,22 @@ describe("bash explicit backgrounding", () => {
     } finally {
       current.dispose();
       old.dispose();
+    }
+  });
+
+  test.skipIf(process.platform !== "linux")("adopting a runner after its shell exited keeps the new PID owner stoppable", async () => {
+    const current = await mockTask("current");
+    const old = recoveredTask(true); // only the old runner remains, draining a descendant's output
+    try {
+      expect(current.stop(true)).toBe(true);
+      current.finish();
+      expect(current.completions).toHaveLength(0);
+      old.finish();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(old.completions).toHaveLength(1);
+    } finally {
+      old.dispose();
+      current.dispose();
     }
   });
 

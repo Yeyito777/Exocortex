@@ -72,7 +72,7 @@ export function backgroundStopPending(recordPath: string): boolean {
 
 /** Rebuild intentional-stop suppression after a replacement daemon adopts a runner. */
 export function trackRecoveredBackgroundProcess(
-  pid: number,
+  pid: number | undefined,
   conversationId: string,
   taskId: string,
   recordPath: string,
@@ -83,14 +83,14 @@ export function trackRecoveredBackgroundProcess(
     recordPath,
     suppressCompletionNotification: isBackgroundTaskNotificationSuppressed(recordPath),
   };
-  trackedBackgroundProcesses.set(pid, tracked);
+  if (pid !== undefined) trackedBackgroundProcesses.set(pid, tracked);
   return {
     suppress() {
       tracked.suppressCompletionNotification = true;
       suppressBackgroundTaskNotification(recordPath);
     },
     untrack() {
-      if (trackedBackgroundProcesses.get(pid) === tracked) trackedBackgroundProcesses.delete(pid);
+      if (pid !== undefined && trackedBackgroundProcesses.get(pid) === tracked) trackedBackgroundProcesses.delete(pid);
     },
   };
 }
