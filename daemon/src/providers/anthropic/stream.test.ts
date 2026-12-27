@@ -433,6 +433,61 @@ describe("Claude Code stream translation", () => {
     expect(updates).toEqual([]);
   });
 
+  test.each(["late echo", "interrupted", "limit"])("a distinct API answer follows its tool even without message_start (%s)", end => {
+    const rounds: ProviderRound[] = [];
+    const state = createClaudeStreamState({ ...recorder().callbacks, onProviderRound: round => rounds.push(round) }, "/work");
+    pushClaudeMessage(state, { type: "assistant", uuid: "call", session_id: SESSION, message: {
+      id: "tools", content: [{ type: "tool_use", id: "toolu_1", name: "Bash", input: { command: "echo hi" } }],
+    } });
+    pushClaudeMessage(state, { type: "assistant", uuid: "answer", message: {
+      id: "next", content: [{ type: "text", text: "Finished." }],
+    } });
+    if (end === "late echo") {
+      pushClaudeMessage(state, TOOL_TURN[6]);
+      pushClaudeMessage(state, { ...TOOL_TURN.at(-1), result: "Finished." });
+    } else if (end === "limit") {
+      expect(() => pushClaudeMessage(state, {
+        type: "result", subtype: "error_during_execution", is_error: true, result: "You've hit your session limit",
+      })).toThrow("session limit");
+    } else commitInterruptedRound(state);
+    const done = state.done ? finalizeClaudeStream(state) : undefined;
+    const messages = [...rounds.flatMap(round => round.messages), ...(done?.transcriptMessages ?? [])];
+    expect(messages).toMatchObject([
+      { role: "assistant", content: [{ type: "tool_use", id: "toolu_1" }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", is_error: end !== "late echo" }] },
+      { role: "assistant", content: [{ type: "text", text: "Finished." }] },
+    ]);
+    expect(messages.at(-1)?.providerData?.anthropic?.resumeAt).toBe(end === "late echo" ? "answer" : undefined);
+  });
+
+  test("a limit during the next API call keeps partial text after the missing tool result", () => {
+    const rounds: ProviderRound[] = [];
+    const state = createClaudeStreamState({ ...recorder().callbacks, onProviderRound: round => rounds.push(round) }, "/work");
+    for (const frame of [TOOL_TURN[4], TOOL_TURN[8], TOOL_TURN[14]]) pushClaudeMessage(state, frame);
+    expect(() => pushClaudeMessage(state, {
+      type: "result", subtype: "error_during_execution", is_error: true, result: "You've hit your session limit",
+    })).toThrow("session limit");
+    expect(rounds.flatMap(round => round.blocks.map(block => block.type))).toEqual(["tool_call", "tool_result", "text"]);
+  });
+
+  test("a repeated tool from another API message cannot close a newer pending host reply", () => {
+    const rounds: ProviderRound[] = [];
+    const state = createClaudeStreamState({ ...recorder().callbacks, onProviderRound: round => rounds.push(round) }, "/work");
+    const call = (uuid: string, id: string) => ({ type: "assistant", uuid, session_id: SESSION, message: {
+      id: "request-" + id, content: [{ type: "tool_use", id, name: "mcp__exocortex__exo", input: {} }],
+    } });
+    pushClaudeMessage(state, call("old", "toolu_1"));
+    pushClaudeMessage(state, TOOL_TURN[6]);
+    pushClaudeMessage(state, call("new", "t2"));
+    state.hostResults.set("t2", { output: "host", isError: false });
+    pushClaudeMessage(state, call("old-repeated", "toolu_1"));
+    pushClaudeMessage(state, { type: "user", uuid: "u2", message: {
+      content: [{ type: "tool_result", tool_use_id: "t2", content: "echo" }],
+    } });
+    expect(rounds[1].messages[1].content).toMatchObject([{ type: "tool_result", tool_use_id: "t2", content: "echo" }]);
+    expect(rounds[1].messages[1].providerData?.anthropic?.resumeAt).toBe("u2");
+  });
+
   test("late duplicate tool frames cannot reopen a committed call or move the final resume point backwards", () => {
     const { callbacks, events } = recorder();
     const rounds: ProviderRound[] = [];

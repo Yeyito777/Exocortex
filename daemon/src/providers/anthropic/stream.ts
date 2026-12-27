@@ -318,6 +318,16 @@ function pushMessageContent(state: ClaudeStreamState, role: ApiMessage["role"], 
   }
 }
 
+/** The next API call can be visible either in message_start or only in
+ * an assistant payload with a distinct id. Its tool echoes may still lag. */
+function noteNextCall(state: ClaudeStreamState): void {
+  commitFinishedHostRound(state);
+  if (state.openToolUses.size && !state.toolBoundary) {
+    state.toolAnswer = undefined;
+    state.toolBoundary = { inputTokens: state.inputTokens, outputTokens: state.outputTokens };
+  }
+}
+
 function handleStreamEvent(state: ClaudeStreamState, event: SdkRecord): void {
   const cb = state.callbacks;
   switch (event.type) {
@@ -336,15 +346,7 @@ function handleStreamEvent(state: ClaudeStreamState, event: SdkRecord): void {
         }
         state.streamingMessage = id ? { id } : undefined;
       }
-      if (!state.toolMessageId || state.toolMessageId !== message?.id) {
-        commitFinishedHostRound(state);
-        // A real SDK reply can still arrive after the next message_start.
-        // Save the counts now, but wait for that reply until the turn ends.
-        if (state.openToolUses.size && !state.toolBoundary) {
-          state.toolAnswer = undefined;
-          state.toolBoundary = { inputTokens: state.inputTokens, outputTokens: state.outputTokens };
-        }
-      }
+      if (!state.toolMessageId || state.toolMessageId !== id) noteNextCall(state);
       const usage = asRecord(message?.usage);
       if (usage) {
         const fresh = num(usage.input_tokens);
@@ -480,7 +482,11 @@ function handleAssistantMessage(state: ClaudeStreamState, message: SdkRecord): v
   const payload = asRecord(message.message);
   const messageId = str(payload?.id);
   if (state.openToolUses.size && Array.isArray(payload?.content) && (!messageId || messageId !== state.toolMessageId)) {
-    if (state.toolMessageId && messageId) commitFinishedHostRound(state);
+    // A relay can repeat an older call with a new envelope UUID.
+    if (state.toolMessageId && messageId && payload.content.some(raw => {
+      const block = asRecord(raw);
+      return block && (block.type !== "tool_use" || !state.toolNames.has(str(block.id) ?? ""));
+    })) noteNextCall(state);
     if (state.openToolUses.size && payload.content.length && payload.content.every(block => {
       const part = asRecord(block);
       return (part?.type === "text" && str(part.text)) || (part?.type === "thinking" && str(part.thinking));
@@ -762,9 +768,14 @@ function finishToolAnswer(state: ClaudeStreamState, result: SdkRecord): void {
  */
 export function commitInterruptedRound(state: ClaudeStreamState): void {
   if (state.openToolUses.size === 0) return;
+  const answer = state.toolBoundary ? takeToolAnswer(state) : undefined;
   for (const id of state.openToolUses) recordMissingResult(state, id);
   state.openToolUses.clear();
   commitRound(state, false);
+  if (answer) {
+    restoreToolAnswer(state, answer);
+    commitRound(state, false);
+  }
 }
 
 /**
@@ -880,6 +891,8 @@ function resultError(message: SdkRecord, state: Pick<ClaudeStreamState, "apiCred
 /** Immediate usage stops and error results must preserve the same work for a retry. */
 function failTurn(state: ClaudeStreamState, error: Error): never {
   if (isUsageLimitError(error)) {
+    // Deltas in a new API call belong after the preceding tool results.
+    if (state.toolBoundary) commitInterruptedRound(state);
     // Keep any complete assistant payload before the refusal. No resume
     // marker: replay this tail after the last committed session boundary.
     if (state.pendingThinking) {
