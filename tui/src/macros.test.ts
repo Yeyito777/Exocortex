@@ -9,6 +9,9 @@ import { createInitialState } from "./state";
 import { updateAutocomplete } from "./autocomplete";
 import { highlightPromptInput } from "./prompthighlight";
 import { theme } from "./theme";
+import { openQueuePrompt, confirmQueueMessage } from "./queue";
+import { createVoiceInputController } from "./voiceinput";
+import { createPendingAI } from "./messages";
 
 // Test tools go in a temp external-tools dir, not the checkout's.
 const previousToolsDir = process.env.EXOCORTEX_TEST_EXTERNAL_TOOLS_DIR;
@@ -217,6 +220,41 @@ describe("daemon-host macro paths", () => {
     pathStyle: "posix",
     installedToolDirs: ["remote-only-cli"],
   };
+
+  for (const environment of [remote, null]) {
+    test(`an SSH queue or late direct send uses ${environment ? "remote" : "placeholder"} macro paths`, () => {
+      const state = createInitialState();
+      state.sshRemote = { alias: "remote", connected: true };
+      state.macroEnvironment = environment;
+      state.convId = "remote-chat";
+      const text = "/worktree setup";
+      const expected = expandMacros(text, environment);
+      for (const streaming of [true, false]) {
+        state.pendingAI = streaming ? createPendingAI(42, state.model) : null;
+        openQueuePrompt(state, text);
+        expect(confirmQueueMessage(state)).toMatchObject({ action: streaming ? "queue" : "send_direct", text: expected });
+      }
+      expect(state.queuedMessages[0]?.text).toBe(expected);
+    });
+
+    test(`a submitted voice preview over SSH uses ${environment ? "remote" : "placeholder"} macro paths`, () => {
+      const state = createInitialState();
+      state.sshRemote = { alias: "remote", connected: true };
+      state.macroEnvironment = environment;
+      state.inputBuffer = "/worktree setup";
+      state.voicePromptJobs = [{ id: 1, phase: "transcribing", frameIndex: 0, insertionPos: 0, prefixText: "", suffixText: " " }];
+      let preview = "";
+      const input = createVoiceInputController(state, { transcribeAudio() {} }, () => {}, {
+        submitPendingTranscription(text) { preview = text; return null; },
+      });
+      try {
+        input.submitActiveTranscription();
+        expect(preview).toContain(expandMacros(state.inputBuffer, environment));
+      } finally {
+        input.cleanup();
+      }
+    });
+  }
 
   for (const environment of [
     remote,

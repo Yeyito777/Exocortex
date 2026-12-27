@@ -23,7 +23,7 @@ import type { ImageAttachment, MessageQuote, ProviderId } from "./messages";
 import { takeReplyTarget, waitingQuote } from "./chatreply";
 import type { RenderState, QueueTiming, QueueWaitTarget, QueuedMessage } from "./state";
 import type { QueuedCommandInvocation } from "./protocol";
-import { expandMacros } from "./macros";
+import { expandMacros, macroEnvironmentForState } from "./macros";
 import { imagesReady } from "./imagepaste";
 import { isStreaming } from "./state";
 import { conversationById } from "./sidebar/state";
@@ -341,7 +341,7 @@ export function confirmQueueMessage(state: RenderState): ConfirmResult {
   // This is a real send path, so expand macros here rather than when the modal
   // opens (so cancel can still restore the raw prompt text).
   if (!isStreaming(state) && convId) {
-    const text = expandMacros(qp.text);
+    const text = expandMacros(qp.text, macroEnvironmentForState(state));
     const images = qp.images;
     consumeQueuePrompt(state);
     const replyTo = takeReplyTarget(state);
@@ -357,7 +357,7 @@ export function confirmQueueMessage(state: RenderState): ConfirmResult {
   // Queue the message — local shadow for display. Store the expanded text so
   // the shadow matches what the daemon will later echo back as a user message.
   const images = qp.images;
-  const text = expandMacros(qp.text);
+  const text = expandMacros(qp.text, macroEnvironmentForState(state));
   const queueId = randomUUID();
   const replyQuote = takeReplyTarget(state);
   const replyTo = replyQuote?.id;

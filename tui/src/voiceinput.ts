@@ -30,7 +30,7 @@ import {
   deriveVoiceSuffixText,
   resolveVoiceInsertionPos,
 } from "./voiceposition";
-import { expandMacros } from "./macros";
+import { expandMacros, macroEnvironmentForState } from "./macros";
 
 const VOICE_RECORDING_REPEAT_INITIAL_GRACE_MS = 1000;
 const VOICE_RECORDING_REPEAT_IDLE_TIMEOUT_MS = 250;
@@ -255,7 +255,7 @@ export function createVoiceInputController(
   }
 
   function renderSubmittedPreview(buffer: string, jobs: VoicePromptState[]): string {
-    return expandMacros(renderSubmittedVoicePrompt(buffer, jobs));
+    return expandMacros(renderSubmittedVoicePrompt(buffer, jobs), macroEnvironmentForState(state));
   }
 
   function activeTranscriptionPreviewText(): string {
