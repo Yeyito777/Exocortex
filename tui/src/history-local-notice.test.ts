@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import { handleEvent, type DaemonActions } from "./events";
 import { createMessageMetadata, type AIMessage, type Block, type Message } from "./messages";
+import { restoreHistoryAboveView } from "./events/history-trim";
 import { createInitialState, pushSystemMessage } from "./state";
 
 const daemon: DaemonActions = {
@@ -59,7 +60,7 @@ describe("a partial history refresh after switching between Chat and work", () =
   const text = (text: string): Block => ({ type: "text", text });
   const result = (toolCallId: string): Block => ({ type: "tool_result", toolName: "read", toolCallId, output: "", isError: false });
   const range = (block: number, end: number): Block => ({ type: "thinking", text: "", elided: { entry: 5, block, end, tool: true } });
-  const refresh = (old: Block[], start: number, next: Block[], previousStart = 0, oldTime?: number, newTime = oldTime) => {
+  const refresh = (old: Block[], start: number, next: Block[], previousStart = 0, oldTime?: number, newTime = oldTime, trimmed = false) => {
     const state = createInitialState();
     state.convId = "c";
     const meta = (at?: number) => at === undefined ? null : createMessageMetadata(at, "m");
@@ -68,11 +69,17 @@ describe("a partial history refresh after switching between Chat and work", () =
     state.historyStartUserIndex = 3;
     state.historyHasOlder = true;
     state.messages = [{ role: "assistant", blocks: old, metadata: meta(oldTime) }];
+    if (trimmed) state.historyTrimmedAboveView = {
+      convId: "c", cutIndex: 5, cutBlockIndex: previousStart, startIndex: 5, startBlockIndex: 0,
+      startUserIndex: 3, hasOlder: true, split: true,
+      messages: [{ role: "assistant", blocks: [range(0, previousStart)], metadata: meta(oldTime) }],
+    };
     handleEvent({
       type: "history_updated", convId: "c", entries: [{ type: "ai", blocks: next, metadata: meta(newTime) }],
       historyStartIndex: 5, historyStartBlockIndex: start, historyStartUserIndex: 3, historyTotalEntries: 6,
       hasOlderHistory: true, contextTokens: 0, toolOutputsIncluded: false,
     }, state, daemon);
+    if (trimmed) restoreHistoryAboveView(state);
     expect(state.messages).toHaveLength(1);
     return { start: state.historyStartBlockIndex, blocks: (state.messages[0] as AIMessage).blocks };
   };
@@ -93,6 +100,14 @@ describe("a partial history refresh after switching between Chat and work", () =
   test("does not join a replacement answer onto the work of the previous turn", () => {
     const tail = [text("new")];
     expect(refresh([text("stale"), text("old")], 1, tail, 0, 11, 12)).toEqual({ start: 1, blocks: tail });
+  });
+
+  test("folding again at the same cursor only restores work from this reply", () => {
+    const tail = [result("current"), text("corrected")];
+    const loaded = [result("current"), text("draft")];
+    expect(refresh(loaded, 4, tail, 4, 1, 2, true)).toEqual({ start: 4, blocks: tail });
+    expect(refresh([result("previous")], 4, tail, 4, 1, 1, true)).toEqual({ start: 4, blocks: tail });
+    expect(refresh(loaded, 4, tail, 4, 1, 1, true)).toEqual({ start: 0, blocks: [range(0, 4), ...tail] });
   });
 
   for (const clock of [undefined, 42]) test(`checks overlapping tool identities with clock ${clock}`, () => {

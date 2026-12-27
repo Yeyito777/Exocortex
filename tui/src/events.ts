@@ -471,11 +471,15 @@ export function handleEvent(
       const previousHistoryHasOlder = state.historyHasOlder;
       const eventHistoryStartIndex = event.historyStartIndex ?? 0;
       const eventHistoryStartBlockIndex = event.historyStartBlockIndex ?? 0;
+      // A fold can put back an earlier split even when this refresh
+      // starts exactly at the cut. Check that overlap as well.
+      const trimmedSplit = state.historyTrimmedAboveView?.split;
       const canPreserveLoadedPrefix = !event.resetHistoryWindow
         && event.historyStartIndex !== undefined
         && (previousHistoryStartIndex < eventHistoryStartIndex
           || (previousHistoryStartIndex === eventHistoryStartIndex
-            && previousHistoryStartBlockIndex < eventHistoryStartBlockIndex));
+            && (previousHistoryStartBlockIndex < eventHistoryStartBlockIndex
+              || (trimmedSplit && previousHistoryStartBlockIndex === eventHistoryStartBlockIndex))));
       const prefixEntryCount = canPreserveLoadedPrefix
         ? eventHistoryStartIndex - previousHistoryStartIndex
         : 0;
@@ -550,6 +554,7 @@ export function handleEvent(
           state.historyStartUserIndex = previousHistoryStartUserIndex;
           state.historyHasOlder = previousHistoryHasOlder;
         } else {
+          if (trimmedSplit) state.historyTrimmedAboveView = null;
           state.historyStartIndex = eventHistoryStartIndex;
           state.historyStartBlockIndex = eventHistoryStartBlockIndex;
           state.historyStartUserIndex = event.historyStartUserIndex ?? 0;

@@ -224,7 +224,7 @@ export function retainedAssistantPrefix(
   start: number,
   cut: number,
 ): AIMessage | null {
-  if (start >= cut || loaded.metadata?.startedAt !== incoming.metadata?.startedAt) return null;
+  if (start > cut || loaded.metadata?.startedAt !== incoming.metadata?.startedAt) return null;
   const blocks: Block[] = [];
   let at = start;
   for (const block of loaded.blocks) {
