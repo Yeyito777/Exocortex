@@ -198,6 +198,8 @@ export class DaemonClient {
   private commandSequences = new WeakMap<Command, number>();
   private nextCommandSequence = 0;
   private llmCallbacks = new Map<string, { onSuccess: LlmCompleteCallback; onError?: LlmErrorCallback }>();
+  // A switch retires the old transport before its asynchronous close event.
+  private readonly switchedAway = new WeakSet<ClientTransport>();
   private imageCallbacks = new Map<string, { resolve: (event: ImageDataEvent) => void; reject: (error: Error) => void }>();
   private transcriptionCallbacks = new Map<string, { onSuccess: TranscriptionCallback; onError?: TranscriptionErrorCallback }>();
   // Upload/ack is not completion. Recover ambiguous ASR requests after an
@@ -605,18 +607,21 @@ export class DaemonClient {
     this._connected = false;
     this.connectedViewCache?.disconnected();
     this.connectedViewCache = null;
+    this.clientExecutor.cancelAll();
+    if (this.linkCheckTimer) clearTimeout(this.linkCheckTimer);
+    this.linkCheckTimer = null;
+    this.clearUpdateRequests();
+    // Preview requests die with their daemon. The preview cache retries them.
+    for (const callbacks of this.imageCallbacks.values()) callbacks.reject(new Error("image request interrupted: daemon disconnected"));
+    this.imageCallbacks.clear();
   }
 
   private handleSocketClose(socket: ClientTransport, connected: boolean): void {
     const wasCurrentSocket = this.socket === socket;
     const shutdownMode = wasCurrentSocket ? this.announcedShutdownMode : null;
     if (wasCurrentSocket) {
-      this.retireConnection();
-      this.clientExecutor.cancelAll();
-      this.clearUpdateRequests();
-      // A preview request dies with its daemon; fail it now so it is asked again after reconnecting.
-      for (const callbacks of this.imageCallbacks.values()) callbacks.reject(new Error("image request interrupted: daemon disconnected"));
-      this.imageCallbacks.clear();
+      // Requests issued on switched status already belong to the next route.
+      if (!this.switchedAway.has(socket)) this.retireConnection();
       this.socket = null;
       if (this.activeSshConnection?.transport === socket) {
         this.activeSshConnection = null;
@@ -630,8 +635,7 @@ export class DaemonClient {
   }
 
   disconnect(): void {
-    this.clientExecutor.cancelAll();
-    this.clearUpdateRequests();
+    this.retireConnection();
     this.cancelTranscriptions();
     this.intentionalDisconnect = true;
     this.abortPendingSshSwitch("TUI disconnected");
@@ -641,7 +645,6 @@ export class DaemonClient {
     this.socket?.destroy();
     this.socket = null;
     this.activeSshConnection = null;
-    this.retireConnection();
     this.buffer = "";
     this.decoder = new StringDecoder("utf8");
     this.announcedShutdownMode = null;
@@ -1037,7 +1040,9 @@ export class DaemonClient {
   private leaveEndpoint(): void {
     // Keep the socket for its close callback, but stop accepting its frames
     // and queue any new commands before announcing the switch.
+    if (this.socket) this.switchedAway.add(this.socket);
     this.retireConnection();
+    this.cancelTranscriptions();
     const dropped = this.pendingCommands.length + this.unresolvedQueueCommands.size
       + this.unresolvedStops.size + this.unresolvedUnwindCommands.size + this.unresolvedSendCommands.size + this.btwMutationReplay.size;
     this.pendingCommands = [];
@@ -1050,8 +1055,6 @@ export class DaemonClient {
   }
 
   private closeCurrentTransportForRouteSwitch(): void {
-    this.cancelTranscriptions();
-    this.clientExecutor.cancelAll();
     if (this.activeSshConnection) this.activeSshConnection.intentionalClose = true;
     try { this.socket?.end(); } catch { /* already closed */ }
     try { this.socket?.destroy(); } catch { /* already closed */ }

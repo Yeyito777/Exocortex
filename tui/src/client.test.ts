@@ -251,6 +251,66 @@ describe("DaemonClient commands", () => {
     expect(internal.imageCallbacks.size).toBe(0);
   });
 
+  test("explicit disconnect rejects queued image requests even before a socket opens", async () => {
+    const client = new DaemonClient(() => {});
+    const wire = client as any;
+    const preview = client.getImage({ imageId: "a".repeat(64), format: "png", width: 10, height: 10 });
+    client.disconnect();
+    expect(wire.pendingCommands).toEqual([]);
+    await expect(preview).rejects.toThrow("disconnected");
+  });
+
+  test("a late close cannot discard a preview or voice clip requested on switched status", async () => {
+    const request = { imageId: "a".repeat(64), format: "png" as const, width: 10, height: 10 };
+    const writes: Command[] = [];
+    const old = { write() {}, end() {}, destroy() {} };
+    let fresh!: Promise<unknown>;
+    const transcripts: string[] = [];
+    const client = new DaemonClient(event => {
+      if (event.type !== "ssh_status" || !event.switched) return;
+      fresh = client.getImage(request).catch(error => error);
+      client.transcribeAudio("clip", "audio/wav", text => transcripts.push(text));
+    });
+    const wire = client as any;
+    wire.sshAlias = "old";
+    wire.socket = old;
+    wire._connected = true;
+    const abandoned = client.getImage(request).catch(error => error);
+    const status = client.requestUpdateStatus();
+    try {
+      client.ssh("cancel");
+      wire.handleSocketClose(old, true);
+      wire.socket = { write: (line: string) => writes.push(JSON.parse(line)), end() {}, destroy() {} };
+      wire._connected = true;
+      wire.flushPendingCommands();
+      expect(writes.map(command => command.type)).toEqual(["get_image", "transcribe_audio"]);
+      expect(await status).toBe("unknown");
+      expect(await abandoned).toBeInstanceOf(Error);
+      const [preview, audio] = writes as Array<{ reqId: string }>;
+      wire.onData(JSON.stringify({ type: "image_data", reqId: preview!.reqId, ...request, base64: "AQID" }) + "\n");
+      wire.onData(JSON.stringify({ type: "transcription_result", reqId: audio!.reqId, text: "fresh" }) + "\n");
+      expect(await fresh).toMatchObject({ base64: "AQID" });
+      expect(transcripts).toEqual(["fresh"]);
+    } finally { client.disconnect(); }
+  });
+
+  test("a sleeping old link cannot suppress the replacement connection's first health check", () => {
+    const client = new DaemonClient(() => {});
+    const wire = client as any;
+    const writes: string[] = [];
+    wire.sshAlias = "remote";
+    try {
+      for (let i = 0; i < 2; i++) {
+        const socket = { write: (line: string) => writes.push(line), end() {}, destroy() {} };
+        wire.socket = socket;
+        wire._connected = true;
+        client.checkLink(60_000);
+        wire.handleSocketClose(socket, true);
+      }
+      expect(writes).toHaveLength(2);
+    } finally { client.disconnect(); }
+  });
+
   test("requests only the materialized tool-result ids", () => {
     const client = new DaemonClient(() => {}, undefined, false);
     const internal = client as any;
@@ -1136,12 +1196,14 @@ describe("DaemonClient sidebar digest", () => {
     const events: unknown[] = [];
     const client = new DaemonClient(event => events.push(event));
     const internal = client as any;
-    expect(internal.probeCapabilities("whale").sidebarDigest).toBeUndefined();
-    internal.sshAlias = "whale";
+    // Other SSH fixtures in the same process may already have saved a sidebar.
+    const alias = `digest-${crypto.randomUUID()}`;
+    expect(internal.probeCapabilities(alias).sidebarDigest).toBeUndefined();
+    internal.sshAlias = alias;
     const conversations = [{ id: "a", title: "A" }, { id: "b", title: "B" }];
     internal.onData(Buffer.from(`${JSON.stringify({ type: "conversations_list", conversations, folders: [] })}\n`));
-    expect(internal.probeCapabilities("laptop").sidebarDigest).toBeUndefined();
-    const capabilities = internal.probeCapabilities("whale");
+    expect(internal.probeCapabilities(`${alias}-other`).sidebarDigest).toBeUndefined();
+    const capabilities = internal.probeCapabilities(alias);
     expect(capabilities.capabilities).toContain("sidebar-digest-sync");
     expect(capabilities.sidebarDigest.buckets).toHaveLength(256);
     internal.onData(Buffer.from(`${JSON.stringify({ type: "conversations_list", conversations: [], sidebarBuckets: [] })}\n`));
