@@ -11,7 +11,7 @@ import { moveTo } from "../frame";
 import { theme } from "../theme";
 import { termWidth, truncateToWidth } from "../textwidth";
 import { nextGraphemeEnd } from "../graphemes";
-import { getInputLines } from "../promptline";
+import { getInputLines } from "../promptrows";
 import { sanitizePromptTextForInsertion } from "../prompttext";
 import {
   INSTRUCTION_SCOPES,

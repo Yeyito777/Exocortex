@@ -1,7 +1,8 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import * as textwidth from "./textwidth";
 import { handleFocusedKey } from "./focus";
-import { getInputLines, handlePromptKey } from "./promptline";
+import { getInputLines } from "./promptrows";
+import { handlePromptKey } from "./promptline";
 import { createInitialState } from "./state";
 
 describe("prompt curswant", () => {

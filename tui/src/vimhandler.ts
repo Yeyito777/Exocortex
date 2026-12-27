@@ -41,7 +41,7 @@ import {
   placeAtVisibleBottom,
   scrollHalfPageWithCursor, scrollFullPageWithCursor, scrollLineWithStickyCursor,
 } from "./historycursor";
-import { movePromptCursorVerticalWithCurswant } from "./promptline";
+import { movePromptCursorVerticalWithCurswant } from "./promptrows";
 import { handleMessageTextObject } from "./vim/message";
 import { activeHistorySurface, isAnyHistoryFocused } from "./historysurface";
 

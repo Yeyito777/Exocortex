@@ -187,3 +187,16 @@ test("the socket client can copy cached pages without pulling in TUI event handl
   expect(copies.daemon).toContain("src/transport.test.ts");
   expect(copies.tui).toContain("src/open.test.ts");
 });
+
+test("wrapping the chat and instructions does not load the completion menu", () => {
+  const files: Record<string, string> = {};
+  for (const file of ["chat", "chatlayout", "instructions/editor", "instructions/tools", "promptline", "promptrows", "autocomplete"]) {
+    const path = `tui/src/${file}.ts`;
+    files[path] = readFileSync(join(import.meta.dir, "../..", path), "utf8");
+  }
+  files["tui/src/rows.test.ts"] = 'import "./chatlayout"; import "./instructions/editor"; import "./instructions/tools";';
+  files["tui/src/keys.test.ts"] = 'import "./chat";';
+  const tree: Tree = { files: Object.keys(files), read: file => files[file] ?? "" };
+  expect(select([{ status: "M", path: "tui/src/promptrows.ts" }], tree).suites.tui).toEqual(["src/keys.test.ts", "src/rows.test.ts"]);
+  expect(select([{ status: "M", path: "tui/src/autocomplete.ts" }], tree).suites.tui).toEqual(["src/keys.test.ts"]);
+});

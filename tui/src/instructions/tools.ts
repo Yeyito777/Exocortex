@@ -13,7 +13,7 @@ import { homedir } from "os";
 import type { KeyEvent } from "../input";
 import type { ToolInstructionsBlock, ToolInstructionsEdit, ToolInstructionsEntry, ToolInstructionsLoadedEvent, ToolInstructionsSavedEvent } from "../protocol";
 import { sanitizePromptTextForInsertion } from "../prompttext";
-import { promptDisplayRows } from "../promptline";
+import { promptDisplayRows } from "../promptrows";
 import { resetPending } from "../vim/types";
 import type { UndoState } from "../undo";
 import type { InstructionsEditorState } from "./state";

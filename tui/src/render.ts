@@ -32,7 +32,7 @@ import { hasDeferredHistoryRenderWork, layoutHistory } from "./historylayout";
 import { getSidebarSearchBarViewport } from "./sidebarsearch";
 import { dayDivider, type BuildMessageLinesResult, type MessageBound, type RenderLineAnchor, type RenderLineSegment } from "./conversation";
 import { computeBottomLayout } from "./chatlayout";
-import { PROMPT_PREFIX_WIDTH } from "./promptline";
+import { PROMPT_PREFIX_WIDTH } from "./promptrows";
 import { show_cursor, hide_cursor, cursor_block, cursor_underline, cursor_bar, applyLineBg } from "./terminal";
 import { hexToAnsi, theme } from "./theme";
 import { clampCursor, stripAnsi, contentBounds, logicalLineRange } from "./historycursor";

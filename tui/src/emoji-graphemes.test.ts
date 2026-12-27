@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 
 import { renderLineWithCursor, renderLineWithSelection } from "./cursorrender";
-import { handlePromptKey, getInputLines } from "./promptline";
+import { getInputLines } from "./promptrows";
+import { handlePromptKey } from "./promptline";
 import { createInitialState } from "./state";
 import { parseInput } from "./input";
 

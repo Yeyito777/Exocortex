@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { handleFocusedKey } from "./focus";
-import { getInputLines } from "./promptline";
+import { getInputLines } from "./promptrows";
 import { createInitialState, type RenderState } from "./state";
 import { processKey } from "./vim/engine";
 

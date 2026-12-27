@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { handleFocusedKey } from "./focus";
 import type { KeyEvent } from "./input";
-import { getInputLines, promptInputWidth } from "./promptline";
+import { getInputLines, promptInputWidth } from "./promptrows";
 import { createInitialState, type RenderState } from "./state";
 import { isLinewiseClipboardText, pasteFromClipboard, setTextClipboardSystemForTest } from "./vim/clipboard";
 import type { VimMode } from "./vim";

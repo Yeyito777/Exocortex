@@ -7,7 +7,7 @@
 
 import { projectPrompt } from "./chatrefs";
 import { getBtwPanelPreferredHeight } from "./btw/panel";
-import { getInputLines, PROMPT_PREFIX_WIDTH, type InputLinesResult } from "./promptline";
+import { getInputLines, PROMPT_PREFIX_WIDTH, type InputLinesResult } from "./promptrows";
 import { renderStatusLine, type StatusLineResult } from "./statusline";
 import type { RenderState } from "./state";
 import { getRenderedVoicePrompt } from "./voice";

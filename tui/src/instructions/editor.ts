@@ -12,7 +12,7 @@ import { isLinewiseClipboardText } from "../vim/clipboard";
 import { clampInsert, clampNormal, lineStartOf, nextGraphemeEnd, previousGraphemeStart } from "../vim/buffer";
 import { putLines } from "../vim/operators";
 import { pushUndo, markInsertEntry, commitInsertSession, undo as undoFn, redo as redoFn } from "../undo";
-import { moveCursorVerticalByRows } from "../promptline";
+import { moveCursorVerticalByRows } from "../promptrows";
 import { sanitizePromptTextForInsertion } from "../prompttext";
 import { PROMPT_TAB, promptDeleteEnd, promptDeleteStart } from "../prompttabs";
 import { getSymbol } from "../symbols";
