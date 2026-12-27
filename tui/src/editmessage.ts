@@ -10,6 +10,7 @@
  */
 
 import { isPendingAuthEcho, recallWaitingMessage } from "./pendingauth";
+import { samePendingVoiceEcho } from "./pendingvoice";
 import { waitingQuote } from "./chatreply";
 import type { KeyEvent } from "./input";
 import type { UserMessage } from "./messages";
@@ -33,15 +34,6 @@ export function openEditMessageModal(state: RenderState): void {
   const includedMessages = new Set<object>();
   const submittedVoiceMessage = state.voiceMessage?.message;
 
-  function isSameSubmittedVoiceMessage(msg: UserMessage): boolean {
-    if (!submittedVoiceMessage) return false;
-    if (msg === submittedVoiceMessage) return true;
-    const msgStartedAt = msg.metadata?.startedAt;
-    const voiceStartedAt = submittedVoiceMessage.metadata?.startedAt;
-    if (msgStartedAt !== undefined && voiceStartedAt !== undefined && msgStartedAt === voiceStartedAt) return true;
-    return msg.text.includes("Transcribing…") && submittedVoiceMessage.text.includes("Transcribing…") && msg.text === submittedVoiceMessage.text;
-  }
-
   // Collect sent user messages
   let userIdx = state.historyStartUserIndex;
   for (const msg of state.messages) {
@@ -60,7 +52,7 @@ export function openEditMessageModal(state: RenderState): void {
       if (msg.images?.some((image) => image.base64.length === 0)) {
         continue;
       }
-      const itemMessage = !waiting && isSameSubmittedVoiceMessage(msg) ? submittedVoiceMessage! : msg;
+      const itemMessage = !waiting && submittedVoiceMessage && samePendingVoiceEcho(msg, submittedVoiceMessage) ? submittedVoiceMessage : msg;
       if (includedMessages.has(itemMessage)) {
         continue;
       }
@@ -83,7 +75,7 @@ export function openEditMessageModal(state: RenderState): void {
   // after a history refresh).  Keep it in Ctrl-W so selecting it can move the
   // still-running transcription job back to the prompt.
   const submittedVoiceShownAsQueue = !!submittedVoiceMessage && !!state.convId
-    && state.queuedMessages.some(qm => qm.convId === state.convId && qm.text === submittedVoiceMessage.text);
+    && state.queuedMessages.some(qm => !qm.id && qm.convId === state.convId && qm.text === submittedVoiceMessage.text);
   if (submittedVoiceMessage && !includedMessages.has(submittedVoiceMessage) && !submittedVoiceShownAsQueue) {
     items.push({
       userMessageIndex: userIdx,

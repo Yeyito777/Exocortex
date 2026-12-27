@@ -639,3 +639,16 @@ describe("confirming an edit replaces the draft", () => {
     expect(undone).toEqual(["old msg", "my draft", ""]);
   });
 });
+
+test("a pending voice job does not replace a peer message posted at the same millisecond", () => {
+  const state = createInitialState();
+  state.convId = "voice";
+  const live: UserMessage = { role: "user", text: "draft ⠹ Transcribing…",
+    metadata: { startedAt: 42, endedAt: null, tokens: 0, model: state.model } };
+  const peer: UserMessage = { role: "user", text: "another device",
+    metadata: { startedAt: 42, endedAt: 42, tokens: 0, model: state.model } };
+  state.messages = [peer, live];
+  state.voiceMessage = { message: live, phase: "transcribing", frameIndex: 1 };
+  openEditMessageModal(state);
+  expect(state.editMessagePrompt?.items.map(item => item.text)).toEqual([peer.text, live.text]);
+});

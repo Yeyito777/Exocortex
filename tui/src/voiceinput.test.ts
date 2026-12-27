@@ -511,6 +511,10 @@ describe("voice input controller", () => {
         ...pendingMessage,
         text: pendingMessage.text.replace("⠋", "⠙"),
       };
+      // A matching clock, or the word "Transcribing…" in an unrelated
+      // queue entry, cannot move this job or erase its chosen target.
+      expect(controller.recallSubmittedTranscription({ ...staleSnapshot, text: "different" })).toBeNull();
+      expect(controller.recallSubmittedTranscription({ id: "other", convId: "other", text: staleSnapshot.text, timing: "message-end" })).toBeNull();
       const recalled = controller.recallSubmittedTranscription(staleSnapshot, staleSnapshot.text);
       expect(recalled?.message).toBe(pendingMessage);
       expect(state.inputBuffer).toBe("hey");

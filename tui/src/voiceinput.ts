@@ -24,7 +24,7 @@ import {
 } from "./voice";
 import type { EffortLevel, ImageAttachment, ModelId, ProviderId, UserMessage } from "./messages";
 import type { QueueTiming } from "./protocol";
-import { removePendingVoiceEchoes } from "./pendingvoice";
+import { editItemLooksLikePendingVoiceSubmission, removePendingVoiceEchoes } from "./pendingvoice";
 import {
   deriveVoicePrefixText,
   deriveVoiceSuffixText,
@@ -537,25 +537,11 @@ export function createVoiceInputController(
   function recallSubmittedTranscription(target: UserMessage | QueuedMessage | null | undefined, fallbackText?: string): SubmittedVoiceTranscription | null {
     const submitted = session.submitted;
     if (!submitted) return null;
-    const submittedMessage = submitted.submission.message;
-    const submittedQueued = submitted.submission.queuedMessage;
-    const targetText = fallbackText ?? target?.text;
-    const targetStartedAt = "metadata" in (target ?? {})
-      ? (target as UserMessage).metadata?.startedAt
-      : undefined;
-    const bothLookLikePendingVoice = !!targetText?.includes("Transcribing…") && submittedMessage.text.includes("Transcribing…");
-    const matchesMessage = submittedMessage === target
-      || (targetStartedAt !== undefined && targetStartedAt === submitted.submission.startedAt)
-      || (targetText !== undefined && targetText === submittedMessage.text)
-      || bothLookLikePendingVoice;
-    const matchesQueued = !!submittedQueued && (
-      submittedQueued === target
-      || (targetText !== undefined && targetText === submittedQueued.text)
-    );
-    if (!matchesMessage && !matchesQueued) return null;
-
-    const targetMessage = target && "role" in target ? target : null;
-    const targetQueuedMessage = target && "convId" in target ? target : null;
+    const targetMessage = target && "role" in target ? target : undefined;
+    const targetQueuedMessage = target && "convId" in target ? target : undefined;
+    if (submitted.submission.convId !== state.convId || !editItemLooksLikePendingVoiceSubmission({
+      message: targetMessage, queuedMessage: targetQueuedMessage, text: fallbackText ?? target?.text ?? "",
+    }, submitted.submission)) return null;
 
     state.inputBuffer = submitted.buffer;
     state.cursorPos = submitted.buffer.length;

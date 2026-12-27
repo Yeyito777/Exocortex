@@ -1196,9 +1196,10 @@ function selectedEditItemLooksLikePendingVoice(): boolean {
   const selectedEditItem = state.editMessagePrompt?.items[state.editMessagePrompt.selection] ?? null;
   if (!selectedEditItem) return false;
   for (const submission of pendingVoiceSubmissions) {
-    if (editItemLooksLikePendingVoiceSubmission(selectedEditItem, submission)) return true;
+    if (isPendingVoiceVisible(submission) && editItemLooksLikePendingVoiceSubmission(selectedEditItem, submission)) return true;
   }
-  return pendingVoicePreviewTextsMatch(selectedEditItem.text, state.voiceMessage?.message.text);
+  return !selectedEditItem.queuedMessage && !selectedEditItem.sourceMessage
+    && pendingVoicePreviewTextsMatch(selectedEditItem.text, state.voiceMessage?.message.text);
 }
 
 function maybeFlushPendingAuthQueue(): boolean {

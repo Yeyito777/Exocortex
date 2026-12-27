@@ -18,6 +18,14 @@ export function pendingVoicePreviewTextsMatch(a: string | null | undefined, b: s
   return normalizePendingVoicePreviewText(a!) === normalizePendingVoicePreviewText(b!);
 }
 
+/** A stale snapshot can show a different spinner frame. A clock alone
+ * can also belong to another client's message. */
+export function samePendingVoiceEcho(message: UserMessage, live: UserMessage): boolean {
+  if (message === live) return true;
+  if (message.metadata?.endedAt != null || message.metadata?.messageId || message.metadata?.directSendId) return false;
+  return message.metadata?.startedAt === live.metadata?.startedAt && pendingVoicePreviewTextsMatch(message.text, live.text);
+}
+
 export function messageMatchesPendingVoiceSubmission(
   message: UserMessage,
   submission: SubmittedVoiceTranscription,
@@ -28,10 +36,7 @@ export function messageMatchesPendingVoiceSubmission(
     if (alias && message === alias) return true;
   }
 
-  const messageStartedAt = message.metadata?.startedAt;
-  if (messageStartedAt !== undefined && messageStartedAt === submission.startedAt) return true;
-
-  return pendingVoicePreviewTextsMatch(message.text, submission.message.text);
+  return samePendingVoiceEcho(message, submission.message);
 }
 
 export function queuedMessageMatchesPendingVoiceSubmission(
@@ -44,7 +49,7 @@ export function queuedMessageMatchesPendingVoiceSubmission(
     if (alias && queuedMessage === alias) return true;
   }
 
-  if (!submission.queuedMessage) return false;
+  if (queuedMessage.id || !submission.queuedMessage) return false;
   if (queuedMessage.convId !== submission.queuedMessage.convId) return false;
   return pendingVoicePreviewTextsMatch(queuedMessage.text, submission.queuedMessage.text);
 }
@@ -53,10 +58,8 @@ export function pendingVoiceSubmissionsMatch(
   candidate: SubmittedVoiceTranscription,
   target: SubmittedVoiceTranscription,
 ): boolean {
-  return candidate === target
-    || candidate.message === target.message
-    || candidate.startedAt === target.startedAt
-    || pendingVoicePreviewTextsMatch(candidate.message.text, target.message.text);
+  return candidate === target || (candidate.convId === target.convId
+    && candidate.startedAt === target.startedAt && samePendingVoiceEcho(candidate.message, target.message));
 }
 
 export function editItemLooksLikePendingVoiceSubmission(
@@ -68,11 +71,12 @@ export function editItemLooksLikePendingVoiceSubmission(
   },
   submission: SubmittedVoiceTranscription,
 ): boolean {
-  if (item.message && messageMatchesPendingVoiceSubmission(item.message, submission, [item.sourceMessage])) return true;
-  if (item.sourceMessage && messageMatchesPendingVoiceSubmission(item.sourceMessage, submission, [item.message])) return true;
-  if (item.queuedMessage && queuedMessageMatchesPendingVoiceSubmission(item.queuedMessage, submission)) return true;
-  return pendingVoicePreviewTextsMatch(item.text, submission.message.text)
-    || (!!submission.queuedMessage && pendingVoicePreviewTextsMatch(item.text, submission.queuedMessage.text));
+  if (item.queuedMessage) return queuedMessageMatchesPendingVoiceSubmission(item.queuedMessage, submission);
+  if (item.message || item.sourceMessage) {
+    return !!item.message && messageMatchesPendingVoiceSubmission(item.message, submission)
+      || !!item.sourceMessage && messageMatchesPendingVoiceSubmission(item.sourceMessage, submission);
+  }
+  return pendingVoicePreviewTextsMatch(item.text, submission.message.text);
 }
 
 export function removePendingVoiceEchoes(
