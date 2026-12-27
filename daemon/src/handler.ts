@@ -346,17 +346,18 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     .filter(entry => entry.convId === convId && entry.source === "daemon");
   // ── Local helper functions ────────────────────────────────────────
 
-  const broadcastSidebarStatePatch = (before: SidebarState): void => {
-    const after = convStore.listSidebarState();
+  const broadcastSidebarStatePatch = (before: SidebarState, affectedRows?: SidebarState): void => {
+    const after = affectedRows ?? convStore.listSidebarState();
     const event = sidebarStateChanges(before, after);
+    const legacy = () => ({ type: "conversation_moved" as const, ...(affectedRows ? convStore.listSidebarState() : after) });
     const capabilitySender = (server as DaemonServer & {
       broadcastSidebarStatePatched?: DaemonServer["broadcastSidebarStatePatched"];
     }).broadcastSidebarStatePatched;
     if (capabilitySender) {
-      capabilitySender.call(server, event, () => ({ type: "conversation_moved", ...after }));
+      capabilitySender.call(server, event, legacy);
     } else {
       // Minimal test doubles and older embedded servers retain the full snapshot.
-      server.broadcast({ type: "conversation_moved", ...after });
+      server.broadcast(legacy());
     }
   };
 
@@ -2825,7 +2826,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           }
         }
         const title = cmd.title ?? (initialMessage || goalObjective || titleContext ? PENDING_TITLE : undefined);
-        const previousSubagentSidebarState = cmd.subagent || appSpec?.lifetime === "saved" ? convStore.listSidebarState() : null;
+        // Creation can add folders and one chat. Building every other chat's
+        // live summary twice here stalls clients during a burst of agents.
+        const previousFolders = cmd.subagent || appSpec?.lifetime === "saved" ? convStore.listFolders() : null;
         const subagentFolder = cmd.subagent
           ? convStore.ensureTopLevelFolder(SUBAGENTS_FOLDER_NAME, { mutedOnCreate: true })
           : null;
@@ -2909,7 +2912,13 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         });
         if (appRecord) announceAppConversation(id, client);
         broadcastConversationUpdated(server, id);
-        if (previousSubagentSidebarState) broadcastSidebarStatePatch(previousSubagentSidebarState);
+        if (previousFolders) {
+          const summary = isHiddenConversation(id) ? null : convStore.getSummary(id);
+          broadcastSidebarStatePatch(
+            { folders: previousFolders, conversations: [] },
+            { folders: convStore.listFolders(), conversations: summary ? [summary] : [] },
+          );
+        }
 
         if (goalObjective && !initialMessage) {
           server.subscribe(client, id);

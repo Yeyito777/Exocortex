@@ -2652,6 +2652,36 @@ describe("handler subagent folder placement", () => {
     expect(server.broadcast).toHaveBeenCalledWith(expect.objectContaining({ type: "conversation_moved" }));
   });
 
+  test("creating subagents patches only the new rows and defers a legacy client's full list", async () => {
+    const other = mkId("unrelated");
+    create(other, "openai", "gpt-5.4", "other");
+    const patch = mock((_event: unknown, _legacy: () => { conversations: { id: string }[] }) => {});
+    const handle = createHandler({
+      sendTo: mock(() => {}), broadcast: mock(() => {}), broadcastSidebarStatePatched: patch,
+      sendToSubscribers: mock(() => {}), sendToSubscribersExcept: mock(() => {}),
+      subscribe: mock(() => {}), unsubscribe: mock(() => {}), hasSubscribers: mock(() => false),
+    } as never);
+    const list = spyOn(await import("./conversations"), "listSidebarState");
+    try {
+      for (const tail of ["child1", "child2"]) {
+        const convId = `${Date.now()}-${tail}`;
+        IDS.push(convId);
+        await handle({} as never, { type: "new_conversation", convId, subagent: true });
+        const folder = findTopLevelFolderByName("subagents")!;
+        expect(patch.mock.calls.at(-1)?.[0]).toEqual({
+          type: "sidebar_state_patched",
+          conversations: [listSummaries().find(row => row.id === convId)],
+          ...(tail === "child1" ? { folders: [expect.objectContaining({ id: folder.id })] } : {}),
+        });
+      }
+      expect(list).not.toHaveBeenCalled();
+      const legacy = patch.mock.calls.at(-1)![1]();
+      expect(legacy.conversations).toContainEqual(expect.objectContaining({ id: other }));
+    } finally {
+      list.mockRestore();
+    }
+  });
+
   test("does not classify detached parent-notifying sends to regular existing conversations as subagents", async () => {
     const parentId = mkId("parent-notify-target");
     const childId = mkId("existing-detached-child");

@@ -61,7 +61,7 @@ const server = {
   hasSubscribers: () => false,
   setHiddenConversationFilter: () => {},
   onClientClosed: (listener: (client: FakeClient) => void) => { closeListener = listener; return () => { closeListener = null; }; },
-  broadcastSidebarStatePatched: () => {},
+  broadcastSidebarStatePatched: (event: Event) => { broadcasts.push(event); },
   broadcastSidebarItemsReordered: () => {},
 };
 let handle: ReturnType<typeof createHandler>;
@@ -175,6 +175,7 @@ describe("creating app conversations", () => {
     expect(folders.find(candidate => candidate.id === folder.parentId)).toMatchObject({ name: "apps", muted: true });
     expect(convStore.listSummaries().some(row => row.id === convId)).toBe(true);
     expect(summary).toMatchObject({ title: "My app chat", unread: false, notificationsMuted: true });
+    expect(broadcasts).toContainEqual(expect.objectContaining({ type: "sidebar_state_patched", conversations: [summary] }));
     convStore.markUnread(convId);
     expect(convStore.isUnread(convId)).toBe(false);
     expect(client.subscriptions.has(convId)).toBe(true);
@@ -182,6 +183,7 @@ describe("creating app conversations", () => {
     // A second saved conversation reuses the folders.
     const second = await createApp(client, {});
     expect(convStore.getSummary(second)!.folderId).toBe(summary.folderId);
+    expect(broadcasts).toContainEqual({ type: "sidebar_state_patched", conversations: [convStore.getSummary(second)!] });
   });
 
   test("temporary and ephemeral are hidden from every list and from sidebar ordering", async () => {
@@ -189,6 +191,7 @@ describe("creating app conversations", () => {
     const visible = convStore.listSummaries().length;
     const temporary = await createApp(client, { lifetime: "temporary" });
     const ephemeral = await createApp(client, { lifetime: "ephemeral" });
+    expect(broadcasts.some(event => event.type === "sidebar_state_patched")).toBe(false);
     expect(convStore.listSummaries().length).toBe(visible);
     expect(convStore.listSidebarState().conversations.some(row => row.id === temporary || row.id === ephemeral)).toBe(false);
     expect(convStore.hasConversation(temporary) && convStore.hasConversation(ephemeral)).toBe(true);
