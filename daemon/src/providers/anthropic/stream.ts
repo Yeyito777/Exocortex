@@ -486,6 +486,14 @@ function commitRound(state: ClaudeStreamState, resumable = true): void {
   state.messages = [];
   state.committedOutputTokens = state.outputTokens;
   onProviderRound(round);
+  // A tool can finish while the model is still streaming. Committing
+  // clears the live tail, so restore any as-yet unconfirmed deltas.
+  if (state.pendingThinking || state.pendingText) {
+    const tail: ContentBlock[] = [];
+    if (state.pendingThinking) tail.push({ type: "thinking", text: state.pendingThinking, signature: "" });
+    if (state.pendingText) tail.push({ type: "text", text: state.pendingText });
+    state.callbacks.onBlocksUpdate?.(tail);
+  }
 }
 
 /**

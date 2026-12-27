@@ -793,6 +793,34 @@ describe("Claude Code processes outliving a turn", () => {
     expect(await late).toBe(false);
   });
 
+  test.each(["EOF", "error", "closed"])("an interrupted Claude process keeps completed results and pairs its unfinished tool calls (%s)", async end => {
+    const { session, runtime } = open();
+    const rounds: ProviderRound[] = [];
+    const completed: string[] = [];
+    const updates: unknown[] = [];
+    const state = createClaudeStreamState({
+      ...callbacks(rounds), onToolResult: block => { completed.push(block.toolCallId); },
+      onBlocksUpdate: blocks => { updates.push(blocks); },
+    }, "/work", "p1");
+    const turn = session.run(state, "go", undefined, undefined);
+    runtime().emit(init, call("a1", "t1", "first"), call("a2", "t2", "second"), output("u1", "t1", "finished"));
+    runtime().emit({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "Working" } } });
+    await runtime().flush();
+    if (end === "EOF") runtime().close();
+    else if (end === "closed") session.close("test");
+    else runtime().emit({ ...result("p1"), is_error: true, errors: ["lost process"] });
+    await expect(turn).rejects.toThrow(end === "error" ? "lost process" : "exited before finishing");
+    expect(completed).toEqual(["t1", "t2"]);
+    expect(updates).toEqual([[{ type: "text", text: "Working" }]]);
+    expect(rounds).toHaveLength(1);
+    expect(rounds[0].messages[0].content).toMatchObject([{ type: "tool_use", id: "t1" }, { type: "tool_use", id: "t2" }]);
+    expect(rounds[0].messages[1].content).toMatchObject([
+      { tool_use_id: "t1", content: "finished", is_error: false },
+      { tool_use_id: "t2", content: "Interrupted before this tool call finished.", is_error: true },
+    ]);
+    expect(rounds[0].messages[1].providerData).toBeUndefined();
+  });
+
   test("a failed turn ends the process and its tasks", async () => {
     const { convId, session, runtime } = open();
     await startBackgroundTask(session, runtime);
@@ -1327,13 +1355,15 @@ describe("Claude Code processes outliving the daemon", () => {
     const relay = new FakeRelay();
     const { convId, session, runtime } = openWithRelay(relay);
     const controller = new AbortController();
-    const turn = session.run(createClaudeStreamState(callbacks(), "/work", "p1"), [{ type: "text", text: "build it" }], undefined, controller.signal);
+    const rounds: ProviderRound[] = [];
+    const turn = session.run(createClaudeStreamState(callbacks(rounds), "/work", "p1"), [{ type: "text", text: "build it" }], undefined, controller.signal);
     await tick();
     runtime().emit(init, call("a1", "t1", "make"));
     await tick();
     controller.abort("daemon-restart");
     const error = await turn.catch((caught: unknown) => caught);
     expect(isDetachedTurnError(error)).toBe(true);
+    expect(rounds).toEqual([]);
     expect(runtime().interrupts).toBe(0);
     expect(relay.detached).toBe(true);
     expect(session.isClosed).toBe(true);

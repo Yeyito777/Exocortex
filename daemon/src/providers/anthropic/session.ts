@@ -25,7 +25,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { totalmem } from "os";
 import type { Query, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
-import { createAbortError, createDetachedTurnError } from "../../abort";
+import { createAbortError, createDetachedTurnError, isDetachedTurnError } from "../../abort";
 import type { ToolExecutor } from "../../agent";
 import { readLinuxProcesses } from "../../commands";
 import { restoreRunningBackgroundTask, setBackgroundTaskActive } from "../../conversation-activity";
@@ -944,8 +944,15 @@ export class ClaudeCodeSession {
           if (turn.receiptTimer) clearTimeout(turn.receiptTimer);
           signal?.removeEventListener("abort", onAbort);
           hostLifetime.abort();
-          if (result) resolve(result);
-          else reject(error);
+          if (result) return resolve(result);
+          // A failed or closed process can lose the last of several tool
+          // results. On detach the relay still owns those running calls.
+          try {
+            if (!isDetachedTurnError(error)) commitInterruptedRound(state);
+          } catch (commitError) {
+            return reject(commitError);
+          }
+          reject(error);
         },
       };
       signal?.addEventListener("abort", onAbort, { once: true });
@@ -1413,7 +1420,6 @@ export class ClaudeCodeSession {
     // Queued messages Claude Code has not taken in stay queued for the next turn.
     const untaken = turn.input?.untaken ?? [];
     turn.input?.end();
-    commitInterruptedRound(turn.state);
     turn.finish(null, createAbortError());
     if (this.closed) return;
     if (this.heldExit) return this.close("its replay was aborted");

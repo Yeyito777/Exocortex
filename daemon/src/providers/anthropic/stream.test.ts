@@ -266,6 +266,21 @@ describe("Claude Code stream translation", () => {
     expect(result.outputTokens).toBe(70);
   });
 
+  test.each(["thinking", "text"] as const)("a tool result arriving mid-%s restores the unfinished block", type => {
+    const { callbacks } = recorder();
+    const updates: unknown[] = [];
+    const state = createClaudeStreamState({
+      ...callbacks, onProviderRound: () => {}, onBlocksUpdate: blocks => { updates.push(blocks); },
+    }, "/work");
+    pushClaudeMessage(state, TOOL_TURN[4]);
+    pushClaudeMessage(state, se({ type: "content_block_delta", delta: { type: `${type}_delta`, [type]: "It printed " } }));
+    pushClaudeMessage(state, TOOL_TURN[6]);
+    expect(updates).toEqual([[{ type, text: "It printed ", ...(type === "thinking" ? { signature: "" } : {}) }]]);
+    pushClaudeMessage(state, TOOL_TURN[type === "thinking" ? 12 : 16]);
+    pushClaudeMessage(state, TOOL_TURN.at(-1)!);
+    expect(finalizeClaudeStream(state)[type]).toBe("It printed hi.");
+  });
+
   test("accounts every API call of the turn while the context meter reads the latest one", () => {
     const { callbacks } = recorder();
     const state = createClaudeStreamState(callbacks, "/work");
