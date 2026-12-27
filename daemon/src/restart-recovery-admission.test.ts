@@ -22,7 +22,7 @@ import {
 } from "./restart-recovery";
 import {
   beginPendingSubagentNotification, completedSubagentOutcomeFromHistory, listPendingSubagentNotifications, readSubagentProgress, registerSubagentNotificationRuntime, reloadPendingSubagentNotifications,
-  resetPendingSubagentNotificationsForTest, settlePendingSubagentNotifications,
+  pendingSubagentNotificationsPath, pendingSubagentNotificationsStored, resetPendingSubagentNotificationsForTest, settlePendingSubagentNotifications,
 } from "./subagent-notifications";
 
 for (const prepareFirst of [true, false]) {
@@ -372,6 +372,38 @@ test("Stop signals immediately but reports a journal failure, and a retry can co
     convStore.clearActiveJob(id);
     await handle.stop();
     convStore.remove(id);
+  }
+});
+
+test.each(["loading", "running"])("Stop while a child is %s retires its durable prompt before acknowledgment", async phase => {
+  const parent = crypto.randomUUID(), child = crypto.randomUUID();
+  let stateAtAck: string | undefined;
+  const server = { broadcast() {}, sendToSubscribers() {}, sendTo(_client: unknown, event: { type: string }) {
+    if (event.type === "ack") {
+      // The process can die here, before the loader or provider returns.
+      stateAtAck = JSON.parse(fs.readFileSync(pendingSubagentNotificationsPath(), "utf-8")).notifications[0]?.state;
+    }
+  } } as never;
+  const handle = createHandler(server);
+  try {
+    for (const id of [parent, child]) convStore.create(id, "openai", "gpt-5.5");
+    beginPendingSubagentNotification({ convId: parent }, child, "original task", 1000, 1);
+    await pendingSubagentNotificationsStored();
+    setRestartRecoverableJobsListener(journalLiveTurns);
+    convStore.tryBeginStreamHandoff(child, 1000);
+    if (phase === "running") convStore.setActiveJob(child, new AbortController(), 1000);
+    await handle({} as never, { type: "abort", convId: child, expectedTurnId: convStore.getStreamTurnId(child) });
+    expect(stateAtAck).toBe("ready");
+    // On a normal stop, the finalizer can still include salvaged output.
+    settlePendingSubagentNotifications(child, { ok: false, aborted: true, blocks: [{ type: "text", text: "partial answer" }] });
+    expect(reloadPendingSubagentNotifications()[0]?.text).toContain("partial answer");
+  } finally {
+    setRestartRecoverableJobsListener(null);
+    convStore.clearStreamHandoff(child);
+    convStore.clearActiveJob(child);
+    resetPendingSubagentNotificationsForTest();
+    await handle.stop();
+    for (const id of [child, parent]) convStore.remove(id);
   }
 });
 

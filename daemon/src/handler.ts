@@ -104,6 +104,8 @@ import {
   releaseHeldSubagentNotifications,
   retargetSubagentNotifications,
   settlePendingSubagentNotifications,
+  rememberSubagentStop,
+  pendingSubagentNotificationsStored,
   subagentQuestionSource,
   withdrawQueuedSubagentNotification,
   type PendingSubagentNotification,
@@ -3275,6 +3277,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         if (userStop) {
           // Cancel admission immediately, even while a cold worker read is in
           // flight. Never wait for archive loading before acknowledging Stop.
+          if (convStore.isStreaming(cmd.convId) && convStore.getActiveJobKind(cmd.convId) !== "maintenance"
+              && !hasPendingDeferredChronoSleep(cmd.convId)) rememberSubagentStop(cmd.convId);
           if (!ac) convStore.clearStreamHandoff(cmd.convId);
           const conv = convStore.getCached(cmd.convId);
           if ((conv?.goal ?? convStore.getIndexedSummary(cmd.convId)?.goal)?.status === "active") {
@@ -3297,7 +3301,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         // A retry can arrive after cleanup, when the same Stop looks stale.
         if (cmd.reason !== "daemon-restart") {
           try {
-            await diskSettled(liveTurnsPath(), refreshRestartRecoverableJobs);
+            await Promise.all([diskSettled(liveTurnsPath(), refreshRestartRecoverableJobs), pendingSubagentNotificationsStored()]);
           } catch (error) {
             server.sendTo(client, {
               type: "error", reqId: cmd.reqId, convId: cmd.convId,

@@ -79,7 +79,7 @@ export interface PendingSubagentNotification {
    * ready: the notice is being delivered.
    */
   state: "running" | "held" | "ready";
-  /** Complete model-visible parent prompt. Present when state is held or ready. */
+  /** Complete model-visible parent prompt. On a running turn, a fallback for Stop during cleanup. */
   text?: string;
   /** Only the queued copy survived. Without its original text we cannot rule out an edit. */
   textFromQueue?: true;
@@ -268,6 +268,17 @@ function ensureLoaded(): void {
   if (!loaded) reloadPendingSubagentNotifications();
 }
 
+function storedNotifications(): PendingSubagentNotification[] {
+  const records: PendingSubagentNotification[] = [];
+  for (const record of notifications.values()) {
+    if (pullingBack.has(record.id)) continue;
+    records.push(record.state === "running" && record.text !== undefined
+      ? { ...record, state: "ready", pendingReports: undefined }
+      : record);
+  }
+  return records;
+}
+
 function save(): void {
   const path = pendingSubagentNotificationsPath();
   if (notifications.size === 0 || (pullingBack.size >= notifications.size && [...notifications.keys()].every(id => pullingBack.has(id)))) {
@@ -277,11 +288,22 @@ function save(): void {
   writeFileSoon(path, () => JSON.stringify({
     version: FILE_VERSION,
     updatedAt: Date.now(),
-    notifications: pullingBack.size ? [...notifications.values()].filter(record => !pullingBack.has(record.id)) : [...notifications.values()],
+    notifications: storedNotifications(),
   } satisfies PendingSubagentNotificationsFile, null, 2) + "\n", {
     mode: 0o600,
     onError: err => log("error", `subagent notifications: could not save: ${err instanceof Error ? err.message : String(err)}`),
   });
+}
+
+/** A running notice can replay its task on its own after a crash. Save a
+ * stopped notice before acknowledging Stop, but let the normal finalizer
+ * collect partial output and decide when to notify the parent. */
+export function rememberSubagentStop(childConvId: string): void {
+  const id = runningSubagentNotificationId(childConvId);
+  const record = id && notifications.get(id);
+  if (!record || record.text !== undefined) return;
+  record.text = buildSubagentNotificationText(record, { ok: false, aborted: true, blocks: [] });
+  save();
 }
 
 export function pendingSubagentNotificationsStored(): Promise<void> {
