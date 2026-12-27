@@ -17,11 +17,6 @@ import { forEachToolResult } from "./disk-sync";
 import { trimHistoryAboveView } from "./history-trim";
 import type { DaemonActions } from "./types";
 
-// One genuinely empty result must not block a later call with the same ID.
-function requestKey(block: ToolResultBlock): string {
-  return block.outputRef === undefined ? `id:${block.toolCallId}` : `ref:${block.outputRef}`;
-}
-
 /**
  * Omitted bodies for tool calls/results in the last rendered frame, within one
  * viewport above and below the visible rows. Works collapsed (rows are tool
@@ -44,7 +39,9 @@ export function omittedToolOutputIdsNearViewport(state: RenderState, { retry = f
   const omitted = new Set<string>();
   forEachToolResult(state, (block) => {
     if (block.output !== "" || !nearby.has(block.toolCallId)) return;
-    if (retry || !state.requestedToolOutputIds.has(requestKey(block))) omitted.add(block.toolCallId);
+    const requested = block.outputRef === undefined
+      ? state.requestedLegacyOutputBlocks.has(block) : state.requestedToolOutputIds.has(block.outputRef);
+    if (retry || !requested) omitted.add(block.toolCallId);
   });
   return [...omitted];
 }
@@ -54,7 +51,9 @@ export function requestToolOutputs(state: RenderState, daemon: Pick<DaemonAction
   if (!state.convId || toolCallIds.length === 0) return;
   const requested = new Set(toolCallIds);
   forEachToolResult(state, block => {
-    if (block.output === "" && requested.has(block.toolCallId)) state.requestedToolOutputIds.add(requestKey(block));
+    if (block.output !== "" || !requested.has(block.toolCallId)) return;
+    if (block.outputRef === undefined) state.requestedLegacyOutputBlocks.add(block);
+    else state.requestedToolOutputIds.add(block.outputRef);
   });
   if (state.toolOutputsRequestId) state.supersededToolOutputRequests.add(state.toolOutputsRequestId);
   state.toolOutputsLoading = true;
@@ -83,7 +82,8 @@ export function applyToolOutputs(state: RenderState, outputs: ToolOutputInfo[]):
     if (block.output || !body.output) return;
     block.output = body.output;
     // After folding or paging it out, the compact copy needs another lookup.
-    state.requestedToolOutputIds.delete(requestKey(block));
+    if (block.outputRef === undefined) state.requestedLegacyOutputBlocks.delete(block);
+    else state.requestedToolOutputIds.delete(block.outputRef);
   });
 }
 

@@ -12,7 +12,7 @@ import { createEmptyProviderAuthInfo } from "@exocortex/shared/auth";
 import { productConversationDefaults, type ConversationDefaults } from "@exocortex/shared/config";
 import type { ProviderId, ProviderInfo, ModelId, EffortLevel, UsageData, ToolDisplayInfo, ExternalToolStyle, ImageAttachment, ModelInfo, TokenStatsSnapshot, UserMessage } from "./messages";
 import { supportsImageInputsForModel } from "./messages";
-import type { Message, AIMessage, SystemMessage, Block, ConversationSummary } from "./messages";
+import type { Message, AIMessage, SystemMessage, Block, ConversationSummary, ToolResultBlock } from "./messages";
 import { conversationById, replaceConversationAt } from "./sidebar/state";
 import { loadHideSensitiveInfoPreference } from "./privacy";
 import { loadClockPreference, type ClockFormat } from "./clock";
@@ -436,6 +436,8 @@ export interface RenderState {
   supersededToolOutputRequests: Set<string>;
   /** Tool results awaiting an answer or already requested without a body. */
   requestedToolOutputIds: Set<string>;
+  /** Older pages have no position, and a backfill can reveal another occurrence. */
+  requestedLegacyOutputBlocks: WeakSet<ToolResultBlock>;
   /** Whether Ctrl+Shift+I should auto-expand once the in-flight tool-output fetch completes. */
   showToolOutputAfterLoad: boolean;
   /** Daemon reqId of the in-flight elided-block fetch (events/elided-blocks.ts), and what it asked for. */
@@ -767,6 +769,7 @@ export function clearToolOutputRequests(state: RenderState): void {
   state.toolOutputsRequestId = null;
   state.supersededToolOutputRequests.clear();
   state.requestedToolOutputIds.clear();
+  state.requestedLegacyOutputBlocks = new WeakSet();
   state.showToolOutputAfterLoad = false;
   clearElidedBlockRequests(state);
 }
@@ -1055,6 +1058,7 @@ export function createInitialState(): RenderState {
     toolOutputsRequestId: null,
     supersededToolOutputRequests: new Set(),
     requestedToolOutputIds: new Set(),
+    requestedLegacyOutputBlocks: new WeakSet(),
     showToolOutputAfterLoad: false,
     elidedBlocksRequestId: null,
     elidedBlocksRequestRanges: [],

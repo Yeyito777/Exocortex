@@ -1787,6 +1787,31 @@ describe("disk sync of the shown conversation", () => {
     expect(block.output).toBe("");
   });
 
+  test("an ambiguous legacy result can be resolved once its older page is present", () => {
+    const state = createInitialState();
+    state.convId = "chat";
+    state.showToolOutput = true;
+    const loadToolOutputs = mock(() => "fetch");
+    const row = () => ({ role: "assistant" as const, metadata: null, blocks: [
+      { type: "tool_call" as const, toolCallId: "id", toolName: "bash", input: {}, summary: "run" },
+      { type: "tool_result" as const, toolCallId: "id", toolName: "bash", isError: false, output: "" },
+    ] });
+    const reply = () => handleEvent({ type: "tool_outputs_loaded", reqId: "fetch", convId: "chat",
+      outputs: ["one", "two"].map(output => ({ toolCallId: "id", output })) }, state, daemon);
+    state.messages = [row()];
+    presentHistory(state);
+    requestVisibleToolOutputs(state, { loadToolOutputs });
+    reply();
+    requestVisibleToolOutputs(state, { loadToolOutputs });
+    expect(loadToolOutputs).toHaveBeenCalledTimes(1);
+    state.messages.unshift(row());
+    presentHistory(state);
+    requestVisibleToolOutputs(state, { loadToolOutputs });
+    expect(loadToolOutputs).toHaveBeenCalledTimes(2);
+    reply();
+    expect(assistantBlocks(state).flatMap(b => b.type === "tool_result" ? [b.output] : [])).toEqual(["one", "two"]);
+  });
+
   test("an empty body blocks retries only for its own position", () => {
     const state = createInitialState();
     state.convId = "chat";
