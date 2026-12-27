@@ -2003,6 +2003,25 @@ describe("message groups", () => {
     expect(dividers()).toEqual(expected);
   });
 
+  test("a matching prompt and run limit the rows rebuilt on older pages without reply stamps", () => {
+    const state = chatState();
+    state.showTurnWork = state.showAllMessages = false;
+    state.historyHasOlder = true;
+    state.historyStartIndex = 20;
+    for (let i = 0; i < 10; i++) {
+      const start = base + i * min;
+      state.messages.push(said("question " + i, start), reply("legacy answer", undefined, start));
+    }
+    const before = buildMessageLines(state, 100);
+    state.messages.unshift(said("previous", base - min), reply("earlier answer", undefined, base - min));
+    state.historyStartIndex -= 2;
+    const after = buildMessageLines(state, 100);
+    expect(after.lineAnchors.at(-1) === before.lineAnchors.at(-1)).toBe(true);
+    const fresh = buildMessageLines({ ...state, messages: [...state.messages] }, 100);
+    expect(after.lines).toEqual(fresh.lines);
+    expect(after.messageBounds).toEqual(fresh.messageBounds);
+  });
+
   test("loading an older owner prompt refreshes durations below intervening reports", () => {
     const state = chatState();
     state.historyHasOlder = true;

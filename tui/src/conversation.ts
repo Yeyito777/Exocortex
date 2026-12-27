@@ -779,6 +779,8 @@ interface CommittedHistoryCache {
   dayStates: Array<string | null>;
   /** Whether the first visible day divider was suppressed pending an older page. */
   dayStartUnknown: boolean;
+  /** The slots are adjacent in the transcript too (no rows moved for queued messages). */
+  storedOrder: boolean;
   /** Rows after the last committed message. */
   committedLines: number;
   erroredToolCallIds: Set<string>;
@@ -1507,13 +1509,20 @@ export function buildMessageLines(
       let suffixStart = messageCount;
       while (suffixStart > s && suffixStart - 1 - shift >= s && sameAsCached(suffixStart - 1, suffixStart - 1 - shift)) suffixStart--;
       let boundary = Math.max(suffixStart, s) + 1;
-      // Chat durations read back past intermediate prompts until the
-      // previous reply stamp. A prepend can change those durations even
-      // when every row below a prompt still has the same source objects.
+      // Chat durations read back past intermediate prompts. Keep rebuilding
+      // until ownerWaitingSince cannot reach the newly loaded messages.
       if (chatView && suffixStart > s) {
         while (boundary <= messageCount) {
           const msg = messages[boundary - 1]!;
           if (msg.role === "assistant" && msg.metadata?.ownerReply !== undefined) break;
+          // Before reply stamps, a run and its owner's prompt with the
+          // same start time also stop that scan. Both must be in the
+          // unchanged suffix and adjacent as stored in both builds.
+          if (!order && cached.storedOrder && boundary - 2 >= suffixStart && msg.role === "assistant" && msg.metadata) {
+            const prompt = messages[boundary - 2]!;
+            if (prompt.role === "user" && prompt.metadata && !prompt.metadata.system
+              && prompt.metadata.startedAt === msg.metadata.startedAt && isOwnerPrompt(prompt.text, prompt.metadata)) break;
+          }
           boundary++;
         }
       }
@@ -1868,6 +1877,7 @@ export function buildMessageLines(
       lineStarts,
       dayStates,
       dayStartUnknown,
+      storedOrder: !order,
       committedLines: lines.length,
       erroredToolCallIds,
       liveChronoTexts,
