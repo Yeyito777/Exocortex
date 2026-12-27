@@ -81,6 +81,7 @@ import {
 } from "./watchdog-retry";
 import {
   completeDeferredChronoSleepResume,
+  hasPendingDeferredChronoSleep,
   interruptDeferredChronoSleep,
   cancelDeferredChronoSleep,
   listDeferredChronoSleeps,
@@ -725,9 +726,12 @@ async function orchestrateAdmittedAssistantTurn(
     if (client) server.sendTo(client, { type: "error", reqId, convId, message });
     return buildErrorOutcome(message);
   }
-  if (userMessage?.images?.length && !supportsImageInputs(conv.provider, conv.model)) {
-    return reportSendError(`Image inputs are not supported by ${conv.provider}/${conv.model}. Remove the attachment or switch to a vision-capable model.`);
-  }
+  const rejectUnsupportedImages = (images?: ImageAttachment[]) => images?.length && !supportsImageInputs(conv.provider, conv.model)
+    ? reportSendError(`Image inputs are not supported by ${conv.provider}/${conv.model}. Remove the attachment or switch to a vision-capable model.`)
+    : null;
+  // The queue snapshot used to select this turn can already be out of date.
+  const imageError = !options.queueEntryId && rejectUnsupportedImages(userMessage?.images);
+  if (imageError) return imageError;
 
   if (goalContinuation && conv.goal?.status !== "active") {
     return buildErrorOutcome("No active goal to continue.");
@@ -762,13 +766,6 @@ async function orchestrateAdmittedAssistantTurn(
       return orchestrateGoalContinuation(server, convId, ext);
     }
   }
-  if (userMessage) {
-    try {
-      interruptedSleep = interruptDeferredChronoSleep(convId, startedAt);
-    } catch (error) {
-      return reportSendError(`Could not resume the pending Chrono sleep: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
   const goalAtTurnStart = conv.goal ?? null;
   const hadGoalAtStart = !!goalAtTurnStart;
   // The turn's identity for awaiting clients (turn_result.turnId): its prompt,
@@ -798,6 +795,32 @@ async function orchestrateAdmittedAssistantTurn(
   let admittedReplyTo = options.replyTo;
   let admittedQueuedAt: number | undefined;
   if (userMessage) {
+    // Waking a suspended turn appends a tool result before its next prompt.
+    // Settle edits first and reserve this input from that first side effect
+    // through preparation. Ordinary prompts stay editable until their save.
+    const wakeId = options.queueEntryId && hasPendingDeferredChronoSleep(convId) ? options.queueEntryId : undefined;
+    if (wakeId) {
+      let edit;
+      while ((edit = convStore.queuedMessageEdit(wakeId))) await edit.catch(() => {});
+      if (handoffLost()) return refuse("Turn handoff cancelled.");
+      const current = convStore.getQueuedMessageById(wakeId);
+      if (!current || (current.source === "daemon" && convStore.waitsForTurnEnd(current))) {
+        // A handoff was already announced. The withdrawn or retimed input
+        // leaves this turn suspended, with no worker to end that handoff.
+        convStore.clearStreamHandoff(convId);
+        broadcastConversationUpdated(server, convId, "suspended");
+        if (!current) return { ...buildErrorOutcome("Queued message was withdrawn before its turn started."), queueWithdrawn: true };
+        return { ok: true, suspended: true, blocks: [], tokens: 0, durationMs: Date.now() - startedAt, endedAt: Date.now() };
+      }
+      const error = rejectUnsupportedImages(current.images);
+      if (error) return error;
+    }
+    using wake = wakeId ? convStore.holdQueuedInputs([{ id: wakeId }]) : null;
+    try {
+      interruptedSleep = interruptDeferredChronoSleep(convId, startedAt);
+    } catch (error) {
+      return reportSendError(`Could not resume the pending Chrono sleep: ${error instanceof Error ? error.message : String(error)}`);
+    }
     try {
       const handoffCancelled = () => {
         if (convStore.getStreamHandoffToken(convId) === acceptedHandoffToken) return null;
@@ -845,6 +868,8 @@ async function orchestrateAdmittedAssistantTurn(
           admittedText = current.text;
           admittedImages = current.images;
           admittedReplyTo = current.replyTo;
+          const error = rejectUnsupportedImages(admittedImages);
+          if (error) return error;
         }
       }
       const contextCheckpoint = createStoredUserContextCheckpoint(conv);

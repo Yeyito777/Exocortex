@@ -2084,6 +2084,135 @@ describe("DB-first orchestrator persistence", () => {
     expect(loadPersisted(convId)?.goal).toMatchObject({ status: "active", turns: 1 });
   });
 
+  test.each(["pullback", "message-end", "unchanged", "late pullback", "global idle", "invalid image"])(
+    "a queued wake uses the prompt still eligible at sleep interruption (%s)", async mode => {
+      const convId = id("deferred-queued-wake");
+      create(convId, "openai", mode === "invalid image" ? "gpt-5.3-codex-spark" : "gpt-5.6-sol");
+      const s = server() as never;
+      const sleep = (async () => ({
+        text: "", thinking: "", stopReason: "tool_use", blocks: [],
+        toolCalls: [{ id: "sleep-until-woken", name: "chrono", input: { action: "sleep", duration: "10m" } }],
+        inputTokens: 10, outputTokens: 2,
+      })) as typeof streamMessage;
+      expect(await orchestrateSendMessage(s, null, undefined, convId, "sleep", Date.now(), callbacks(sleep)))
+        .toMatchObject({ ok: true, suspended: true });
+      const before = listDeferredChronoSleeps(convId);
+      expect(before).toHaveLength(1);
+      const entry = mode === "global idle" ? await pushGlobalIdleQueuedMessage(convId, "wake")
+        : await pushQueuedMessage(convId, "wake", "next-turn");
+      const queue = await import("./message-queue");
+      const pull = () => queue.tryChangeQueuedInput(entry.id, () => !!queue.pullBackQueuedMessage(entry.id, () => undefined));
+      let late: Promise<boolean> | undefined;
+      const prepare = loader.prepareArchiveHashes;
+      const hashes = spyOn(loader, "prepareArchiveHashes").mockImplementation(async (...args) => {
+        if (mode === "late pullback" && !late && listDeferredChronoSleeps(convId)[0]?.state === "resuming") {
+          late = Promise.resolve(pull());
+        }
+        await prepare(...args);
+      });
+      try {
+        const answer = mock(async () => ({
+          text: "done", thinking: "", stopReason: "stop" as const, blocks: [{ type: "text" as const, text: "done" }],
+          toolCalls: [], inputTokens: 10, outputTokens: 2,
+        }));
+        const turn = orchestrateSendMessage(s, null, undefined, convId, entry.text, Date.now(), callbacks(answer),
+          undefined, { queueEntryId: entry.id });
+        if (mode === "pullback") expect(await pull()).toBe(true);
+        if (mode === "message-end") expect(updateQueuedMessage(entry.id, "later", "message-end")).toBe(true);
+        if (mode === "invalid image") expect(updateQueuedMessage(entry.id, "image", "next-turn", [
+          { mediaType: "image/png", base64: "YWJj", sizeBytes: 3 },
+        ])).toBe(true);
+        const outcome = await turn;
+        expect(isStreaming(convId)).toBe(false);
+        if (mode === "invalid image") {
+          expect(listDeferredChronoSleeps(convId)).toEqual(before);
+          expect(outcome.error).toContain("Image inputs are not supported");
+          expect(answer).not.toHaveBeenCalled();
+        } else if (mode === "pullback" || mode === "message-end") {
+          expect(listDeferredChronoSleeps(convId)).toEqual(before);
+          expect(get(convId)?.messages.map(message => message.role)).toEqual(["user", "assistant"]);
+          expect(getQueuedMessages(convId).map(item => item.text)).toEqual(mode === "pullback" ? [] : ["later"]);
+          expect(answer).not.toHaveBeenCalled();
+          expect(outcome).toMatchObject(mode === "pullback" ? { queueWithdrawn: true } : { suspended: true });
+        } else {
+          expect(outcome.ok).toBe(true);
+          expect(answer).toHaveBeenCalledTimes(1);
+          expect(listDeferredChronoSleeps(convId)).toEqual([]);
+          expect(queue.getQueuedMessageById(entry.id)).toBeUndefined();
+          if (mode === "late pullback") expect(await late).toBe(false);
+        }
+      } finally { hashes.mockRestore(); }
+    },
+  );
+
+  test.each(["retiming", "withdrawing"])("%s a queued wake during its successor handoff releases the reservation", async mode => {
+    const convId = id("retimed-wake");
+    create(convId, "openai", "gpt-5.6-sol");
+    let key: string | undefined;
+    let calls = 0;
+    const stream = (async () => {
+      if (++calls > 1) return {
+        text: "unexpected reply", thinking: "", stopReason: "stop", blocks: [], toolCalls: [], inputTokens: 10, outputTokens: 2,
+      };
+      key = (await pushQueuedMessage(convId, "after the turn", "next-turn")).id;
+      return {
+        text: "", thinking: "", stopReason: "tool_use", blocks: [],
+        toolCalls: [{ id: "chain-sleep", name: "chrono", input: { action: "sleep", duration: "10m" } }],
+        inputTokens: 10, outputTokens: 2,
+      };
+    }) as typeof streamMessage;
+    const store = await import("./conversations");
+    let edited = false;
+    const getAsync = store.getAsync;
+    const lookup = spyOn(store, "getAsync").mockImplementation(async conv => {
+      if (conv === convId && key && listDeferredChronoSleeps(conv).length && !edited) {
+        if (mode === "withdrawing") {
+          const queue = await import("./message-queue");
+          const saving = queue.pullBackQueuedMessage(key, () => undefined);
+          edited = !!saving;
+          await saving;
+        } else edited = updateQueuedMessage(key, "after the turn", "message-end");
+      }
+      return getAsync(conv);
+    });
+    try {
+      const events: Array<Record<string, unknown>> = [];
+      await orchestrateSendMessage(server(events) as never, null, undefined, convId, "sleep", Date.now(), callbacks(stream));
+      expect(events.findLast(event => event.type === "conversation_updated")).toMatchObject({
+        streamStopReason: "suspended", summary: { id: convId, streaming: false },
+      });
+      expect(edited).toBe(true);
+      expect(calls).toBe(1);
+      expect(isStreaming(convId)).toBe(false);
+      expect(listDeferredChronoSleeps(convId)[0]?.state).toBe("sleeping");
+      expect(getQueuedMessages(convId).map(entry => entry.text)).toEqual(mode === "retiming" ? ["after the turn"] : []);
+    } finally { lookup.mockRestore(); }
+  });
+
+  test.each(["remove", "add", "plain", "image"])(
+    "a text-only model checks the admitted queue attachment (%s)", async mode => {
+      const convId = id("queue-image-edit");
+      create(convId, "openai", "gpt-5.3-codex-spark");
+      const image = [{ mediaType: "image/png" as const, base64: "YWJj", sizeBytes: 3 }];
+      const entry = await pushQueuedMessage(convId, "first", "next-turn", mode === "remove" || mode === "image" ? image : undefined);
+      const answer = mock(async () => ({
+        text: "done", thinking: "", stopReason: "stop" as const, blocks: [{ type: "text" as const, text: "done" }],
+        toolCalls: [], inputTokens: 10, outputTokens: 2,
+      }));
+      const turn = orchestrateSendMessage(server() as never, null, undefined, convId, entry.text, Date.now(), callbacks(answer),
+        entry.images, { queueEntryId: entry.id });
+      if (mode === "remove" || mode === "add") {
+        expect(updateQueuedMessage(entry.id, "edited", entry.timing, mode === "add" ? image : undefined)).toBe(true);
+      }
+      const outcome = await turn;
+      const valid = mode === "remove" || mode === "plain";
+      expect(outcome.ok).toBe(valid);
+      expect(answer).toHaveBeenCalledTimes(valid ? 1 : 0);
+      if (valid) expect(JSON.stringify(get(convId)?.messages[0])).toContain(mode === "plain" ? "first" : "edited");
+      else expect(outcome.error).toContain("Image inputs are not supported");
+    },
+  );
+
   test.each(["sleep", "wait"] as const)("suspends a long Chrono %s without marking it unread, then resumes it before a user message", async (operation) => {
     const convId = id("deferred-chrono-sleep");
     create(convId, "openai", "gpt-5.6-sol");
