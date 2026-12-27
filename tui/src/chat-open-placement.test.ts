@@ -348,14 +348,23 @@ describe("scrolling through chat pages", () => {
 });
 
 describe("opening a chat", () => {
-  test("lays out a page of short exchanges in one pass", () => {
+  test.each([false, true])("lays out a page of short exchanges in one pass (streaming: %s)", streaming => {
     const state = chat();
     state.messages = older().slice(0, 16);
+    if (streaming) {
+      state.messages.push(user("new question"));
+      state.pendingAI = createPendingAI(Date.now(), state.model);
+      state.pendingAI.blocks.push({ type: "text", text: "hidden work ".repeat(2_000) });
+    }
     const layout = spyOn(conversation, "buildMessageLines");
     try {
       renderSilently(state);
       expect(layout).toHaveBeenCalledTimes(1);
       expect(rowOf(state, "older answer 7")).toBeGreaterThan(0);
+      if (streaming) {
+        expect(rowOf(state, "Working")).toBeGreaterThan(0);
+        expect(rowOf(state, "hidden work")).toBe(-1);
+      }
     } finally {
       layout.mockRestore();
     }

@@ -226,7 +226,9 @@ function buildDeferredHistorySuffix(
   const targetLines = Math.max(1, messageAreaHeight * DEFERRED_HISTORY_TARGET_VIEWPORTS);
   const chat = chatViewActive(state);
   const unread = state.conversationScroll.pendingRestore?.mode === "unread-response";
-  let startMessageIndex = chat && !state.pendingAI
+  // Chat hides the running reply behind at most a Working row. The same
+  // stored-turn estimate can fill the first frame while a chat streams.
+  let startMessageIndex = chat
     ? initialChatStart(state.messages, width, targetLines, unread ? messageAreaHeight : 0)
     : state.messages.length;
   if (startMessageIndex === state.messages.length) {
