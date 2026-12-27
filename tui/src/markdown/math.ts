@@ -391,7 +391,13 @@ interface InlineRender {
 // so private-use symbols survive and the number of formulas is unbounded.
 const INLINE_PLACEHOLDER = /\uE100(?:\uE100|(\d+)\uE101)/g;
 
-function renderInline(text: string, nbsp: boolean): InlineRender {
+/** Only the current paragraph survives to the next streaming frame. */
+export interface StreamingInlineMath {
+  previous?: ReadonlyMap<string, string>;
+  current?: Map<string, string>;
+}
+
+function renderInline(text: string, nbsp: boolean, stream?: StreamingInlineMath): InlineRender {
   const { fragments, escapedDollars } = scanMath(text);
   if (fragments.length === 0 && escapedDollars.length === 0) {
     const lines = text.split("\n");
@@ -432,7 +438,12 @@ function renderInline(text: string, nbsp: boolean): InlineRender {
     const sources = mathSources[mathSources.length - 1];
     const placeholder = "\uE100" + sources.length + "\uE101";
     sources.push(text.slice(fragment.start, fragment.end).replace(/(?<!\s)\s*\n\s*/g, " "));
-    rendered[rendered.length - 1] += inlineMath(fragment.tex, nbsp);
+    // Re-scan the delimiters and copy source on every edit. The Unicode
+    // layout of an identical TeX expression is independent of its neighbors.
+    const tex = fragment.tex;
+    const formula = stream?.current?.get(tex) ?? stream?.previous?.get(tex) ?? inlineMath(tex, nbsp);
+    if (stream) (stream.current ??= new Map()).set(tex, formula);
+    rendered[rendered.length - 1] += formula;
     raw[raw.length - 1] += placeholder;
     cursor = fragment.end;
   }
@@ -466,9 +477,9 @@ export function renderInlineMathChunks(lines: string[]): string[] {
  * renderInlineMathChunks plus per-line copy sources with math as TeX. Math
  * uses no-break spaces so wrapping only splits it after relations/operators.
  */
-export function renderInlineMathLines(lines: string[]): InlineRender {
+export function renderInlineMathLines(lines: string[], stream?: StreamingInlineMath): InlineRender {
   if (!lines.some(current => /[$\\]/.test(current))) return { lines, sources: lines.map(() => null) };
-  return renderInline(lines.join("\n"), true);
+  return renderInline(lines.join("\n"), true, stream);
 }
 
 // ── Display blocks ─────────────────────────────────────────────────────

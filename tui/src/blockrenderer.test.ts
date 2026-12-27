@@ -1,6 +1,7 @@
 import { heapStats } from "bun:jsc";
 import { describe, expect, spyOn, test } from "bun:test";
 import * as highlighting from "./markdown/highlight";
+import * as mathparse from "./markdown/mathparse";
 import * as formatting from "./markdown/formatting";
 import * as textwidth from "./textwidth";
 import {
@@ -222,6 +223,29 @@ describe("rehydrated block render caching", () => {
     update("\uE0F00\uE0F1\n\nliteral");
     update("$$x^2$$\n\nmath");
     update("\uE0F00\uE0F1\n\nliteral");
+  });
+
+  test("a streaming list rechecks delimiters but lays out only new inline formulas", () => {
+    const block: Block = { type: "text", text: "" };
+    paint(block);
+    const update = (text: string) => {
+      block.text = text;
+      const fresh = renderBlockCached({ ...block }, 80, [], [], false);
+      const parse = spyOn(mathparse, "parseMath");
+      try {
+        expect(paint(block)).toEqual(fresh);
+        return parse.mock.calls.length;
+      } finally {
+        parse.mockRestore();
+      }
+    };
+    const list = Array.from({ length: 45 }, (_, i) => "- Check $x_{" + i + "}(t)$ against $r^2$.\n").join("");
+    update(list);
+    expect(update(list + "- For \\(a")).toBe(0);
+    expect(update(block.text + "\n+b\\) with $r^2$.")).toBe(1);
+    expect(update(block.text.replace("x_{14}", "y_{14}"))).toBe(1);
+    update(block.text.replace("$x_{1}(t)$", "\\$5"));
+    update("**A** new paragraph $z^2$\n" + block.text);
   });
 
   test("punctuation moving off the final display leaves earlier formulas settled", () => {

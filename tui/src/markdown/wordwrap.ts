@@ -3,7 +3,7 @@ import { theme } from "../theme";
 import { formatMarkdownChunks, stripMarkdown, termWidth, wrapLongWord, isHorizontalRule } from "./formatting";
 import { FENCE_OPEN_RE, isFenceClose, renderCodeBlockWrapped, stripFenceIndent, type StreamingFence } from "./codeblocks";
 import { isTableLine, renderTableBlock, type StreamingTable } from "./tables";
-import { DISPLAY_PLACEHOLDER, extractDisplayMath, mathFenceTex, renderDisplayMath, renderInlineMathLines, type ExtractedDisplayMath } from "./math";
+import { DISPLAY_PLACEHOLDER, extractDisplayMath, mathFenceTex, renderDisplayMath, renderInlineMathLines, type ExtractedDisplayMath, type StreamingInlineMath } from "./math";
 import type { WrapCopyLine, WrapImage, WrapImageRow } from "../textwrap";
 import type { LinkSpan } from "../links";
 import { wrapLinkedParagraphs } from "./linkwrap";
@@ -56,6 +56,7 @@ export interface MarkdownWrapOptions {
   onStreamingFence?: (fence: StreamingFence) => void;
   previousTable?: StreamingTable;
   onStreamingTable?: (table: StreamingTable) => void;
+  inlineMath?: StreamingInlineMath;
   /**
    * Renders a display block (`tex` without delimiters, `source` the original
    * delimited fragment) as image rows, or returns null to keep the Unicode text.
@@ -265,7 +266,10 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
     }
 
     if (paragraphLines.length > 0) {
-      wrapParagraphBlock(paragraphLines, width, result, cont, join, copy, bgRestore, links, options.titles);
+      // A hard newline can still continue this paragraph. Blank lines
+      // and complete block separators already settle its rows.
+      const inlineMath = i + 1 >= inputLines.length ? options.inlineMath : undefined;
+      wrapParagraphBlock(paragraphLines, width, result, cont, join, copy, bgRestore, links, options.titles, inlineMath);
       continue;
     }
 
@@ -430,8 +434,9 @@ function wrapParagraphBlock(
   bgRestore?: string,
   links: LinkSpan[][] = [],
   titles?: ChatTitles,
+  inlineMath?: StreamingInlineMath,
 ): void {
-  const math = bgRestore != null ? renderInlineMathLines(paragraphs) : null;
+  const math = bgRestore != null ? renderInlineMathLines(paragraphs, inlineMath) : null;
   const shapedParagraphs = math?.lines ?? paragraphs;
   // A reply's headings, list items, quotes and indented lines wrap inside their shape.
   const shapes = bgRestore != null ? shapedParagraphs.map(lineShape) : shapedParagraphs.map(() => null);
