@@ -18,7 +18,7 @@ import {
 import type { ConversationSummary, DisplayEntry, Event } from "./protocol";
 import { render } from "./render";
 import { createInitialState, type RenderState } from "./state";
-import { showsBenchmarkChat } from "./testhelpers/benchmarkchat";
+import { benchmarkOpenMatcher, showsBenchmarkChat } from "./testhelpers/benchmarkchat";
 import { TerminalScreen } from "./testhelpers/terminalscreen";
 
 const daemon: DaemonActions = {
@@ -179,6 +179,47 @@ function shortOpeningWindow(): DisplayEntry[] {
 }
 
 describe("remote conversation open frames", () => {
+  test("perfbench pairs rapid reopens with their own paints even when replies arrive in reverse order", () => {
+    const event = (name: string, at: number, reqId: string, copy?: string, elapsedMs?: number) =>
+      ({ at, name, data: { convId: CONV, reqId, copy, elapsedMs } });
+    const events = [
+      event("tui_request", 99, "superseded"),
+      event("tui_request", 100, "remote"), event("conversation_switch", 101, "remote", "preview"),
+      event("tui_request", 101, "cached"), event("conversation_switch", 102, "cached", "current"),
+      event("tui_received", 102, "cached", undefined, 1), event("tui_received", 199, "remote", undefined, 99),
+      event("daemon_complete", 101, "cached"), event("daemon_complete", 141, "remote"),
+    ];
+    const match = benchmarkOpenMatcher(events);
+    const first = match({ id: CONV, pressed: 100, painted: 101 });
+    const next = match({ id: CONV, pressed: 101, painted: 103 });
+    // A remote preview can arrive early. A cached frame may reach the PTY after its confirmation.
+    expect(first).toMatchObject({ fromCopy: false, got: 199, answered: { data: { reqId: "remote" } } });
+    expect(next).toMatchObject({ fromCopy: true, got: 102, answered: { data: { reqId: "cached" } } });
+    expect(match({ id: CONV, pressed: 102, painted: 104 })).toBeNull();
+  });
+
+  test("perfbench bounds legacy timing estimates to the pressed chat's frame", () => {
+    const data = { convId: CONV, reqId: "legacy" };
+    const match = benchmarkOpenMatcher([
+      { at: 50, name: "tui_request", data },
+      { at: 51, name: "daemon_complete", data },
+      { at: 150, name: "tui_received", data: { ...data, elapsedMs: 100 } },
+    ]);
+    expect(match({ id: CONV, pressed: 10, painted: 12 })).toBeNull();
+    expect(match({ id: CONV, pressed: 50, painted: 52 })?.fromCopy).toBe(true);
+  });
+
+  test("an older build can still identify the copy before the PTY catches up", () => {
+    const data = { convId: CONV, reqId: "legacy" };
+    const match = benchmarkOpenMatcher([
+      { at: 100, name: "tui_request", data },
+      { at: 101, name: "conversation_switch", data: { convId: CONV, copy: "stale" } },
+      { at: 102, name: "tui_received", data: { ...data, elapsedMs: 2 } },
+      { at: 100, name: "daemon_complete", data },
+    ]);
+    expect(match({ id: CONV, pressed: 100, painted: 104 })?.fromCopy).toBe(true);
+  });
+
   test("perfbench waits through the title and spinner frames for the remote chat", () => {
     const screen = new TerminalScreen(50, 140);
     const open = new RemoteOpen(true, screen);

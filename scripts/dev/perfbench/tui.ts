@@ -5,7 +5,7 @@ import { loadavg } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { TerminalScreen } from "../../../tui/src/testhelpers/terminalscreen";
-import { showsBenchmarkChat as shows } from "../../../tui/src/testhelpers/benchmarkchat";
+import { benchmarkOpenMatcher, showsBenchmarkChat as shows } from "../../../tui/src/testhelpers/benchmarkchat";
 
 const repo = process.env.BENCH_REPO!;
 const only = (process.env.BENCH_ONLY ?? "").split(",").filter(Boolean);
@@ -411,22 +411,21 @@ if (existsSync(log)) writeFileSync(OUT.replace(/json$/, "tui.log"), readFileSync
 const daemonLog = readFileSync(join(runtimeDir(), "exocortex.log"), "utf8");
 writeFileSync(OUT.replace(/json$/, "log"), daemonLog);
 if (busySwitches.length) {
-  // Where a switch's time went, from both processes' logs (one clock): the request that belongs to it is the first after its press.
+  // Where a switch's time went, from both processes' logs on one clock.
   const events = `${existsSync(log) ? readFileSync(log, "utf8") : ""}\n${daemonLog}`.split("\n").flatMap(line => {
-    const [, at, name, json] = /^\[([^\]]+)\].*perf: (?:conversation_open )?(tui_request|daemon_complete|tui_received|tui_applied|event_loop_lag) (\{.*\})/.exec(line) ?? [];
+    const [, at, name, json] = /^\[([^\]]+)\].*perf: (?:conversation_open )?(tui_request|daemon_complete|tui_received|tui_applied|conversation_switch|event_loop_lag) (\{.*\})/.exec(line) ?? [];
     return at ? [{ at: Date.parse(at), name: name!, data: JSON.parse(json!) }] : [];
   });
   const stages = ["key to request", "waits for the daemon", "daemon answers", "answer to TUI", "apply and draw"];
+  const matchOpen = benchmarkOpenMatcher(events);
   const split = busySwitches.flatMap(({ pass, id, pressed, painted }) => {
-    const request = events.find(e => e.name === "tui_request" && e.data.convId === id && e.at >= pressed - 2);
-    const of = (name: string) => events.find(e => e.name === name && e.data.reqId === request?.data.reqId);
-    const answered = of("daemon_complete"), received = of("tui_received"), applied = of("tui_applied");
-    if (!request || !answered || !received) return [];
-    const got = request.at + received.data.elapsedMs, sent = request.at + answered.data.queueDelayMs + answered.data.durationMs;
-    // Painted before the answer came: from the copy in memory.
+    const match = matchOpen({ id, pressed, painted });
+    if (!match) return [];
+    const { request, answered, applied, got, fromCopy } = match;
+    const sent = request.at + answered.data.queueDelayMs + answered.data.durationMs;
     const ms = [request.at - pressed, answered.data.queueDelayMs, answered.data.durationMs, got - sent, applied?.data.totalMs ?? 0];
     const freezes = events.filter(e => e.name === "event_loop_lag" && e.at > pressed && e.at - e.data.lagMs - 1_000 < painted).flatMap(e => e.data.freezes);
-    return [{ pass, id, total: painted - pressed, fromCopy: painted < got, ms, answered: answered.data, freezes }];
+    return [{ pass, id, total: painted - pressed, fromCopy, ms, answered: answered.data, freezes }];
   });
   for (const pass of ["first", "again"]) stages.forEach((stage, i) => put(`  ${pass}, ${stage} ms`, split.filter(s => s.pass === pass).map(s => Math.max(0, s.ms[i]!))));
   console.log(`  painted from the copy in memory: ${split.filter(s => s.fromCopy).length} of ${split.length}. The slowest, stage by stage (${stages.join(" / ")}):`);

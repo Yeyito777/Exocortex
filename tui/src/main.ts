@@ -1397,7 +1397,8 @@ function noteSwitchPainted(): void {
   const paintMs = Math.round((performance.now() - pending.startedAt) * 10) / 10;
   if (paintMs < SLOW_SWITCH_PAINT_MS && !PERFORMANCE_PROFILING_ENABLED) return;
   log(paintMs >= SLOW_SWITCH_PAINT_MS ? "warn" : "info", `perf: conversation_switch ${JSON.stringify({
-    convId: pending.convId, input: pending.input, copy: preview ? "preview" : pending.copy, paintMs, messages: (preview ?? state).messages.length,
+    reqId: pending.reqId, convId: pending.convId, input: pending.input, copy: preview ? "preview" : pending.copy,
+    paintMs, messages: (preview ?? state).messages.length,
   })}`);
 }
 
