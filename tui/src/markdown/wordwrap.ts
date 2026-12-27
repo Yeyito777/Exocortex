@@ -1,7 +1,7 @@
 import type { ChatTitles } from "../chatrefs";
 import { theme } from "../theme";
 import { formatMarkdownChunks, stripMarkdown, termWidth, sliceByWidth, isHorizontalRule } from "./formatting";
-import { FENCE_OPEN_RE, isFenceClose, renderCodeBlockWrapped, stripFenceIndent } from "./codeblocks";
+import { FENCE_OPEN_RE, isFenceClose, renderCodeBlockWrapped, stripFenceIndent, type StreamingFence } from "./codeblocks";
 import { isTableLine, renderTableBlock } from "./tables";
 import { DISPLAY_PLACEHOLDER, extractDisplayMath, mathFenceTex, renderDisplayMath, renderInlineMathLines, type ExtractedDisplayMath } from "./math";
 import type { WrapCopyLine, WrapImage, WrapImageRow } from "../textwrap";
@@ -23,8 +23,10 @@ export interface MarkdownWrapResult {
 
 export interface MarkdownWrapOptions {
   titles?: ChatTitles;
-  /** A complete blank line outside a fence ends all paragraph-level formatting. */
+  /** A complete blank line or closing fence ends all paragraph-level formatting. */
   onStablePrefix?: (offset: number, rows: number) => void;
+  previousFence?: StreamingFence;
+  onStreamingFence?: (fence: StreamingFence) => void;
   /**
    * Renders a display block (`tex` without delimiters, `source` the original
    * delimited fragment) as image rows, or returns null to keep the Unicode text.
@@ -162,11 +164,18 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
         pushDisplayMath({ tex, source: [fence + language, ...codeLines, fence].join("\n"), prefix: openingIndent, trailing: "" });
         continue;
       }
-      const rendered = renderCodeBlockWrapped(codeLines, language, width);
+      const rendered = renderCodeBlockWrapped(codeLines, language, width, options.previousFence);
       result.push(...rendered.lines);
       cont.push(...rendered.cont);
       join.push(...rendered.join);
       copy.push(...rendered.copy);
+      // Until a newline follows the closing ticks they could become code again.
+      if (!closed || i === inputLines.length) {
+        options.onStreamingFence?.({ language, lines: rendered.lines, copy: rendered.copy });
+      } else if (!sawMathFence) {
+        stableEnd = i;
+        stableRows = result.length;
+      }
       continue;
     }
 

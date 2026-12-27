@@ -1,5 +1,6 @@
 import { heapStats } from "bun:jsc";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import * as highlighting from "./markdown/highlight";
 import {
   renderAdaptiveUserMessageRows,
   renderBlockCached,
@@ -91,6 +92,31 @@ describe("rehydrated block render caching", () => {
       update(lead + open + "\nx\n\n");
       update(block.text + "y\n" + close);
     }
+  });
+
+  test("a streaming fence highlights only changed chunks and settles at its closing newline", () => {
+    const block: Block = { type: "text", text: "\n" };
+    paint(block, 36);
+    const body = Array.from({ length: 150 }, (_, i) => "  const value" + i + " = 10;\n").join("");
+    const lead = "  ```ts\n" + body;
+    const update = (text: string, width = 36) => {
+      block.text = text;
+      const expected = renderBlockCached({ ...block }, width, [], [], false);
+      const highlight = spyOn(highlighting, "highlightLine");
+      try {
+        expect(paint(block, width)).toEqual(expected);
+        return highlight.mock.calls.length;
+      } finally {
+        highlight.mockRestore();
+      }
+    };
+    update(lead + "  const tail");
+    expect(update(block.text + " = 1;")).toBe(1);
+    expect(update(block.text + "\n  ```\n")).toBe(0);
+    expect(update(block.text + "next paragraph")).toBe(0);
+    update(lead.replace("ts", "py") + "  # Changed language");
+    update(block.text.replace("value9", "different"), 14);
+    update(block.text + " and width", 14);
   });
 
   test("reuses presentation after JSON reload without reusing mutable blocks", () => {

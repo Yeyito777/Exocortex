@@ -13,6 +13,13 @@ export interface CodeBlockRenderResult {
   copy: WrapCopyLine[];
 }
 
+/** The open fence from the preceding frame, at the same width. */
+export interface StreamingFence {
+  language: string;
+  lines: string[];
+  copy: WrapCopyLine[];
+}
+
 // ANSI color codes (syntax-highlight-specific, not in theme)
 const FG_SYN_GUTTER = hexToAnsi("#374150"); // gutter char color
 const FG_SYN_LABEL = hexToAnsi("#505a69");  // dim label for language name
@@ -72,13 +79,15 @@ export function stripFenceIndent(line: string, openingIndent: string): string {
 export function renderCodeBlockWrapped(
   codeLines: string[],
   language: string,
-  maxWidth: number
+  maxWidth: number,
+  previous?: StreamingFence,
 ): CodeBlockRenderResult {
   const lines: string[] = [];
   const cont: boolean[] = [];
   const join: string[] = [];
   const copy: WrapCopyLine[] = [];
   const hasLang = language && isLanguageSupported(language);
+  const prior = previous?.language === language ? previous : undefined;
   const displayLang = language || "";
   const gutterPrefix = FG_SYN_GUTTER + CODE_GUTTER + " ";
   const codeWidth = Math.max(1, maxWidth - 2);
@@ -105,6 +114,13 @@ export function renderCodeBlockWrapped(
     const chunks = breakCodeLine(line, codeWidth);
     for (let i = 0; i < chunks.length; i++) {
       const chunk = chunks[i];
+      // Highlighting is local to one wrapped chunk. Its continuation
+      // status can change even when its text and colors stay the same.
+      const row = lines.length;
+      if (prior?.copy[row]?.text === chunk) {
+        push(prior.lines[row], i > 0, prior.copy[row]);
+        continue;
+      }
       const rendered = hasLang
         ? gutterPrefix + highlightLine(chunk, language)
         : gutterPrefix + FG_WHITE + chunk;

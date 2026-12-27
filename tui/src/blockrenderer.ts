@@ -21,7 +21,7 @@ import { createDisplayMathImageRenderer, mathImageCacheKey, mathImageGeneration,
 import { renderToolCallLogicalLines, type ToolCallLogicalLine } from "./toolcalllogical";
 import { resolveToolDisplay } from "./toolstyles";
 import { chronoCallLine, formatChronoProgress, type ChronoCallProgress } from "@exocortex/shared/chrono";
-import { CODE_GUTTER } from "./markdown/codeblocks";
+import { CODE_GUTTER, type StreamingFence } from "./markdown/codeblocks";
 import { formatMarkdownChunks } from "./markdown/formatting";
 import { mayContainDisplayMath } from "./markdown/math";
 import { highlightLine } from "./markdown/highlight";
@@ -35,11 +35,13 @@ interface MarkdownPrefix {
 interface MarkdownStream {
   previous?: BlockCacheEntry;
   prefix?: MarkdownPrefix;
+  fence?: StreamingFence;
 }
 
 interface BlockCacheEntry {
   titles?: ChatTitles;
   prefix?: MarkdownPrefix;
+  fence?: StreamingFence;
   /** Exact mutable source content at render time (detects rewrites, not just growth). */
   contentKey: string;
   /** The block fields `contentKey` was derived from, compared by identity first. */
@@ -514,6 +516,7 @@ export function renderBlockCached(
   const result = renderBlock(block, contentWidth, toolRegistry, externalToolStyles, showToolOutput, toolCallErrored, math, chronoView, oneRow, stream, titles);
   const entry: BlockCacheEntry = {
     prefix: stream?.prefix,
+    fence: stream?.fence,
     titles,
     contentKey,
     sourceRefs,
@@ -612,6 +615,8 @@ function renderBlock(
         const md = markdownWordWrap(text.slice(offset), contentWidth, theme.reset, {
           displayMath: math?.render,
           titles,
+          previousFence: stream?.previous?.fence,
+          onStreamingFence: stream ? fence => { stream.fence = fence; } : undefined,
           onStablePrefix: incremental ? (end, rows) => {
             incremental.prefix = { text: text.slice(0, offset + end), rows: lines.length + rows };
           } : undefined,
