@@ -6,7 +6,7 @@ import { streamMessage } from "./api";
 import { buildConversationApiContext } from "./context-compaction";
 import * as loader from "./conversation-loader";
 import * as convStore from "./conversations";
-import { archiveWindow, isRecentPart } from "./conversation-window";
+import { archivedUserCount, archiveWindow, isRecentPart } from "./conversation-window";
 import { SHORT_LOAD_MIN_ROWS } from "./load-start";
 import { isRealUserMessage, type ApiMessage, type StoredMessage } from "./messages";
 import { orchestrateSendMessage } from "./orchestrator";
@@ -63,9 +63,17 @@ function holdAdmission() {
   return { reached: reached.promise, go: go.resolve };
 }
 
+// A small fixture has 50 prompts. The most recent 20 are still in memory.
+const olderPrompt = 20;
+async function forUnwind(label: string): Promise<string> {
+  const id = await longChat(label);
+  const conv = (await convStore.getAsync(id))!;
+  expect(archivedUserCount(conv.messages)).toBeGreaterThan(olderPrompt);
+  return id;
+}
+
 test("an unwind to an older prompt while a turn is starting waits for it, and stops it", async () => {
-  const id = await longChat("admission");
-  await convStore.getAsync(id);
+  const id = await forUnwind("admission");
   const { reached, go } = holdAdmission();
   let asked: ApiMessage[] = [];
   const running = send(id, "the new prompt", async (_p: unknown, messages: ApiMessage[], _model: unknown, _callbacks: unknown, options: any) => {
@@ -73,11 +81,11 @@ test("an unwind to an older prompt while a turn is starting waits for it, and st
     return new Promise((_, reject) => { options.signal.addEventListener("abort", () => reject(new Error("aborted"))); if (options.signal.aborted) reject(new Error("aborted")); });
   });
   await reached;
-  const target = persistence.load(id)!.messages.filter(isRealUserMessage)[40]!;
+  const target = persistence.load(id)!.messages.filter(isRealUserMessage)[olderPrompt]!;
   const handoff = spyOn(streaming, "isStreamHandoffActive");
   spies.push(handoff);
   let settled = false;
-  const unwinding = convStore.unwindTo(id, 40, undefined, target.metadata!.startedAt!).finally(() => { settled = true; });
+  const unwinding = convStore.unwindTo(id, olderPrompt, undefined, target.metadata!.startedAt!).finally(() => { settled = true; });
   // The unwind should still be waiting on the same handoff on its second poll.
   try {
     for (let i = 0; i < 200 && !settled && handoff.mock.calls.length < 2; i++) await Bun.sleep(5);
@@ -93,7 +101,7 @@ test("an unwind to an older prompt while a turn is starting waits for it, and st
   expect(unwound).toMatchObject({ status: "applied" });
   expect(outcome).toMatchObject({ ok: false, aborted: true });
   if (asked.length) expect(TOLD(asked.at(-1)!.content)).toContain("the new prompt");
-  expect(stored.filter(isRealUserMessage)).toHaveLength(40);
+  expect(stored.filter(isRealUserMessage)).toHaveLength(olderPrompt);
   expect(TOLD((await ask(id, "from there")).at(-1)!.content)).toContain("from there");
 }, 60_000);
 
@@ -145,30 +153,28 @@ for (const [what, meanwhile, ends] of [
 }, 60_000);
 
 test("an unwind while a starting turn loads all of the chat", async () => {
-  const id = await longChat("both-load");
-  await convStore.getAsync(id);
+  const id = await forUnwind("both-load");
   convStore.setModel(id, "openai", "gpt-6.1-sol" as never, "high", false);
   const users = persistence.load(id)!.messages.filter(isRealUserMessage), held = holdWholeLoad();
   const running = send(id, "carry on", async () => ({ ...reply(id, "ok"), assistantProviderData: undefined }));
   await held.reached;
-  const unwinding = convStore.unwindTo(id, 40, undefined, users[40]!.metadata!.startedAt!);
+  const unwinding = convStore.unwindTo(id, olderPrompt, undefined, users[olderPrompt]!.metadata!.startedAt!);
   held.go();
   // The unwind came before the turn's own check for one.
   expect((await running).error).toContain("unwind");
   expect(await unwinding).toMatchObject({ status: "applied" });
   await evict();
-  expect(persistence.load(id)!.messages.filter(isRealUserMessage)).toHaveLength(40);
+  expect(persistence.load(id)!.messages.filter(isRealUserMessage)).toHaveLength(olderPrompt);
   expect(TOLD((await ask(id, "from there")).at(-1)!.content)).toContain("from there");
 }, 60_000);
 
 test("a message sent and one queued while an unwind of a running turn loads the chat", async () => {
-  const id = await longChat("unwind-send");
-  await convStore.getAsync(id);
+  const id = await forUnwind("unwind-send");
   const users = persistence.load(id)!.messages.filter(isRealUserMessage);
   let unwound!: Promise<unknown>, held!: ReturnType<typeof holdWholeLoad>;
   const running = send(id, "running", async (_p: unknown, _m: unknown, _model: unknown, _c: unknown, options: any) => {
     const aborted = new Promise((_, reject) => options.signal.addEventListener("abort", () => reject(new Error("aborted"))));
-    unwound = convStore.unwindTo(id, 40, undefined, users[40]!.metadata!.startedAt!);
+    unwound = convStore.unwindTo(id, olderPrompt, undefined, users[olderPrompt]!.metadata!.startedAt!);
     return aborted;
   });
   await running;
@@ -183,7 +189,7 @@ test("a message sent and one queued while an unwind of a running turn loads the 
   convStore.removeQueuedMessageById("wake-1");
   const asked = await ask(id, "from there");
   expect(TOLD(asked.at(-1)!.content)).toContain("from there");
-  expect(persistence.load(id)!.messages.filter(isRealUserMessage)).toHaveLength(41);
+  expect(persistence.load(id)!.messages.filter(isRealUserMessage)).toHaveLength(olderPrompt + 1);
 }, 60_000);
 
 test("a Claude session that is gone is replaced from the whole chat by the real provider code", async () => {

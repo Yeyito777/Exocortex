@@ -7,7 +7,7 @@ import { streamMessage } from "./api";
 import * as convStore from "./conversations";
 import * as persistence from "./persistence";
 import { prepareBtwRun } from "./btw/runner";
-import { isRecentPart, storedMessageCount } from "./conversation-window";
+import { archivedUserCount, isRecentPart, storedMessageCount } from "./conversation-window";
 import { loadConversationOffThread } from "./conversation-loader";
 import { SHORT_LOAD_MIN_ROWS } from "./load-start";
 import { GOAL_NOTICE_KIND, isRealUserMessage, type ApiMessage, type Conversation, type StoredMessage } from "./messages";
@@ -27,7 +27,10 @@ const cached = (id: string): Conversation => convStore.getCached(id)!;
 
 afterEach(async () => {
   wholeLoads(false);
-  for (const id of IDS.splice(0)) convStore.remove(id);
+  // No case undoes cleanup. Release the rows (including a 9 MB answer)
+  // before the next chat starts.
+  for (const id of IDS.splice(0)) convStore.purge(id);
+  await convStore.allStored();
 });
 
 /** Everything a client is sent, and nothing to send it to. */
@@ -417,7 +420,8 @@ test("unwinding to an older prompt loads the chat, also during a turn", async ()
   const id = await longChat("unwind-older");
   await convStore.getAsync(id);
   expect(isRecentPart(cached(id).messages)).toBe(true);
-  const all = users(id), target = 40;
+  const all = users(id), target = 20;
+  expect(archivedUserCount(cached(id).messages)).toBeGreaterThan(target);
   const result = (await convStore.unwindTo(id, target, undefined, all[target]!.metadata!.startedAt))!;
   expect(result).toMatchObject({ status: "applied", contextTokens: all[target]!.contextCheckpoint!.contextTokens });
   expect(users(id)).toHaveLength(target);
@@ -427,6 +431,7 @@ test("unwinding to an older prompt loads the chat, also during a turn", async ()
   let stop!: Promise<unknown>, refused: unknown;
   const prompts = users(busy);
   const running = await turn(busy, "running", async (_messages, options, callbacks) => {
+    expect(archivedUserCount(cached(busy).messages)).toBeGreaterThan(target);
     callbacks.onBlockStart("text"); callbacks.onText?.("half an answer");
     // One that is not there does not stop the turn.
     refused = await convStore.unwindTo(busy, target, undefined, 1);

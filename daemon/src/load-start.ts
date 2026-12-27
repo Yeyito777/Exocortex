@@ -24,8 +24,8 @@ import { archiveWindow } from "./conversation-window";
 // smaller windows. The writer and both loader workers need the same sizes.
 const smallFixtures = process.env.EXOCORTEX_TEST === "1" && process.env.EXOCORTEX_TEST_SMALL_WINDOWS === "1";
 /** Rows a short load leaves in memory at least; it pays only for chats clearly longer. */
-export const SHORT_LOAD_ROWS = smallFixtures ? 500 : 2_000;
-export const SHORT_LOAD_MIN_ROWS = smallFixtures ? 750 : 3_000;
+export const SHORT_LOAD_ROWS = smallFixtures ? 200 : 2_000;
+export const SHORT_LOAD_MIN_ROWS = smallFixtures ? 300 : 3_000;
 
 /** A record kept in store_metadata, with the checksum of the prompt it belongs to. */
 export interface LeftLoadStart { start: ConversationLoadStart; prompt: string }
