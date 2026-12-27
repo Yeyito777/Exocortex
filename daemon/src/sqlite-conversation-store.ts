@@ -3625,14 +3625,35 @@ export class SqliteConversationStore implements ConversationRepository {
 
   saveQueuedMessages(messages: PersistedQueuedMessage[]): void {
     this.db.transaction(() => {
-      this.db.query("DELETE FROM queued_messages").run();
-      messages.forEach((message, position) => {
+      // Each save is a complete snapshot, including after a refusal or
+      // unwind. Compare against storage inside this transaction. Appending
+      // or taking the last item back need not rewrite earlier attachments.
+      let prefix = 0;
+      if (messages.length) {
+        const positions = this.db.query<{ id: string; position: number }, []>("SELECT id, position FROM queued_messages ORDER BY position, id").all();
+        // A gap or duplicate position calls for a full rebuild. Compare the
+        // payload in SQLite so old image bytes don't come back into JS.
+        if (positions.every((row, index) => row.position === index)) {
+          const matches = this.db.query(`
+            SELECT 1 FROM queued_messages WHERE id=? AND conversation_id=? AND timing=? AND source=? AND created_at=? AND payload_json=?
+          `);
+          for (const row of positions) {
+            const next = messages[prefix];
+            if (!next || row.id !== next.id || !matches.get(next.id, next.convId, next.timing, next.source, next.createdAt, JSON.stringify(next))) break;
+            prefix++;
+          }
+        }
+      }
+      if (prefix) this.db.query("DELETE FROM queued_messages WHERE position>=?").run(prefix);
+      else this.db.query("DELETE FROM queued_messages").run();
+      for (let position = prefix; position < messages.length; position++) {
+        const message = messages[position]!;
         this.db.query(`
           INSERT INTO queued_messages(id, conversation_id, position, timing, source, created_at, payload_json)
           VALUES (?, ?, ?, ?, ?, ?, ?)
         `).run(message.id, message.convId, position, message.timing, message.source, message.createdAt, JSON.stringify(message));
-      });
-    })();
+      }
+    }).immediate();
   }
 
   loadConversationBtwState(): ConversationBtwPersistenceState {

@@ -58,6 +58,34 @@ test("startup reads the live conversation list once for summaries, counts, and u
   store.close();
 });
 
+test("a queue change preserves the identical prefix and atomically replaces the remaining positions", () => {
+  const store = new SqliteConversationStore({ path: pathFor("queue-prefix").path });
+  const entry = (id: string) => ({ id, convId: "chat", text: id, timing: "message-end" as const, source: "daemon" as const, createdAt: 1 });
+  const first = { ...entry("a"), text: "x".repeat(128 * 1024) };
+  const b = entry("b"), c = entry("c");
+  try {
+    store.saveQueuedMessages([first, b]);
+    store.db.exec(`
+      CREATE TABLE touched (id TEXT);
+      CREATE TRIGGER track_deleted AFTER DELETE ON queued_messages BEGIN INSERT INTO touched VALUES (OLD.id); END;
+    `);
+    store.saveQueuedMessages([{ ...first }, { ...b }, c]);
+    store.saveQueuedMessages([first, b]);
+    expect(store.db.query("SELECT id FROM touched").all()).toEqual([{ id: "c" }]);
+    const edited = { ...b, subagentNotificationId: "receipt" };
+    store.saveQueuedMessages([first, edited, c]);
+    expect(store.loadQueuedMessages()).toEqual([first, edited, c]);
+    expect(() => store.saveQueuedMessages([first, c, c])).toThrow(/UNIQUE/);
+    expect(store.loadQueuedMessages()).toEqual([first, edited, c]);
+    store.saveQueuedMessages([first, c, edited]);
+    expect(store.loadQueuedMessages()).toEqual([first, c, edited]);
+    // Recover even a stale duplicate position left in an old snapshot.
+    store.db.run("UPDATE queued_messages SET position=1 WHERE id='b'");
+    store.saveQueuedMessages([first, edited]);
+    expect(store.loadQueuedMessages()).toEqual([first, edited]);
+  } finally { store.close(); }
+});
+
 test("Ultrafast survives reopen, summaries, display pages, and direct clone", () => {
   const { path } = pathFor("ultrafast");
   let store = new SqliteConversationStore({ path });
