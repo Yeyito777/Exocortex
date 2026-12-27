@@ -715,6 +715,29 @@ describe("minimal native exo", () => {
   test("abort survives slow and refused writes", () =>
     runSqliteCases(join(import.meta.dir, "exo-abort.cases.ts"), 6, { stores: ["writer"] }), 60_000);
 
+  test.each(["spawn", "message", "abort"])("Stop during caller lookup prevents a late %s", async action => {
+    const h = harness();
+    const caller = parent(), target = parent();
+    const job = new AbortController(), stop = new AbortController();
+    conversations.setActiveJob(target.id, job, Date.now());
+    const input = action === "abort" ? { abort: target.id }
+      : action === "message" ? { message: { conversation: target.id, text: "late" } }
+        : { subagent: "late" };
+    // execute has checked the signal, but its asynchronous parent read has
+    // not returned yet. Nothing has been queued, created or stopped.
+    const pending = h.runtime.execute(input, caller.id, stop.signal);
+    stop.abort();
+    try {
+      await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+      expect(h.runTurn).not.toHaveBeenCalled();
+      expect(h.beginParentNotification).not.toHaveBeenCalled();
+      expect(conversations.getQueuedMessages(target.id)).toEqual([]);
+      expect(job.signal.aborted).toBe(false);
+    } finally {
+      conversations.clearQueuedMessages(target.id);
+    }
+  });
+
   test("abort targets exactly one conversation and rejects self/missing targets", async () => {
     const h = harness();
     const p = parent();

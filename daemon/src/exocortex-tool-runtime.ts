@@ -402,6 +402,8 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
         if (!spawning && input.args !== undefined) throw new Error("args is only available with subagent.");
         if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
         const parent = parentId ? await convStore.getAsync(parentId) : undefined;
+        // Stop can win while loading the caller, before any command has run.
+        if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
 
         if (input.restart !== undefined) {
           if (!parentId || !parent) throw new Error("restart requires an active conversation.");
