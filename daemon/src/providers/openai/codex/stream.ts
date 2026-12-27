@@ -196,8 +196,10 @@ export function discardUnfinishedText(state: CodexStreamState): ContentBlock[] {
   if (state.answerBoundary) {
     kept.push({ type: "text", text: state.pendingText });
   } else {
-    for (const itemId of [state.thinkingItem, state.textItem]) {
-      if (itemId === null) continue;
+    // The disconnect can follow item/started before the first delta.
+    // A split item with a committed prefix is not an unfinished live item.
+    for (const [itemId, streamed] of state.streamed) {
+      if (streamed !== "" && itemId !== state.thinkingItem && itemId !== state.textItem) continue;
       state.retryItem = itemId;
       retireTextItem(state, itemId);
     }
@@ -504,6 +506,7 @@ function handleItemStarted(state: CodexStreamState, item: Json): void {
       if (state.retryItem !== id) return;
       state.streamed.delete(id);
     }
+    if (id && !state.streamed.has(id)) state.streamed.set(id, "");
     if (item.type === "agentMessage") noteTextStart(state, id, item);
     noteRequestOutput(state);
     state.callbacks.onActivity?.();

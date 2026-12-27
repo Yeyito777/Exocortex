@@ -795,11 +795,13 @@ describe("Codex turns on the app-server", () => {
     expect(result.text).toBe("Looking.\n\nThe answer is forty-two.");
   });
 
-  test.each(["agentMessage", "reasoning"] as const)("late %s frames cannot bring an abandoned item back into a retry", async type => {
+  test.each([
+    ["agentMessage", true], ["agentMessage", false], ["reasoning", true], ["reasoning", false],
+  ] as const)("late %s frames cannot bring an abandoned item back into a retry (first delta received: %s)", async (type, received) => {
     const delta = type === "agentMessage" ? "item/agentMessage/delta" : "item/reasoning/summaryTextDelta";
     const complete = (id: string, value: string) => ({ item: type === "agentMessage" ? { type, id, text: value } : { type, id, summary: [value] } });
     useScriptedServer([
-      [delta, { itemId: "old", delta: "Drop" }],
+      received ? [delta, { itemId: "old", delta: "Drop" }] : ["item/started", { item: { type, id: "old" } }],
       ["error", { willRetry: true, error: { message: "Reconnecting..." } }],
       [delta, { itemId: "current", delta: "Ret" }],
       ["item/started", { item: { type, id: "old" } }],
