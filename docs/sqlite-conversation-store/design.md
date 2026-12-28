@@ -103,6 +103,12 @@ writing stays: the worker, scripts, tests and the migration use it.
 Remove `wholeChatLoads` with it, if nobody had to set it: it turns off the
 [short loads of Claude chats](../async-conversation-loading.md#the-recent-part-of-a-claude-chat).
 
+On Dec 28 2026 Linux had passed: 33 starts in five days, none of those lines in
+the log since Dec 24, `quick_check` ok. macOS had not: the Mac in daily use has
+run Linux since Dec 25, so the writer that checkpoints itself had at most two days
+there, and no test starts it that way. Both settings stay until macOS has had its
+three days.
+
 Connection policy:
 
 - `journal_mode=WAL`
