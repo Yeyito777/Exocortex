@@ -886,6 +886,8 @@ interface PaintedBottom {
   viewStart: number;
   key: string;
   working: boolean;
+  /** The reply is held at its first row until Working leaves and it fits. */
+  anchored?: boolean;
   /** In a short chat the text stays put. Fade the spinner in the row it vacated. */
   spinner?: { row: number; line: string; fadingSince?: number };
 }
@@ -1719,7 +1721,7 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
       state.search.savedScrollOffset = pinBottomRelativeScrollOffset(state.search.savedScrollOffset, prevTotal, totalLines);
     }
   }
-  const scrollPinDelta = state.scrollOffset - unpinnedScrollOffset;
+  let scrollPinDelta = state.scrollOffset - unpinnedScrollOffset;
 
   // Cache layout for scroll and mouse functions
   state.layout.totalLines = totalLines;
@@ -1794,6 +1796,7 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
     return 0;
   };
   let bottom: PaintedBottom | undefined;
+  let topGlide: number | undefined;
   if (smooth) {
     const maxOffset = Math.max(0, totalLines - messageAreaHeight);
     const logical = Math.min(state.scrollOffset, maxOffset);
@@ -1814,19 +1817,33 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
     const before = bottomBefore.get(state);
     if (before?.context === context) {
       const rows = maxOffset - before.viewStart;
-      const landing = scrollUpdate.landed && rows > logical;
+      const landing = !before.anchored && scrollUpdate.landed && rows > logical;
       const leaving = before.working && bottom && !working && rows < 0;
       if ((landing || leaving) && before.key === topRowsKey(allLines, before.viewStart)) {
+        if (before.anchored) {
+          // A snapped anchor has no scroll grid. Rebase at the new bottom:
+          // rows already measures the full move from that anchor, pinning included.
+          smooth.layout(0, maxOffset, 0, messageAreaHeight, context);
+          scrollPinDelta = 0;
+        }
         smooth.arrive(rows, arrivalDurationMs(rows - logical));
       }
       if (bottom && !working && !scrollUpdate.landed && maxOffset === 0) bottom.spinner = before.spinner;
     }
     if (scrollUpdate.topAnchorRow === null || smooth.arriving()) {
-      const target = scrollUpdate.topAnchorRow === null ? logical : Math.min(maxOffset, logical + rowsWrappedAboveAnchor(scrollUpdate.topAnchorRow));
+      // If the reply starts beside the panel, both ends of the glide wrap
+      // from the top. Switching to bottom alignment would drop the first
+      // rows just as the reply lands.
+      const anchor = scrollUpdate.topAnchorRow;
+      if (anchor !== null && anchor < taskPanelFlowHeight) topGlide = anchor;
+      topAnchored = topGlide !== undefined;
+      const target = anchor === null || topAnchored ? logical : Math.min(maxOffset, logical + rowsWrappedAboveAnchor(anchor));
       viewStart = getViewStartFor(totalLines, messageAreaHeight, smooth.layout(target, maxOffset, scrollPinDelta, messageAreaHeight, context));
-      topAnchored = false;
     } else {
       smooth.snap(logical);
+      if (working) {
+        bottom = { context, viewStart, key: topRowsKey(allLines, viewStart), working: true, anchored: true };
+      }
     }
   }
   const preserveViewportTop = topAnchored;
@@ -2189,6 +2206,7 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
     ),
     scrollRegion,
     viewStart,
+    topGlide,
     // The rows beside the Tasks panel re-wrap as the history moves under it.
     reflowRows: panelFlowHeight > 0 ? { start: messageAreaStart, end: messageAreaStart + panelFlowHeight - 1 } : null,
     liveFrom: liveTurnScreenRow(state, messageBounds, lineAnchors, viewportRows, messageAreaStart),

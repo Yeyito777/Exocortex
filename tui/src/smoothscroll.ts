@@ -303,8 +303,13 @@ export class SmoothScroller {
         this.addTerm(-step, time);
       }
     }
+    // A short chat growing past the pane fills blank rows with the reply.
+    // Paint them before asking for the first region scroll, or too few rows
+    // match and afterFlush replaces the arrival with a repaint and a jump.
+    // main.ts lays out the next row in the same write.
+    const grid = this.glideMs !== this.durationMs && this.grid === maxOffset
+      ? this.grid : this.gridFor(time, maxOffset);
     this.glideMs = this.durationMs;
-    const grid = this.gridFor(time, maxOffset);
     this.expectedShift = this.grid - grid;
     this.base -= grid - this.grid;
     this.pendingDelta -= grid - this.grid;

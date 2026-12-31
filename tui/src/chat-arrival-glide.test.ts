@@ -92,6 +92,46 @@ describe("a message landing in the chat while he reads the last one", () => {
     });
   }
 
+  for (const first of [true, false]) for (const pad of [false, true]) {
+    test(`a tall ${first ? "first" : "next"} reply glides from a short chat to its first line${pad ? ", scratchpad open" : ""}`, () => {
+      const state = chat(true);
+      if (pad) withScratchpad(state);
+      state.messages = [user("Cpu line 0", T - 60_000)];
+      if (!first) state.messages.push(sent("A short reply", T - 30_000));
+      screen.feed(captureRender(state));
+      expect(screen.plainRows().join("")).toContain("Working");
+      const { out, drawn } = arrive(state, para("New", 30));
+      expect(screen.plainRows()[2]).toContain("New line 0");
+      const prompt = drawn.get("Cpu line 0")!;
+      expect(prompt[1]).toBeCloseTo(prompt[0]!);
+      const way = drawn.get("New line 0")!;
+      expect(glides(out)).toHaveLength(2);
+      expect(way[0]! - way[6]!).toBeLessThan(0.3);
+      expect(Math.max(...steps(way).map(Math.abs))).toBeLessThan(0.3);
+      expect(way.at(-1)).toBe(2);
+      expect(smoothScrollerFor(state)!.busy()).toBe(false);
+    });
+  }
+
+  test("loading older replies above Working keeps the current prompt in place", () => {
+    const state = chat(true);
+    state.messages = [user("Newest prompt", T - 60_000)];
+    state.historyHasOlder = true;
+    screen.feed(captureRender(state));
+    const prompt = () => screen.plainRows().findIndex(row => row.includes("Newest prompt"));
+    const before = prompt();
+    expect(before).toBeGreaterThan(0);
+    preserveViewportAcrossHistoryMutation(state, () => {
+      state.historyHasOlder = false;
+      state.messages = [user("Old prompt", T - 180_000), sent(para("Old", 30), T - 120_000), ...state.messages];
+    });
+    const frame = captureRender(state);
+    screen.feed(frame);
+    expect(glides(frame)).toEqual([]);
+    expect(prompt()).toBe(before);
+    expect(state.scrollOffset).toBe(0);
+  });
+
   test("scrolled up, nothing moves", () => {
     const state = chat(true);
     screen.feed(captureRender(state));
@@ -133,6 +173,32 @@ describe("the Working row leaving Chat after the reply", () => {
       expect(way.at(-1)).toBe(before + 2);
       expect(smooth.busy()).toBe(false);
       expect(screen.plainRows().join("")).not.toContain("Working");
+    });
+  }
+
+  for (const refresh of [false, true]) {
+    test(`when only Working overflows, the held reply settles one row${refresh ? " after a history rebuild" : ""}`, () => {
+      const state = chat(true);
+      state.rows = 29;
+      screen = new TerminalScreen(state.rows, state.cols);
+      arrive(state, para("New", 9));
+      expect(state.scrollOffset).toBe(1);
+      expect(screen.plainRows()[2]).toContain("New line 0");
+      state.pendingAI = null;
+      if (refresh) preserveViewportAcrossHistoryMutation(state, () => {
+        state.messages = state.messages.map(message => ({ ...message }));
+      });
+      const smooth = smoothScrollerFor(state)!;
+      const way = [];
+      for (let t = 0; t <= 400; t += 4) {
+        screen.feed(captureRender(state));
+        way.push(screen.plainRows().findIndex(row => row.includes("New line 0")) + smooth.drawnOffset());
+        now += 4;
+      }
+      expect(way[0]).toBe(2);
+      expect(Math.max(...steps(way).map(Math.abs))).toBeLessThan(0.04);
+      expect(way.at(-1)).toBe(3);
+      expect(smooth.busy()).toBe(false);
     });
   }
 
