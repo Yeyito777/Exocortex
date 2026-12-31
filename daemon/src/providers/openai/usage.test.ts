@@ -178,6 +178,47 @@ describe("OpenAI usage header parsing", () => {
     }
   });
 
+  test("a newer weekly-only header clears even an unseen five-hour limit from a delayed refresh", async () => {
+    const details = Promise.withResolvers<Response>();
+    setOpenAIUsageFetchForTest(async input => {
+      if (!String(input).endsWith("/wham/usage")) return details.promise;
+      return Response.json({ rate_limit: {
+        primary_window: { used_percent: 100, reset_after_seconds: 500 },
+        secondary_window: { used_percent: 48, reset_after_seconds: 600 },
+      } });
+    });
+
+    const refresh = usageLimitResetAt({ accessToken: "", accountId: null, accountKey: null });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    handleUsageHeaders(new Headers({
+      "x-codex-primary-used-percent": "53",
+      "x-codex-primary-window-minutes": "10080",
+    }), () => {});
+    details.resolve(Response.json({ available_count: 2 }));
+    expect(await refresh).toBeNull();
+    expect(getLastUsage()).toMatchObject({
+      fiveHour: null, sevenDay: { utilization: 53 }, resetCredits: { availableCount: 2 },
+    });
+  });
+
+  test("a secondary-only reading leaves a delayed five-hour window intact", async () => {
+    const resetAt = Date.now() + 500_000;
+    const details = Promise.withResolvers<Response>();
+    setOpenAIUsageFetchForTest(async input => {
+      if (!String(input).endsWith("/wham/usage")) return details.promise;
+      return Response.json({ rate_limit: { primary_window: { used_percent: 100, reset_at: resetAt } } });
+    });
+
+    const refresh = usageLimitResetAt({ accessToken: "", accountId: null, accountKey: null });
+    handleUsageHeaders(new Headers({
+      "x-codex-secondary-used-percent": "53",
+      "x-codex-secondary-window-minutes": "10080",
+    }), () => {});
+    details.resolve(Response.json({}));
+    expect(await refresh).toBe(resetAt);
+    expect(getLastUsage()).toMatchObject({ fiveHour: { utilization: 100 }, sevenDay: { utilization: 53 } });
+  });
+
   test("simultaneous forced usage reads share one fresh follow-up after the pending read", async () => {
     const session = { accessToken: "", accountId: null, accountKey: null };
     const first = Promise.withResolvers<Response>();

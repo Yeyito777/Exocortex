@@ -53,6 +53,8 @@ interface OpenAIRemoteUsageResponses {
   details: OpenAIResetCreditDetailsPayload | null;
 }
 
+type PlanWindows = Pick<UsageData, "fiveHour" | "sevenDay">;
+
 type OpenAIUsageFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 const PRIMARY_PERCENT_HEADERS = [
@@ -67,7 +69,10 @@ const SECONDARY_PERCENT_HEADERS = [
 
 let usageFetchOverride: OpenAIUsageFetch | null = null;
 let usageGeneration = 0;
-const remoteRefreshes = new Map<string, Promise<UsageData | null>>();
+const remoteRefreshes = new Map<string, {
+  promise: Promise<UsageData | null>;
+  headerWindows: Partial<PlanWindows>;
+}>();
 const lastRemoteRefreshAt = new Map<string, number>();
 
 function isUsageData(value: unknown): value is UsageData {
@@ -219,10 +224,10 @@ async function refreshRemoteUsageForSession(
 
   const generation = usageGeneration;
   const existing = remoteRefreshes.get(accountKey);
-  if (existing && !options.force) return existing;
+  if (existing && !options.force) return existing.promise;
   if (existing) {
     try {
-      await existing;
+      await existing.promise;
     } catch {
       // A forced post-consume refresh still gets its own attempt.
     }
@@ -230,14 +235,14 @@ async function refreshRemoteUsageForSession(
     if (generation !== usageGeneration) return usageForAccount(accountKey);
     // Other force callers waiting on the same read can share this follow-up.
     const followUp = remoteRefreshes.get(accountKey);
-    if (followUp && followUp !== existing) return followUp;
+    if (followUp && followUp !== existing) return followUp.promise;
   }
 
+  const headerWindows: Partial<PlanWindows> = {};
   const refresh = (async () => {
     // A summary can predate an expiry even when slow credit details finish
     // after it. Only a new request can confirm the count past that expiry.
     const requestedAt = Date.now();
-    const before = usageForAccount(accountKey);
     const responses = await fetchRemoteUsage(session);
     if (generation !== usageGeneration) return usageForAccount(accountKey);
     const current = usageForAccount(accountKey);
@@ -248,18 +253,16 @@ async function refreshRemoteUsageForSession(
       responses.usageReceivedAt,
       requestedAt,
     );
-    // Turn headers replace only the windows they report. Keep those newer
-    // readings even if credit details held up the older usage snapshot.
-    for (const key of ["fiveHour", "sevenDay"] as const) {
-      if (current && current[key] !== (before?.[key] ?? null)) usage[key] = current[key];
-    }
+    // A newer turn can explicitly clear a window that was already null
+    // when we started. Preserve each reported change, including that clear.
+    Object.assign(usage, headerWindows);
     saveUsageForAccount(accountKey, usage);
     lastRemoteRefreshAt.set(accountKey, Date.now());
     return usage;
   })();
-  remoteRefreshes.set(accountKey, refresh);
+  remoteRefreshes.set(accountKey, { promise: refresh, headerWindows });
   void refresh.finally(() => {
-    if (remoteRefreshes.get(accountKey) === refresh) remoteRefreshes.delete(accountKey);
+    if (remoteRefreshes.get(accountKey)?.promise === refresh) remoteRefreshes.delete(accountKey);
   }).catch(() => {});
   return refresh;
 }
@@ -341,40 +344,36 @@ function remoteWindows(
   payload: OpenAIRemoteUsagePayload | null,
   previous: UsageData | null,
   now: number,
-): Pick<UsageData, "fiveHour" | "sevenDay"> {
-  const fallback = {
+): PlanWindows {
+  const rateLimit = asRecord(payload?.rate_limit);
+  return {
     fiveHour: previous?.fiveHour ?? null,
     sevenDay: previous?.sevenDay ?? null,
+    ...observedWindows(
+      parseRemoteWindow(rateLimit?.primary_window, now),
+      parseRemoteWindow(rateLimit?.secondary_window, now),
+      previous,
+    ),
   };
-  const rateLimit = asRecord(payload?.rate_limit);
-  if (!rateLimit) return fallback;
+}
 
-  const primary = parseRemoteWindow(rateLimit.primary_window, now);
-  const secondary = parseRemoteWindow(rateLimit.secondary_window, now);
-  if (!primary && !secondary) return fallback;
-
-  const hasDurationMetadata = primary?.durationMinutes != null || secondary?.durationMinutes != null;
-  if (hasDurationMetadata) {
-    const observed = [primary, secondary].filter((window): window is ObservedUsageWindow => window !== null);
-    const fiveHour = observed.find((window) => window.durationMinutes === FIVE_HOUR_WINDOW_MINUTES) ?? null;
-    const sevenDay = observed.find((window) => window.durationMinutes === SEVEN_DAY_WINDOW_MINUTES) ?? null;
-    const positionalFiveHour = fiveHour ?? (primary !== sevenDay ? primary : null);
-    const positionalSevenDay = sevenDay ?? (secondary !== fiveHour ? secondary : null);
-    const primaryIsSevenDay = primary?.durationMinutes === SEVEN_DAY_WINDOW_MINUTES;
-    return {
-      fiveHour: positionalFiveHour
-        ? toUsageWindow(positionalFiveHour, previous?.fiveHour)
-        : primaryIsSevenDay ? null : previous?.fiveHour ?? null,
-      sevenDay: positionalSevenDay
-        ? toUsageWindow(positionalSevenDay, previous?.sevenDay)
-        : previous?.sevenDay ?? null,
-    };
-  }
-
-  return {
-    fiveHour: primary ? toUsageWindow(primary, previous?.fiveHour) : previous?.fiveHour ?? null,
-    sevenDay: secondary ? toUsageWindow(secondary, previous?.sevenDay) : previous?.sevenDay ?? null,
-  };
+/** Absent keys keep the previous reading. A null explicitly removes a window. */
+function observedWindows(
+  primary: ObservedUsageWindow | null,
+  secondary: ObservedUsageWindow | null,
+  previous: UsageData | null,
+): Partial<PlanWindows> {
+  const observed = [primary, secondary];
+  const fiveHour = observed.find(window => window?.durationMinutes === FIVE_HOUR_WINDOW_MINUTES);
+  const sevenDay = observed.find(window => window?.durationMinutes === SEVEN_DAY_WINDOW_MINUTES);
+  // Retain positional compatibility for an unexpected or missing duration.
+  const short = fiveHour ?? (primary !== sevenDay ? primary : null);
+  const weekly = sevenDay ?? (secondary !== fiveHour ? secondary : null);
+  const changes: Partial<PlanWindows> = {};
+  if (short) changes.fiveHour = toUsageWindow(short, previous?.fiveHour);
+  else if (primary?.durationMinutes === SEVEN_DAY_WINDOW_MINUTES) changes.fiveHour = null;
+  if (weekly) changes.sevenDay = toUsageWindow(weekly, previous?.sevenDay);
+  return changes;
 }
 
 function remoteResetCredits(
@@ -456,15 +455,22 @@ export function handleUsageHeaders(headers: Headers, onUpdate: (usage: UsageData
   // API responses carry no plan windows; the key's spend is counted from response bodies.
   if (headers.get(OPENAI_USAGE_ACCOUNT_KEY_HEADER)?.startsWith("api-key:")) return;
   const accountKey = accountKeyFromHeaders(headers);
-  const usage = parseHeaders(headers, accountKey);
-  if (!usage) return;
+  const previous = usageForAccount(accountKey);
+  const changes = parseHeaders(headers, previous);
+  const pending = remoteRefreshes.get(accountKey);
+  if (pending) Object.assign(pending.headerWindows, changes);
+  const usage = {
+    fiveHour: previous?.fiveHour ?? null,
+    sevenDay: previous?.sevenDay ?? null,
+    ...changes,
+    ...(previous?.resetCredits !== undefined ? { resetCredits: previous.resetCredits } : {}),
+  };
+  if (!usage.fiveHour && !usage.sevenDay) return;
   commitUsageForAccount(accountKey, usage, onUpdate);
 }
 
-function parseHeaders(headers: Headers, accountKey = currentAccountKey()): UsageData | null {
+function parseHeaders(headers: Headers, previous: UsageData | null): Partial<PlanWindows> {
   const prefix = resolveLimitPrefix(headers);
-  const previous = usageForAccount(accountKey);
-
   const primary = parseObservedWindow(
     getFirstPresentHeader(headers, headerCandidates(prefix, PRIMARY_PERCENT_HEADERS)),
     getFirstPresentHeader(headers, headerCandidates(prefix, ["primary-reset-at"])),
@@ -476,47 +482,7 @@ function parseHeaders(headers: Headers, accountKey = currentAccountKey()): Usage
     getFirstPresentHeader(headers, headerCandidates(prefix, ["secondary-window-minutes"])),
   );
 
-  const hasDurationMetadata = primary?.durationMinutes != null || secondary?.durationMinutes != null;
-  if (hasDurationMetadata) {
-    const observed = [primary, secondary].filter((window): window is ObservedUsageWindow => window !== null);
-    const fiveHour = observed.find((window) => window.durationMinutes === FIVE_HOUR_WINDOW_MINUTES) ?? null;
-    const sevenDay = observed.find((window) => window.durationMinutes === SEVEN_DAY_WINDOW_MINUTES) ?? null;
-
-    // Retain positional compatibility for an unexpected or missing duration,
-    // while preferring the provider's explicit duration whenever it is known.
-    const positionalFiveHour = fiveHour ?? (primary !== sevenDay ? primary : null);
-    const positionalSevenDay = sevenDay ?? (secondary !== fiveHour ? secondary : null);
-    const primaryIsSevenDay = primary?.durationMinutes === SEVEN_DAY_WINDOW_MINUTES;
-    const usage = withPreviousResetCredits({
-      fiveHour: positionalFiveHour
-        ? toUsageWindow(positionalFiveHour, previous?.fiveHour)
-        : primaryIsSevenDay ? null : previous?.fiveHour ?? null,
-      sevenDay: positionalSevenDay
-        ? toUsageWindow(positionalSevenDay, previous?.sevenDay)
-        : previous?.sevenDay ?? null,
-    }, previous);
-    return usage.fiveHour || usage.sevenDay || usage.resetCredits ? usage : null;
-  }
-
-  const fiveHour = primary
-    ? toUsageWindow(primary, previous?.fiveHour)
-    : previous?.fiveHour ?? null;
-  const sevenDay = secondary
-    ? toUsageWindow(secondary, previous?.sevenDay)
-    : previous?.sevenDay ?? null;
-
-  if (!fiveHour && !sevenDay) return null;
-  return withPreviousResetCredits({ fiveHour, sevenDay }, previous);
-}
-
-function withPreviousResetCredits(
-  usage: Pick<UsageData, "fiveHour" | "sevenDay">,
-  previous: UsageData | null,
-): UsageData {
-  return {
-    ...usage,
-    ...(previous?.resetCredits !== undefined ? { resetCredits: previous.resetCredits } : {}),
-  };
+  return observedWindows(primary, secondary, previous);
 }
 
 function resolveLimitPrefix(headers: Headers): string {
@@ -555,8 +521,7 @@ function parseObservedWindow(percentValue: string | null, resetAtValue: string |
   };
 }
 
-function toUsageWindow(observed: ObservedUsageWindow | null, previous?: UsageWindow | null): UsageWindow | null {
-  if (!observed) return null;
+function toUsageWindow(observed: ObservedUsageWindow, previous?: UsageWindow | null): UsageWindow {
   return {
     utilization: observed.utilization,
     resetsAt: observed.resetsAt ?? previous?.resetsAt ?? null,
