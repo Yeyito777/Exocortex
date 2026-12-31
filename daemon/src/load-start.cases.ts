@@ -152,6 +152,53 @@ test("opening a compacted chat back on Claude warms the recent session without r
   expect((await short(store, conv.id)).conversation.messages).toHaveLength(SHORT_LOAD_ROWS);
 });
 
+test("a saved resume point remains eligible when it names the sized prompt", async () => {
+  const { store, conv, from } = backOnClaude();
+  strip(conv.messages[from]!);
+  store.save(conv);
+  const first = await short(store, conv.id);
+  store.saveLoadStart(conv.id, first.leftLoadStart!);
+  store.db.query("UPDATE conversations SET content_bytes=content_bytes+? WHERE id=?").run(17 * 1024 * 1024, conv.id);
+  expect(await prefetchConversation(conv.id, store.path)).toBe(true);
+  expect((await short(store, conv.id)).loadDiagnostics).toMatchObject({ loaded: "short", cacheHit: true });
+});
+
+test("prefetch checks the size of older title prompts before parsing them", async () => {
+  const { store, conv, from } = backOnClaude();
+  store.save(conv);
+  const earlier = from - SHORT_LOAD_MIN_ROWS - 2;
+  expect(conv.messages[earlier]!.content).toBe("recent editable task");
+  const extra = 17 * 1024 * 1024;
+  store.db.query("UPDATE conversations SET content_bytes=content_bytes+? WHERE id=?").run(extra, conv.id);
+  store.db.query("UPDATE messages SET content_bytes=content_bytes+?, content_json='null' WHERE conversation_id=? AND sequence=?")
+    .run(extra, conv.id, earlier);
+  expect(await prefetchConversation(conv.id, store.path)).toBe(false);
+  await expect(short(store, conv.id)).rejects.toThrow(/checksum/);
+});
+
+test("a large gap after compaction does not count against a recent Claude prefetch", async () => {
+  const { store, conv, from } = backOnClaude();
+  store.save(conv);
+  // Use the same byte counters as the oversize-tail test. Simulate 17 MiB
+  // between the compaction and the latest eligible prompt, outside this read.
+  const extra = 17 * 1024 * 1024;
+  const add = store.db.query("UPDATE messages SET content_bytes=content_bytes+? WHERE conversation_id=? AND sequence=?");
+  store.db.query("UPDATE conversations SET content_bytes=content_bytes+? WHERE id=?").run(extra, conv.id);
+  add.run(extra, conv.id, from - 1);
+  expect(await prefetchConversation(conv.id, store.path)).toBe(true);
+  const joined = await short(store, conv.id);
+  expect(joined.loadDiagnostics).toMatchObject({ cacheHit: true, loaded: "short" });
+  expect(joined.conversation.messages).toEqual(conv.messages.slice(from));
+
+  // Move those bytes into the actual tail. Do not speculate even on the
+  // damaged prompt, and leave integrity checks to the foreground reader.
+  add.run(-extra, conv.id, from - 1);
+  add.run(extra, conv.id, from);
+  store.db.query("UPDATE messages SET content_json='null' WHERE conversation_id=? AND sequence=?").run(conv.id, from);
+  expect(await prefetchConversation(conv.id, store.path)).toBe(false);
+  await expect(short(store, conv.id)).rejects.toThrow(/checksum/);
+});
+
 test("a short load begins at a recent prompt and answers what a whole load does", async () => {
   const { store, conv } = await claudeChat();
   const whole = (await adopted(store, conv.id, false)).conversation;

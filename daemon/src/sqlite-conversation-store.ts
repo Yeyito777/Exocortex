@@ -235,6 +235,9 @@ interface ConversationRow {
   deleted_at: number | null;
 }
 
+/** Bytes available for an optional recent read when the full tail cannot be warmed. */
+interface RecentPrefetchBudget { remaining: number }
+
 interface MessageRow {
   sequence: number;
   role: StoredMessage["role"];
@@ -1838,13 +1841,20 @@ export class SqliteConversationStore implements ConversationRepository {
 
   /** Cheap rejection only. SQLite can measure the checkpoint without
    * reading its overflow pages. The counters prove neither freshness nor integrity. */
-  runtimeArchiveFitsCache(id: string, limit: number): boolean {
+  runtimeArchiveFitsCache(id: string, limit: number, archivedBytes?: number): boolean {
     return this.db.query(`
       SELECT 1 FROM conversations c JOIN checkpoint_integrity i ON i.conversation_id=c.id
       JOIN active_contexts a ON a.conversation_id=c.id
       WHERE c.id=? AND c.deleted_at IS NULL AND i.sequence_floor>0
-        AND c.content_bytes-i.archived_bytes BETWEEN 0 AND (? - octet_length(a.payload_json))
-    `).get(id, limit) != null;
+        AND c.content_bytes-COALESCE(?,i.archived_bytes) BETWEEN 0 AND (? - octet_length(a.payload_json))
+    `).get(id, archivedBytes ?? null, limit) != null;
+  }
+
+  /** Speculation must never fall back to a whole tail that exceeds the cache budget. */
+  *prefetchRuntimeWindow(id: string, handle: string, limit: number): Generator<void, RuntimeWindowRead | null> {
+    if (this.runtimeArchiveFitsCache(id, limit)) return yield* this.readRuntimeWindow(id, handle, false, false, true);
+    const recent = yield* this.readRecentWindow(id, handle, limit);
+    return typeof recent === "string" ? null : recent;
   }
 
   /** Asks for the role first, so that it need not read a chat's long rows to their end. */
@@ -2061,6 +2071,20 @@ export class SqliteConversationStore implements ConversationRepository {
     return result;
   }
 
+  /** Charge earlier rows too, before reading their bodies into the worker. */
+  private fitsRecentPrefetch(id: string, sequences: readonly number[], budget?: RecentPrefetchBudget): boolean {
+    if (!budget || !sequences.length) return true;
+    const size = this.db.query<{ content_bytes: number }, [string, number]>(
+      "SELECT content_bytes FROM messages WHERE conversation_id=? AND sequence=?",
+    );
+    for (const sequence of sequences) {
+      const row = size.get(id, sequence);
+      if (!row || row.content_bytes < 0 || row.content_bytes > budget.remaining) return false;
+      budget.remaining -= row.content_bytes;
+    }
+    return true;
+  }
+
   /** The newest prompt a short load could begin at: enough rows after it, and all rows from `floor` on are in use. */
   private promptToBeginAt(row: ConversationRow, floor: number): number | null {
     return this.db.query<{ sequence: number }, [string, number, number]>(`
@@ -2089,18 +2113,29 @@ export class SqliteConversationStore implements ConversationRepository {
    * prompt whose record of the older rows it needs still holds (load-start.ts),
    * with those rows. Otherwise why not.
    */
-  private loadStart(row: ConversationRow, floor: number): { prompt: StoredMessage; start: ConversationLoadStart; older: Map<number, StoredMessage> } | string {
+  private loadStart(row: ConversationRow, floor: number, budget?: RecentPrefetchBudget): { prompt: StoredMessage; start: ConversationLoadStart; older: Map<number, StoredMessage> } | string {
     if (row.provider !== "anthropic") return "other provider";
     if (row.stored_message_count - floor < SHORT_LOAD_MIN_ROWS) return "small chat";
     const newest = this.promptToBeginAt(row, floor);
     if (newest === null) return "no prompt to begin at";
+    if (budget) {
+      // Bound the size check itself when one turn spans the whole archive.
+      if (row.stored_message_count - newest > SHORT_LOAD_MIN_ROWS) return "oversize recent part";
+      const { bytes } = this.db.query<{ bytes: number }, [string, number]>(
+        "SELECT SUM(content_bytes) AS bytes FROM messages WHERE conversation_id=? AND sequence>=?",
+      ).get(row.id, newest)!;
+      if (bytes < 0 || bytes > budget.remaining) return "oversize recent part";
+      budget.remaining -= bytes;
+    }
     const check = (sequence: number, prompt: StoredMessage, left?: LeftLoadStart) => {
       const checkpoint = prompt.contextCheckpoint, found = left?.start ?? checkpoint?.loadStart;
       if (!found || !checkpoint) return "no field yet";
       const start = storedLoadStart(found, sequence);
       if (!start || !isRealUserMessage(prompt) || (left && left.prompt !== this.messageChecksum(row.id, sequence))
           || !this.countsRowsBefore(prompt, row.id, sequence)) return "rows moved";
-      const older = this.verifiedMessages(row.id, [...start.instructions, ...start.notices].sort((a, b) => a - b));
+      const needed = [...start.instructions, ...start.notices].sort((a, b) => a - b);
+      if (!this.fitsRecentPrefetch(row.id, needed, budget)) return "oversize earlier rows";
+      const older = this.verifiedMessages(row.id, needed);
       return matchesLoadStart(start, older) ? { prompt, start, older } : "older rows changed";
     };
     try {
@@ -2110,6 +2145,8 @@ export class SqliteConversationStore implements ConversationRepository {
       const left = parseLeftLoadStart(this.metadata(LOAD_START_KEY + row.id));
       if (!left || left.start.sequence <= floor || left.start.sequence > newest) return recorded;
       const sequence = left.start.sequence;
+      // A legacy record can name the same prompt. Earlier starts were not sized.
+      if (budget && sequence !== newest) return recorded;
       const fromLeft = check(sequence, sequence === newest ? prompt : this.verifiedMessages(row.id, [sequence]).get(sequence)!, left);
       return typeof fromLeft === "string" ? recorded : fromLeft;
     } catch (error) {
@@ -2135,7 +2172,7 @@ export class SqliteConversationStore implements ConversationRepository {
    * rows a turn looks for (load-start.ts). Its hashes go on from the one stored
    * with that prompt. Answers why when all rows in use have to be read.
    */
-  private *readRecentWindow(id: string, handle: string): Generator<void, RuntimeWindowRead | null | string> {
+  private *readRecentWindow(id: string, handle: string, limit?: number): Generator<void, RuntimeWindowRead | null | string> {
     this.db.exec("BEGIN");
     try {
       const row = this.row(id);
@@ -2144,10 +2181,20 @@ export class SqliteConversationStore implements ConversationRepository {
       // parse its entire payload here when no recent session can be used.
       if (row.provider !== "anthropic") return "other provider";
       if (row.stored_message_count < SHORT_LOAD_MIN_ROWS) return "small chat";
+      let budget: RecentPrefetchBudget | undefined;
+      if (limit !== undefined) {
+        const meta = this.db.query<{ bytes: number }, [string]>(`
+          SELECT octet_length(a.payload_json) AS bytes FROM active_contexts a
+          JOIN checkpoint_integrity i ON i.conversation_id=a.conversation_id
+          WHERE a.conversation_id=? AND i.sequence_floor>0
+        `).get(id);
+        if (!meta || meta.bytes > limit) return null;
+        budget = { remaining: limit - meta.bytes };
+      }
       const checkpoint = this.verifiedCheckpoint(id);
       const covered = checkpoint ? this.checkpointDescriptor(checkpoint, row) : null;
       const floor = covered?.floor ?? 0;
-      const found = this.loadStart(row, floor);
+      const found = this.loadStart(row, floor, budget);
       if (typeof found === "string") return found;
       const begin = found.start.sequence;
       const { transcriptHistoryCount: historyCount, transcriptPrefixHash } = found.prompt.contextCheckpoint!;
@@ -2185,10 +2232,13 @@ export class SqliteConversationStore implements ConversationRepository {
       if (covered && !isValidActiveContextEnvelope(covered.active, count)) throw new ConversationIntegrityError("Checkpoint envelope is invalid");
       // A checkpoint says itself which rows before it still apply.
       const covers = new Set(covered?.summary.instructions), instructions = found.start.instructions.filter((sequence: number) => sequence >= floor);
+      if (!this.fitsRecentPrefetch(id, [...covers], budget)) return null;
       const older = this.verifiedMessages(id, [...covers], blobSequences);
       for (const sequence of instructions) older.set(sequence, found.older.get(sequence)!);
       const notices = new Map([...found.older].filter(([sequence]) => sequence >= floor && found.start.notices.includes(sequence)));
-      const { archivedTitleContext, userCount, archivedBytes } = this.beforeRecentWindow(id, floor, begin, checkpoint, blobSequences);
+      const prefix = this.beforeRecentWindow(id, floor, begin, checkpoint, blobSequences, budget);
+      if (!prefix) return null;
+      const { archivedTitleContext, userCount, archivedBytes } = prefix;
       const window = {
         handle, conversationId: id, path: this.path, prefixSequence: begin, prefixHistoryCount: historyCount,
         prefixHash: anchor.hash, archivedBytes, hashAnchor: anchor,
@@ -2211,7 +2261,8 @@ export class SqliteConversationStore implements ConversationRepository {
   }
 
   /** What a recent window needs to know of the rows before it, besides its record. */
-  private beforeRecentWindow(id: string, floor: number, begin: number, checkpoint: CheckpointReceipt | null, blobSequences?: ReadonlySet<number>) {
+  private beforeRecentWindow(id: string, floor: number, begin: number, checkpoint: CheckpointReceipt | null,
+      blobSequences?: ReadonlySet<number>, budget?: RecentPrefetchBudget) {
     this.ahead?.countBefore(id, begin, "user");
     const archivedTitleContext: string[] = checkpoint ? JSON.parse(checkpoint.title_context_json) : [];
     let remaining = MAX_TITLE_CONTEXT_CHARS - archivedTitleContext.reduce((sum, text) => sum + text.length, 0);
@@ -2220,6 +2271,7 @@ export class SqliteConversationStore implements ConversationRepository {
         "SELECT sequence FROM messages WHERE conversation_id=? AND is_real_user=1 AND sequence>=? AND sequence<? ORDER BY sequence LIMIT 8",
       ).all(id, from, begin).map(row => row.sequence);
       if (!next.length) break;
+      if (!this.fitsRecentPrefetch(id, next, budget)) return null;
       for (const message of this.verifiedMessages(id, next, blobSequences).values()) {
         const text = remaining > 0 ? titleUserText(message.content) : "";
         if (text) { archivedTitleContext.push(text.slice(0, remaining)); remaining -= text.length; }

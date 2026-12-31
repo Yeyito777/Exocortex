@@ -152,14 +152,13 @@ function takeTurn(job: Job): boolean {
   // Opening a chat should warm the same window as an ordinary first turn.
   const short = request.type === "prefetch" || request.short;
   if (!job.read) {
-    if (request.type === "prefetch" && !store.runtimeArchiveFitsCache(request.id, MAX_CONTENT_BYTES)) {
-      send({ requestId: request.requestId, warmed: false });
-      return true;
-    }
     const token = store.runtimeCacheToken(request.id);
     const hit = full ? null : cached(key, token, short);
     if (hit) { finish(request, key, store, hit, true); return true; }
-    job.read = { rows: store.readRuntimeWindow(request.id, randomUUID(), full, false, short), token };
+    const rows = request.type === "prefetch"
+      ? store.prefetchRuntimeWindow(request.id, randomUUID(), MAX_CONTENT_BYTES)
+      : store.readRuntimeWindow(request.id, randomUUID(), full, false, short);
+    job.read = { rows, token };
   }
   const step = job.read.rows.next();
   if (!step.done) return false;
@@ -167,7 +166,8 @@ function takeTurn(job: Job): boolean {
   // Never cache a snapshot changed during the read. Unrelated commits
   // do not invalidate it; trigger coverage is checked with schema changes.
   if (loaded && !full && token && loaded.result.window?.prefixSequence
-      && store.runtimeCacheToken(request.id) === token && store.runtimeArchiveFitsCache(request.id, MAX_CONTENT_BYTES)) {
+      && store.runtimeCacheToken(request.id) === token
+      && store.runtimeArchiveFitsCache(request.id, MAX_CONTENT_BYTES, loaded.result.window.archivedBytes)) {
     retain(key, token, loaded, short);
   }
   finish(request, key, store, loaded, false);
