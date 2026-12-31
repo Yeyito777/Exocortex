@@ -2140,6 +2140,10 @@ export class SqliteConversationStore implements ConversationRepository {
     try {
       const row = this.row(id);
       if (!row) return null;
+      // The fallback reader verifies the checkpoint. Do not read, hash and
+      // parse its entire payload here when no recent session can be used.
+      if (row.provider !== "anthropic") return "other provider";
+      if (row.stored_message_count < SHORT_LOAD_MIN_ROWS) return "small chat";
       const checkpoint = this.verifiedCheckpoint(id);
       const covered = checkpoint ? this.checkpointDescriptor(checkpoint, row) : null;
       const floor = covered?.floor ?? 0;

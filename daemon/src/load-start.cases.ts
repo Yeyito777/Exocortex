@@ -89,6 +89,18 @@ test("several prompts of one append each name what is before them", () => {
   expect(messages.map(message => message.contextCheckpoint?.loadStart?.notices)).toEqual([undefined, [0], undefined, [2]]);
 });
 
+test("requesting a recent window on Astra verifies its checkpoint just once", () => {
+  const { store, conv } = fixture(8, 2);
+  const queries = spyOn(store.db, "query");
+  try {
+    const read = store.readRuntimeWindow(conv.id, "fixture", false, false, true);
+    let step = read.next();
+    while (!step.done) step = read.next();
+    expect(step.value?.result.validatedActiveContext).toBe(true);
+    expect(queries.mock.calls.filter(([sql]) => sql.includes("SELECT a.payload_json,i.*"))).toHaveLength(1);
+  } finally { queries.mockRestore(); }
+});
+
 test("a short load begins at a recent prompt and answers what a whole load does", async () => {
   const { store, conv } = await claudeChat();
   const whole = (await adopted(store, conv.id, false)).conversation;
