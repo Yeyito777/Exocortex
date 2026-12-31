@@ -29,7 +29,12 @@ function setup(claudeIds: string[], openai: OpenAIAccountInfo[] = [], initialGem
   let gemini = initialGemini;
   let geminiRefreshes = 0;
   const convIds: Array<string | null> = [];
+  let onClosed: ((client: ConnectedClient) => void) | null = null;
   const watch = createAccountsWatch({
+    onClientClosed: listener => {
+      onClosed = listener;
+      return () => { onClosed = null; };
+    },
     send: (client, event) => { sent.push({ client, event }); },
     claudeInfo: (convId): ClaudeAccountsInfo => {
       convIds.push(convId ?? null);
@@ -43,6 +48,8 @@ function setup(claudeIds: string[], openai: OpenAIAccountInfo[] = [], initialGem
   });
   return {
     watch, sent, convIds,
+    disconnect(client: ConnectedClient) { onClosed?.(client); },
+    listening: () => onClosed !== null,
     refreshes: () => refreshes,
     geminiRefreshes: () => geminiRefreshes,
     setGemini: (next: GeminiAccountInfo | null) => { gemini = next; },
@@ -139,6 +146,42 @@ test("watchers get a push per burst of changes until they stop watching", async 
   jest.advanceTimersByTime(60_000);
   expect(t.refreshes()).toBe(1);
   expect(t.sent.length).toBe(count);
+});
+
+test("an idle OpenAI-only watch releases a disconnected client without waiting for a push", () => {
+  const t = setup([], [{ index: 1, current: true, email: null, displayName: null, plan: "pro" }]);
+  const client = fakeClient();
+  t.watch.handle(client, { type: "accounts", watch: true });
+  t.disconnect(client);
+  jest.advanceTimersByTime(120_000);
+  expect(t.watch.watcherCount()).toBe(0);
+});
+
+test("a disconnected watcher stops refreshing while other live cards stay subscribed", async () => {
+  const t = setup(["main"]);
+  const a = fakeClient(), b = fakeClient();
+  t.watch.handle(a, { type: "accounts", watch: true });
+  t.watch.handle(b, { type: "accounts", watch: true });
+  await t.watch.settled();
+  t.disconnect(a);
+  jest.advanceTimersByTime(250);
+  expect(t.sent.map(entry => entry.client === a)).toEqual([true, false, false]);
+  t.disconnect(b);
+  jest.advanceTimersByTime(120_000);
+  expect(t.refreshes()).toBe(1);
+});
+
+test("stopping the daemon releases open watchers and cancels their pending pushes", async () => {
+  const t = setup(["main"]);
+  t.watch.handle(fakeClient(), { type: "accounts", watch: true });
+  expect(t.listening()).toBe(true);
+  t.watch.changed();
+  t.watch.dispose();
+  await t.watch.settled();
+  jest.advanceTimersByTime(120_000);
+  expect(t.listening()).toBe(false);
+  expect(t.snapshots()).toHaveLength(1);
+  expect(t.refreshes()).toBe(1);
 });
 
 test("empty snapshots skip the watch; a single account is watched until the socket closes", async () => {

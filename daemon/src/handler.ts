@@ -549,6 +549,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   scheduleApiKeyDayRollover();
   /** The Accounts screen's structured data and its live watchers (`accounts`). */
   const accountsWatch = createAccountsWatch({
+    onClientClosed: server.onClientClosed?.bind(server),
     send: (client, event) => { server.sendTo(client, event); },
     onClaudeUsage: (usage) => broadcastUsage("anthropic", usage),
     onGeminiUsage: (usage) => broadcastUsage("gemini", usage),
@@ -5796,6 +5797,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       stopAppApi();
       stopPresence();
       videoPlayback?.dispose();
+      accountsWatch.dispose();
       machineResources.dispose();
       resourcesBreakdown.dispose();
       stopScratchpadSubscriptions();

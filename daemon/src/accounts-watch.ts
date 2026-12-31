@@ -34,6 +34,7 @@ const REFRESH_INTERVAL_MS = 60_000;
 
 export interface AccountsWatchDeps {
   send: (client: ConnectedClient, event: Event) => void;
+  onClientClosed?: (listener: (client: ConnectedClient) => void) => () => void;
   /** The combined Claude usage changed after a refresh (the usage bars follow). */
   onClaudeUsage?: (usage: UsageData | null) => void;
   claudeInfo?: typeof claudeAccountsInfo;
@@ -87,11 +88,13 @@ export function createAccountsWatch(deps: AccountsWatchDeps) {
   const refreshGemini = deps.refreshGemini ?? (async () => {
     // At most every few minutes: between reads this answers from the last one.
     await readGeminiQuota();
-    deps.onGeminiUsage?.(getLastUsage("gemini"));
+    if (!disposed) deps.onGeminiUsage?.(getLastUsage("gemini"));
   });
   const watchers = new Map<ConnectedClient, { convId: string | null }>();
   let pushTimer: ReturnType<typeof setTimeout> | null = null;
   let refreshTimer: ReturnType<typeof setInterval> | null = null;
+  let stopClose: (() => void) | undefined;
+  let disposed = false;
   let unsubscribe: (() => void) | null = null;
   let refreshing: Promise<void> | null = null;
   let geminiRefreshing: Promise<void> | null = null;
@@ -123,6 +126,8 @@ export function createAccountsWatch(deps: AccountsWatchDeps) {
 
   const stopIfIdle = () => {
     if (watchers.size > 0) return;
+    stopClose?.();
+    stopClose = undefined;
     unsubscribe?.();
     unsubscribe = null;
     if (pushTimer) clearTimeout(pushTimer);
@@ -159,6 +164,7 @@ export function createAccountsWatch(deps: AccountsWatchDeps) {
     }
     if (refreshing || !claudePool) return;
     refreshing = (claudeRemote ? refreshProxiedClaude() : refreshClaude()).then((usage) => {
+      if (disposed) return;
       deps.onClaudeUsage?.(usage);
       changed();
     }).catch((error) => {
@@ -169,6 +175,7 @@ export function createAccountsWatch(deps: AccountsWatchDeps) {
   };
 
   const handle = (client: ConnectedClient, cmd: AccountsCommand): void => {
+    if (disposed || client.socket.destroyed) return;
     const convId = typeof cmd.convId === "string" && cmd.convId ? cmd.convId : null;
     const current = snapshot(convId);
     deps.send(client, { type: "accounts", reqId: cmd.reqId, snapshot: current });
@@ -179,6 +186,10 @@ export function createAccountsWatch(deps: AccountsWatchDeps) {
     }
     if (!cmd.watch) return;
     watchers.set(client, { convId });
+    // An OpenAI-only watch can go indefinitely without a push to discover a dead socket.
+    stopClose ??= deps.onClientClosed?.(closed => {
+      if (watchers.delete(closed)) stopIfIdle();
+    });
     unsubscribe ??= onClaudeAccountsChanged(changed);
     if (!refreshTimer) {
       refreshTimer = setInterval(refresh, REFRESH_INTERVAL_MS);
@@ -189,6 +200,11 @@ export function createAccountsWatch(deps: AccountsWatchDeps) {
 
   return {
     handle,
+    dispose() {
+      disposed = true;
+      watchers.clear();
+      stopIfIdle();
+    },
     /** Something the watchers show changed outside the Claude pool (an OpenAI account switch, Gemini's usage). */
     changed,
     watcherCount: () => watchers.size,
