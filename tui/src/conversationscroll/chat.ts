@@ -24,6 +24,8 @@ interface PlacedRows extends RenderedTextRows {
 export interface ChatConversationScrollUpdate {
   /** Canonical row that viewport composition must keep at visual row zero. */
   topAnchorRow: number | null;
+  /** A message just landed in the chat while he was at the bottom. */
+  landed: boolean;
 }
 
 type FinalResponseViewportMode = "following" | "anchored";
@@ -357,5 +359,6 @@ export function applyChatConversationScroll(
 
   return {
     topAnchorRow: placementMode === "anchored" ? placedResponse?.start ?? null : null,
+    landed: landed && previousScrollOffset === 0,
   };
 }

@@ -435,7 +435,8 @@ Four depths, each a superset of the one before:
   (`chatnewbelow.ts`). It goes when he reaches the bottom.
 - Chat view, a reply taller than the pane lands at its first row when he was
   at the bottom (he never saw it stream in); one that fits follows the bottom
-  (`conversationscroll/chat.ts`, known by its text so a history snapshot of the
+  (both slide in slowly enough to follow, [scroll regions](scroll-regions.md);
+  `conversationscroll/chat.ts`, known by its text so a history snapshot of the
   same reply doesn't move the view).
 - Chat view, a history shorter than the pane starts at the top, as in the
   messages view (owner Dec 11: top-aligned reads better). Only while older

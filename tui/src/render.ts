@@ -18,7 +18,7 @@ import type { UserMessageAutomation } from "./messages";
 import { ownerWords } from "./turncollapse";
 import { getViewStart, getViewStartFor } from "./chatscroll";
 import { chatNewBelowRow } from "./chatnewbelow";
-import { smoothScrollerFor, type ScrollRect } from "./smoothscroll";
+import { arrivalDurationMs, smoothScrollerFor, type ScrollRect } from "./smoothscroll";
 import {
   applyChatConversationScroll,
   isConversationScrollRestoreWaitingForInitialBackfill,
@@ -879,6 +879,10 @@ function bottomAlignedViewportRows(
   return padded;
 }
 
+/** The first rows a view at the bottom showed: still there, a landing message glides in from them. */
+const topRowsBefore = new WeakMap<RenderState, string>();
+const topRowsKey = (lines: readonly string[], viewStart: number) => lines.slice(viewStart, viewStart + 3).join("\n");
+
 function composeFloatingHistoryViewport(
   allLines: string[],
   lineAnchors: BuildMessageLinesResult["lineAnchors"],
@@ -1678,6 +1682,7 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   // Pin scroll position: if user is scrolled up and content changes,
   // adjust offset so the viewport stays on the same content.
   const prevTotal = state.layout.totalLines;
+  const prevMessageAreaHeight = state.layout.messageAreaHeight;
   const previousScrollOffset = state.scrollOffset;
   const unpinnedScrollOffset = state.scrollOffset;
   // Finishing the opening suffix adds rows above the reader. Its bottom
@@ -1751,6 +1756,17 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   // cursor, pinning) keeps working on the logical scrollOffset.
   const smooth = smoothScrollerFor(state);
   let viewStart = scrollUpdate.topAnchorRow ?? getViewStart(state);
+  let topAnchored = scrollUpdate.topAnchorRow !== null;
+  // Beside the Tasks panel rows wrap narrower, and a scrolled view keeps its
+  // bottom: how much further back it starts to have the anchored row on top.
+  const rowsWrappedAboveAnchor = (row: number): number => {
+    if (taskPanelFlowHeight <= 0 || historyWidth === chatW) return 0;
+    for (let extra = 0; extra <= Math.min(row, messageAreaHeight); extra++) {
+      const top = composeFloatingHistoryViewport(allLines, lineAnchors, historyRevision, row - extra, messageAreaHeight, taskPanelFlowHeight, historyWidth, chatW)[0];
+      if (top && top.lineIndex <= row) return top.lineIndex === row ? extra : Math.max(0, extra - 1);
+    }
+    return 0;
+  };
   if (smooth) {
     const maxOffset = Math.max(0, totalLines - messageAreaHeight);
     const logical = Math.min(state.scrollOffset, maxOffset);
@@ -1763,10 +1779,24 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
     const opening = isActiveConversationLoading(state) ? "|opening" : "";
     const view = state.showToolOutput ? "detail" : state.showTurnWork ? "work" : chatViewActive(state) ? "chat" : "folded";
     const context = `${state.convId ?? ""}${opening}|${view}|${state.cols}x${state.rows}|${messageAreaHeight}|${chatW}|${historyWidth}`;
-    if (scrollUpdate.topAnchorRow !== null) smooth.snap(logical);
-    else viewStart = getViewStartFor(totalLines, messageAreaHeight, smooth.layout(logical, maxOffset, scrollPinDelta, messageAreaHeight, context));
+    // A message landing glides in from the rows he was reading.
+    const prevViewStart = Math.max(0, prevTotal - prevMessageAreaHeight);
+    if (scrollUpdate.landed && prevMessageAreaHeight === messageAreaHeight
+      && topRowsBefore.get(state) === topRowsKey(allLines, prevViewStart)) {
+      const rows = maxOffset - prevViewStart;
+      if (rows > logical) smooth.arrive(rows, arrivalDurationMs(rows - logical));
+    }
+    if (scrollUpdate.topAnchorRow === null || smooth.arriving()) {
+      const target = scrollUpdate.topAnchorRow === null ? logical : Math.min(maxOffset, logical + rowsWrappedAboveAnchor(scrollUpdate.topAnchorRow));
+      viewStart = getViewStartFor(totalLines, messageAreaHeight, smooth.layout(target, maxOffset, scrollPinDelta, messageAreaHeight, context));
+      topAnchored = false;
+    } else {
+      smooth.snap(logical);
+    }
+    if (state.scrollOffset === 0) topRowsBefore.set(state, topRowsKey(allLines, Math.max(0, totalLines - messageAreaHeight)));
+    else topRowsBefore.delete(state);
   }
-  const preserveViewportTop = scrollUpdate.topAnchorRow !== null;
+  const preserveViewportTop = topAnchored;
 
   // Float the task panel (and the cards below it) over only the
   // history rows they actually occupy, keeping one extra row narrow below

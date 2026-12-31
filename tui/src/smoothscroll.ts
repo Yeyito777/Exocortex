@@ -18,6 +18,14 @@ export const SMOOTH_SCROLL_ON = `${ESC}[?2032h`;
 export const SMOOTH_SCROLL_OFF = `${ESC}[?2032l`;
 /** Same feel as st's own glides (smoothscroll_ms). */
 export const SMOOTH_SCROLL_DURATION_MS = 100;
+/**
+ * A message landing in the chat moves what he may be reading: slow enough
+ * for the eye to follow the line, longer for a longer way (a 100 ms scroll
+ * glide over half a pane reads as a jump).
+ */
+export function arrivalDurationMs(rows: number): number {
+  return Math.min(450, 200 + 10 * Math.abs(rows));
+}
 /** Longest wait between checks while a glide moves (the next row is scheduled for when it is due). */
 export const SMOOTH_SCROLL_FRAME_MS = 16;
 
@@ -93,6 +101,7 @@ export const SMOOTH_SCROLL_MARGIN_ROWS = 0.25;
 interface EaseTerm {
   rows: number;
   start: number;
+  ms: number;
 }
 
 /**
@@ -128,36 +137,40 @@ export class SmoothScroller {
   private context: string | null = null;
   /** The user scrolled since the last layout (markScrollIntent). */
   private intent = false;
+  /** How long the next glide takes. */
+  private glideMs: number;
+  /** A message is gliding in (arrive). */
+  private arrival = false;
   /** An explicit re-layout (markRelayout) is being laid out: nothing it moves glides. */
   private relayout = false;
   /** Not yet sent: start over from `base` (`o`), then move by these. */
   private pendingReset = false;
   private pendingDelta = 0;
-  private pendingEase = 0;
   private terminalNonzero = false;
 
   constructor(
     private readonly durationMs = SMOOTH_SCROLL_DURATION_MS,
     private readonly now: () => number = () => performance.now(),
     private readonly leadMs = SMOOTH_SCROLL_LEAD_MS,
-  ) {}
+  ) {
+    this.glideMs = durationMs;
+  }
 
   private offsetAt(time: number): number {
     let offset = this.base;
-    for (const term of this.terms) offset += term.rows * easeRemaining((time - term.start) / this.durationMs);
+    for (const term of this.terms) offset += term.rows * easeRemaining((time - term.start) / term.ms);
     return offset;
   }
 
   private prune(time: number): void {
-    this.terms = this.terms.filter(term => easeRemaining((time - term.start) / this.durationMs) > 0);
+    this.terms = this.terms.filter(term => easeRemaining((time - term.start) / term.ms) > 0);
   }
 
   private addTerm(rows: number, time: number): void {
     if (rows === 0) return;
-    const term = { rows, start: time };
+    const term = { rows, start: time, ms: this.glideMs };
     this.terms.push(term);
     this.unsent.push(term);
-    this.pendingEase += rows;
   }
 
   /** Terms not sent yet: they start when st receives them. */
@@ -170,7 +183,6 @@ export class SmoothScroller {
     this.base = this.target - this.grid;
     this.pendingReset = true;
     this.pendingDelta = 0;
-    this.pendingEase = 0;
     this.addTerm(from - this.target, time);
   }
 
@@ -208,8 +220,28 @@ export class SmoothScroller {
     this.gridValid = false;
     this.expectedShift = 0;
     this.pendingReset = this.terminalNonzero;
-    this.pendingDelta = this.pendingEase = 0;
+    this.pendingDelta = 0;
     this.relayout = true;
+    this.arrival = false;
+  }
+
+  /**
+   * A message landed below what he was reading and the next layout shows it:
+   * the view starts `rows` further from the bottom, on the rows he had, and
+   * glides from there to wherever that layout puts it.
+   */
+  arrive(rows: number, ms: number): void {
+    if (!this.gridValid) return;
+    this.target += rows;
+    this.grid += rows;
+    this.intent = true;
+    this.glideMs = ms;
+    this.arrival = true;
+  }
+
+  /** The landed message is still gliding in. */
+  arriving(): boolean {
+    return this.arrival && (this.intent || this.busy());
   }
 
   /**
@@ -260,6 +292,7 @@ export class SmoothScroller {
         this.addTerm(-step, time);
       }
     }
+    this.glideMs = this.durationMs;
     const grid = this.gridFor(time, maxOffset);
     this.expectedShift = this.grid - grid;
     this.base -= grid - this.grid;
@@ -296,7 +329,6 @@ export class SmoothScroller {
       this.restart(this.grid, time);
       this.terms = [];
       this.unsent = [];
-      this.pendingEase = 0;
     }
     return this.declare(rects, imageClips) + this.takeMotion();
   }
@@ -330,14 +362,27 @@ export class SmoothScroller {
     let out = "";
     // `o` starts over from the base before this frame's moves.
     if (this.pendingReset) out += offsetPayload(Math.round((this.base - this.pendingDelta) * 1000));
-    if (this.pendingDelta !== 0 || this.pendingEase !== 0) out += movePayload(this.pendingDelta, this.pendingEase, this.durationMs);
+    // One move per length of glide; the base goes with the first.
+    const eases = new Map<number, number>();
+    for (const term of this.unsent) eases.set(term.ms, (eases.get(term.ms) ?? 0) + term.rows);
+    if (eases.size === 0 && this.pendingDelta !== 0) eases.set(this.durationMs, 0);
+    let delta = this.pendingDelta;
+    for (const [ms, ease] of eases) {
+      if (delta !== 0 || ease !== 0) out += movePayload(delta, ease, ms);
+      delta = 0;
+    }
     const sentAt = this.now();
     for (const term of this.unsent) term.start = sentAt;
     this.unsent = [];
     this.pendingReset = false;
-    this.pendingDelta = this.pendingEase = 0;
+    this.pendingDelta = 0;
     this.terminalNonzero = this.base !== 0 || this.terms.length > 0;
     return out;
+  }
+
+  /** Rows lower than laid out that the terminal draws the history right now. */
+  drawnOffset(): number {
+    return this.offsetAt(this.now());
   }
 
   /** The animation crosses a row: lay the next frame out. */
