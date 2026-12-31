@@ -19,12 +19,14 @@ import { type MessageMetadata,
   isValidActiveContextCached,
   rewindActiveContextToHistoryCount,
   type ActiveContext,
+  type ApiMessage,
   type StoredMessage,
 } from "./messages";
 import { freezeReplayContent } from "./conversation-window";
 import type { streamMessage } from "./api";
 import { findStoredImage, imageIdForBytes } from "./attachments";
 import { readFileSync } from "node:fs";
+import { buildClaudeUserContent, planClaudePrompt } from "./providers/anthropic/prompt";
 import { NonRetryableProviderError } from "./providers/errors";
 
 test("standard and Daybreak Sol share reasoning scope without broadening model or account scope", () => {
@@ -541,6 +543,51 @@ describe("automatic context compaction state", () => {
       provider: "openai", model: "gpt-6-astra", contextLimit: 272_000, streamMessageFn,
     })).rejects.toThrow(/invalid encrypted checkpoint/);
     expect(requests).toBe(1);
+  });
+
+  test("returning to Claude after 25,000 Astra turns does not charge Claude for omitted reasoning", () => {
+    const messages: ApiMessage[] = [{
+      role: "assistant", content: "before switch",
+      providerData: { anthropic: { sessionId: "session", cwd: "/work", resumeAt: "previous" } },
+    }];
+    const thinking = "private".repeat(50);
+    for (let i = 0; i < 25_000; i++) {
+      messages.push(
+        { role: "user", content: "check" },
+        { role: "assistant", content: [
+          { type: "thinking", thinking, signature: "" },
+          { type: "text", text: "ok" },
+        ], providerData: { codex: { threadId: "astra", mark: String(i), cwd: "/work", fingerprint: "f" } } },
+      );
+    }
+    messages.push({ role: "user", content: "continue" });
+    const { resume, pending } = planClaudePrompt(messages, "/work");
+    expect(resume?.resumeAt).toBe("previous");
+    const prompt = buildClaudeUserContent(pending);
+    expect(JSON.stringify(prompt)).not.toContain(thinking);
+    const projected = estimateContextTokens(pending, "anthropic");
+    expect(() => assertBoundedContextReplay(projected, 1_000_000)).not.toThrow();
+    expect(shouldAutoCompact(projected, 1_000_000)).toBe(false);
+    const sent = prompt.reduce((sum, part) => sum + (part.type === "text" ? part.text.length : 0), 0);
+    expect(projected).toBe(Math.ceil(sent / 4));
+    expect(estimateContextTokens(pending, "deepseek")).toBeGreaterThan(2_000_000);
+  });
+
+  test("Claude replay counts tool labels and caps historical images independently of new uploads", () => {
+    const picture = { type: "image" as const, source: { type: "base64" as const, media_type: "image/png", data: "unknown" } };
+    const pending: ApiMessage[] = [];
+    for (let i = 0; i < 500; i++) {
+      const id = "call_" + i;
+      pending.push(
+        { role: "assistant", content: [{ type: "tool_use", id, name: "Read", input: {} }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: [picture] }] },
+      );
+    }
+    const estimate = estimateContextTokens(pending, "anthropic");
+    expect(estimate).toBeLessThan(60_000); // at most eight 5k images plus labels
+    expect(estimate).toBeGreaterThan(40_000);
+    pending.push({ role: "user", content: [picture, picture] });
+    expect(estimateContextTokens(pending, "anthropic") - estimate).toBeGreaterThanOrEqual(10_000);
   });
 
   test("uses the Codex-style ninety percent automatic threshold", () => {

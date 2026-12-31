@@ -103,7 +103,9 @@ class PartWriter {
   }
 }
 
-function writeToolResult(writer: PartWriter, block: Extract<ApiContentBlock, { type: "tool_result" }>): void {
+type HandoffWriter = Pick<PartWriter, "validImage" | "text" | "image">;
+
+function writeToolResult(writer: HandoffWriter, block: Extract<ApiContentBlock, { type: "tool_result" }>): void {
   writer.text(`[tool result ${block.tool_use_id}${block.is_error ? " (error)" : ""}]\n`);
   if (typeof block.content === "string") {
     writer.text(block.content);
@@ -125,7 +127,7 @@ function writeToolResult(writer: PartWriter, block: Extract<ApiContentBlock, { t
   }
 }
 
-function writeBlock(writer: PartWriter, block: ApiContentBlock): boolean {
+function writeBlock(writer: HandoffWriter, block: ApiContentBlock): boolean {
   switch (block.type) {
     case "text":
       if (!block.text) return false;
@@ -156,8 +158,15 @@ function writeBlock(writer: PartWriter, block: ApiContentBlock): boolean {
  */
 export function renderHandoffParts(messages: ApiMessage[], maxImages = MAX_HANDOFF_IMAGES): { parts: HandoffPart[]; omittedImages: number } {
   const writer = new PartWriter(messages, maxImages);
+  writeHandoff(writer, messages, messages.length);
+  return { parts: writer.parts, omittedImages: writer.omittedImages };
+}
+
+/** Use the same labels, separators and omissions for estimation and rendering. */
+export function writeHandoff(writer: HandoffWriter, messages: ApiMessage[], end: number): void {
   let firstMessage = true;
-  for (const message of messages) {
+  for (let index = 0; index < end; index++) {
+    const message = messages[index];
     const blocks: ApiContentBlock[] = typeof message.content === "string"
       ? [{ type: "text", text: message.content }]
       : message.content;
@@ -171,7 +180,6 @@ export function renderHandoffParts(messages: ApiMessage[], maxImages = MAX_HANDO
       firstBlock = !writeBlock(writer, block) && firstBlock;
     }
   }
-  return { parts: writer.parts, omittedImages: writer.omittedImages };
 }
 
 /** The transcript of `history` wrapped for a session that has not seen it; empty when there is none. */

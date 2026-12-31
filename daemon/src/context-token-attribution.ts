@@ -188,9 +188,9 @@ function openAIImageTokenEstimate(mediaType: string, base64: string): number {
 // downscaling it to the model's input size. Assume the largest input size
 // (2576 px long edge, high-resolution models) so the estimate stays an upper bound.
 const ANTHROPIC_IMAGE_MAX_EDGE = 2576;
-const ANTHROPIC_IMAGE_MAX_TOKENS = 5_000;
+export const ANTHROPIC_IMAGE_MAX_TOKENS = 5_000;
 
-function anthropicImageTokenEstimate(mediaType: string, base64: string): number {
+export function anthropicImageTokenEstimate(mediaType: string, base64: string): number {
   const dims = imageDimensions(mediaType, base64);
   if (!dims || dims.width <= 0 || dims.height <= 0) return ANTHROPIC_IMAGE_MAX_TOKENS;
   const scale = Math.min(1, ANTHROPIC_IMAGE_MAX_EDGE / Math.max(dims.width, dims.height));

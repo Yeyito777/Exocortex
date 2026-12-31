@@ -18,10 +18,11 @@ import {
   type TokenTrackingContext,
   type StoredMessage,
 } from "./messages";
-import { contextMessageChars } from "./context-token-attribution";
+import { ANTHROPIC_IMAGE_MAX_TOKENS, anthropicImageTokenEstimate, contextMessageChars } from "./context-token-attribution";
 import type { ProviderTurnSession, ServiceTier, StreamCallbacks, StreamOptions, StreamRequestBudget, StreamResult } from "./providers/types";
 import { isNonRetryableProviderError, isContextWindowProviderError } from "./providers/errors";
-import { assistantProvider } from "./providers/handoff";
+import { assistantProvider, HANDOFF_HEADER, HANDOFF_FOOTER, MAX_HANDOFF_IMAGES, writeHandoff } from "./providers/handoff";
+import { isPlainUserMessage } from "./providers/anthropic/prompt";
 import { getMaxContext } from "./providers/registry";
 import { assertCanonicalMessage, isArchivedMessage, archiveWindow, lacksOlderMessages } from "./conversation-window";
 
@@ -347,7 +348,38 @@ function assertReplayBounded(conv: Conversation, messages: ApiMessage[]): void {
   assertBoundedContextReplay(estimateContextTokens(messages, conv.provider), getMaxContext(conv.provider, conv.model));
 }
 
+/** Claude receives a transcript and then the trailing prompts natively.
+ * Count the actual transcript text without allocating it. This excludes
+ * hidden thinking and includes the tool and role labels in long histories.
+ * Image validation belongs to the request builder: budget conservatively
+ * for the placeholders plus at most eight full-size historical images. */
+function claudeReplayChars(messages: ApiMessage[]): number {
+  let end = messages.length;
+  let chars = 0;
+  while (end > 0 && isPlainUserMessage(messages[end - 1])) {
+    chars += contextMessageChars(messages[--end] as StoredMessage, "anthropic");
+    if (end > 0) chars += 2; // joinContent separates adjacent text
+  }
+  if (end === 0) return chars;
+  let transcript = 0;
+  let imageTokens = 0;
+  const cap = MAX_HANDOFF_IMAGES * ANTHROPIC_IMAGE_MAX_TOKENS;
+  writeHandoff({
+    validImage: () => true,
+    text: text => { transcript += text.length; },
+    image: image => {
+      transcript += "[image attached]".length;
+      if (imageTokens < cap) imageTokens += anthropicImageTokenEstimate(image.mediaType, image.data);
+    },
+  }, messages, end);
+  // A single message is also costed in isolation when budgeting a suffix:
+  // the envelope is paid once per transcript, not once per message.
+  if (transcript && messages.length > 1) chars += HANDOFF_HEADER.length + HANDOFF_FOOTER.length;
+  return chars + transcript + 4 * Math.min(cap, imageTokens);
+}
+
 export function estimateContextTokens(messages: ApiMessage[], provider: ProviderId): number {
+  if (provider === "anthropic") return Math.ceil(claudeReplayChars(messages) / 4);
   const chars = messages.reduce((sum, message) => sum + contextMessageChars(message as Conversation["messages"][number], provider), 0);
   return Math.max(0, Math.ceil(chars / 4));
 }
