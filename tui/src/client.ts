@@ -1501,6 +1501,8 @@ export class DaemonClient {
   /** Accounts screen data; `watch` keeps it coming while the screen is open. Returns the request id. */
   accounts(options: { watch?: boolean; convId?: string | null } = {}): string {
     const reqId = `accounts_${++this.nextReqId}_${Date.now()}`;
+    // The new socket asks for the current watch or prefetch in accountsReconnected.
+    if (!this.socket || !this._connected) return reqId;
     this.send({
       type: "accounts",
       reqId,

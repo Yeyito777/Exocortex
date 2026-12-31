@@ -217,6 +217,20 @@ describe("DaemonClient request-scoped events", () => {
 });
 
 describe("DaemonClient commands", () => {
+  test("offline Accounts opens and closes are not replayed ahead of the replacement watch", () => {
+    const client = new DaemonClient(() => {});
+    client.accounts({ watch: true, convId: "first" });
+    client.accounts({ watch: false });
+    client.accounts({ watch: true, convId: "current" });
+    const writes: Command[] = [];
+    const wire = client as any;
+    wire.socket = { write: (line: string) => writes.push(JSON.parse(line)) };
+    wire._connected = true;
+    wire.flushPendingCommands();
+    const reqId = client.accounts({ watch: true, convId: "current" });
+    expect(writes).toEqual([{ type: "accounts", reqId, watch: true, convId: "current" }]);
+  });
+
   test("a late failure after an image timeout stays out of chat and leaves the retry alone", async () => {
     const events: unknown[] = [];
     const client = new DaemonClient(event => events.push(event));

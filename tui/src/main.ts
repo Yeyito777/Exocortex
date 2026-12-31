@@ -31,7 +31,7 @@ import { renderLocalPreview } from "./localpreview";
 import { disposeHistoryImages, handleHistoryImageResponse, invalidateHistoryImagePlacements } from "./historyimages";
 import { configureMathImages, disposeMathImages, mathImagesActive } from "./mathimages";
 import { handleImageModalKey } from "./imagemodal";
-import { closeAccountsScreen, handleAccountsScreenKey, prefetchAccounts, requestAccountsScreen } from "./accountsscreen";
+import { accountsReconnected, closeAccountsScreen, handleAccountsScreenKey, prefetchAccounts, requestAccountsScreen } from "./accountsscreen";
 import { closeResourcesPanel, handleResourcesPanelKey, handleResourcesPanelMouse, prefetchResourcesBreakdown, resourcesBreakdownRouteSwitched, resourcesPanelReconnected, toggleResourcesPanel } from "./resourcespanel";
 import {
   handleInstructionsModalKey,
@@ -2905,8 +2905,7 @@ function restoreDaemonSessionAfterReconnect(
   instructionsReconnected(state, daemon);
   // A restarted daemon forgot this client's Accounts watch; otherwise refresh
   // the snapshot the screen opens with (a route switch dropped it).
-  if (state.accountsScreen) daemon.accounts({ watch: true, convId: state.convId });
-  else prefetchAccounts(state, daemon, { force: true });
+  accountsReconnected(state, daemon);
   resourcesPanelReconnected(state, daemon);
   updateMonitor?.setRoute(daemon.remoteAlias);
   if (!conversationWillReload && state.convId && !loadStartingConversation(bootstrapAlreadyRequested)) loadConversationWindow(state.convId);

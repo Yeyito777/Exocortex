@@ -85,7 +85,18 @@ export function requestAccountsScreen(state: RenderState, daemon: AccountsReques
   if (state.accountsScreen) return;
   const cached = state.accountsSnapshotCache?.enabled ? forCurrentConversation(state, state.accountsSnapshotCache) : null;
   state.accountsScreen = { snapshot: cached, scroll: 0 };
+  watchAccounts(state, daemon);
+}
+
+function watchAccounts(state: RenderState, daemon: AccountsRequester): void {
   state.accountsOpenRequest = { reqId: daemon.accounts({ watch: true, convId: state.convId }) };
+}
+
+/** The old connection cannot answer either request. Keep an open card and its scroll position. */
+export function accountsReconnected(state: RenderState, daemon: AccountsRequester): void {
+  state.accountsPrefetchReqId = null;
+  if (state.accountsScreen) watchAccounts(state, daemon);
+  else prefetchAccounts(state, daemon);
 }
 
 /** Events after which the rows may differ: sign-ins, usage, account commands' answers, /proxy links. */

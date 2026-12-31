@@ -67,7 +67,7 @@ import { hydratePendingAIFromSnapshot } from "./events/pending-ai";
 import { imagePreviewRouteSwitched } from "./inlineimages";
 import { handleUserMacroError, handleUserMacrosEvent, userMacrosRouteSwitched } from "./usermacros/controller";
 import type { DaemonActions } from "./events/types";
-import { accountsMayHaveChanged, handleAccountsEvent, isAccountsPrefetchError, prefetchAccounts, type AccountsRequester } from "./accountsscreen";
+import { accountsMayHaveChanged, closeAccountsScreen, handleAccountsEvent, isAccountsPrefetchError, prefetchAccounts, type AccountsRequester } from "./accountsscreen";
 import { failBtwRequest, handleBtwEvent } from "./btw/events";
 import { noteImmediateQueuedDeliveries, settleRejectedQueueRequest } from "./queue";
 import { confirmDirectSendRequest, isClientOnlyHistoryRow, removeRepeatedPrompts, restoreFailedSends, restoreUnconfirmedSends, settleRejectedDirectSend } from "./sendecho";
@@ -177,9 +177,14 @@ export function handleEvent(
 
     case "error": {
       if (handleUserMacroError(state, event)) break;
+      if (isAccountsPrefetchError(state, event)) break;
+      if (event.reqId && event.reqId === state.accountsOpenRequest?.reqId) {
+        closeAccountsScreen(state, null);
+        pushSystemMessage(state, `✗ ${censorKnownAuthEmails(state, event.message)}`, theme.error);
+        break;
+      }
       // A Shift+Up/Down step the daemon refused: the top bar shows what it has.
       releaseLadderOnError(state, event.convId);
-      if (isAccountsPrefetchError(state, event)) break;
       if (isResourcesBreakdownError(state, event)) break;
       if (event.reqId && state.pendingTokenStatsView?.reqId === event.reqId) {
         // Daemons predating get_token_stats still push snapshots unprompted.

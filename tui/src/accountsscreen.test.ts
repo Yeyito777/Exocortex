@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import {
   ACCOUNTS_UNAVAILABLE_HINT,
+  accountsReconnected,
   accountsScreenLines,
   closeAccountsScreen,
   creditCell,
@@ -237,6 +238,34 @@ test("a reconnect asks again even if the last ask was lost", () => {
   expect(state.accountsPrefetchReqId).toBe("accounts_2");
   handleEvent({ type: "accounts", reqId: "accounts_2", snapshot: snapshot() }, state, noDaemon);
   expect(state.accountsSnapshotCache?.claude.accounts).toHaveLength(2);
+});
+
+test("an unsupported Accounts watch closes the loading screen and shows its error", () => {
+  const state = createInitialState();
+  const daemon = prefetchingDaemon();
+  requestAccountsScreen(state, daemon);
+  handleEvent({ type: "error", reqId: "accounts_1", message: "Unknown command: accounts" }, state, daemon);
+  expect(state.accountsScreen).toBeNull();
+  expect(state.accountsOpenRequest).toBeNull();
+  expect(state.messages.at(-1)).toMatchObject({ role: "system", text: expect.stringContaining("Unknown command: accounts") });
+  expect(daemon.calls).toHaveLength(1);
+});
+
+test("a reconnect while opening Accounts tracks the new watch and releases the old prefetch", () => {
+  const state = createInitialState();
+  const daemon = prefetchingDaemon();
+  prefetchAccounts(state, daemon);
+  requestAccountsScreen(state, daemon);
+  // The link dropped before either answer.
+  accountsReconnected(state, daemon);
+  expect(daemon.calls[2]).toEqual({ watch: true, convId: null });
+  const disabled = snapshot({ enabled: false }, []);
+  handleEvent({ type: "accounts", reqId: "accounts_3", snapshot: disabled }, state, daemon);
+  expect(state.accountsOpenRequest).toBeNull();
+  expect(state.accountsScreen).toBeNull();
+  expect(state.messages.at(-1)).toMatchObject({ text: ACCOUNTS_UNAVAILABLE_HINT });
+  handleEvent({ type: "usage_update", provider: "anthropic", usage: null }, state, daemon);
+  expect(daemon.calls).toHaveLength(4);
 });
 
 test("a daemon without the accounts command rejects the ask silently, and is not asked again", () => {
