@@ -26,6 +26,8 @@ import { consumeUsageReset, getLastUsage, handleUsageHeaders } from "../usage";
 import { configuredProviderProxies, ProviderProxyManager, setActiveProviderProxyManager } from "./manager";
 import { proxiedProviderUrl, providerProxyRoute, resetProviderProxyRoutesForTest } from "./route";
 import { fakeSsh, loggedIn, stubAuth } from "./testing";
+import { runWithProxyLinkWait } from "../proxy-link-wait";
+import { RetryableStreamAbortController } from "../watchdog-retry";
 
 const managers: ProviderProxyManager[] = [];
 const dirs: string[] = [];
@@ -282,6 +284,38 @@ describe("/proxy manager", () => {
     }) + "\n");
     expect(await pending).toMatchObject({ output: "finished", exitCode: 0 });
     expect(link.hasActiveWork).toBe(false);
+  });
+
+  test("a drop while rechecking a remote login lets the turn resume on the next connection", async () => {
+    const checking = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let hold = false;
+    const ssh = fakeSsh({ deps: { auth: stubAuth({ async status() {
+      if (hold) {
+        checking.resolve();
+        await release.promise;
+      }
+      return loggedIn;
+    } }) } });
+    const { manager } = makeManager(ssh.spawn);
+    await manager.set("openai", "box");
+    const link = manager.linkFor("openai")!;
+    link.remote.openai = { ...loggedIn, loggedIn: false };
+    hold = true;
+    const waits: string[] = [];
+    const session = runWithProxyLinkWait(new RetryableStreamAbortController(), () => getVerifiedSession(), {
+      alias: () => link.alias, connect: signal => link.waitReady(2_000, signal),
+    }, { start: alias => waits.push(alias), end: () => waits.push("end") }, { delaysMs: [1], budgetMs: 2_000 });
+    try {
+      await checking.promise;
+      hold = false;
+      ssh.spawned[0].kill();
+      expect((await session).accountKey).toBe("proxy:" + loggedIn.accountScope);
+      expect(waits).toEqual(["box", "end"]);
+      expect(ssh.spawned).toHaveLength(2);
+    } finally {
+      release.resolve();
+    }
   });
 
   test("a disconnect while obtaining a session invalidates even a cached login", async () => {

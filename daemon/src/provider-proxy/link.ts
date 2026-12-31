@@ -877,6 +877,9 @@ export class ProviderProxyLink {
       this.requests.set(command.reqId, (event) => {
         cleanup();
         if (event.type === resultType) resolve(event);
+        // A lost login check is safe for the turn's link wait to retry.
+        // Never turn a lost reset receipt into permission to spend it again.
+        else if (command.type === "provider_proxy_status" && !this.isConnected()) reject(this.unavailable());
         else reject(new Error(event.message ?? `${this.alias} refused the request.`));
       });
       this.send(command);
