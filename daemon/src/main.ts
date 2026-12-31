@@ -58,7 +58,7 @@ import { beginDaemonShutdown, DAEMON_RESTART_EXIT_CODE, getDaemonShutdownMode, r
 import { clearLiveTurns, clearStopRequest, hasFreshStopRequest, takeLiveTurnsLeftByUncleanExit } from "./restart-markers";
 import { setRestartRecoverableJobsListener } from "./streaming";
 import { getToolDisplayInfo } from "./tools/registry";
-import { getProviders, refreshProviders } from "./providers/registry";
+import { getProviders, refreshProviders, watchProviderConnectivity } from "./providers/registry";
 import { socketPath, pidPath, runtimeDir, worktreeName, isWindows, externalToolsDir, repoRoot } from "@exocortex/shared/paths";
 import { warmToolManifestCache } from "./helper-tool-manifest";
 import { join } from "path";
@@ -181,6 +181,7 @@ async function startDaemon(): Promise<void> {
     (client, cmd) => commandHandler?.(client, cmd),
   );
   profileMark("server_constructed");
+  const stopProviderRecovery = watchProviderConnectivity(connectivity, broadcastToolsAvailable);
 
   const formatFatal = (err: unknown): string => err instanceof Error ? (err.stack ?? err.message) : String(err);
 
@@ -210,6 +211,7 @@ async function startDaemon(): Promise<void> {
       stopWatchdog();
       stopFreezeMonitor();
       stopDaemonUpdateStatus();
+      stopProviderRecovery();
       connectivity.stop();
       stopExternalNotificationSoftWakeService();
       stopChronoService();
@@ -393,7 +395,7 @@ async function startDaemon(): Promise<void> {
   recoverPendingTitles(server);
   profileMark("pending_titles_recovered");
 
-  const broadcastToolsAvailable = () => {
+  function broadcastToolsAvailable() {
     const externalStyles = isWindows ? [] : getExternalToolStyles();
     server.broadcast({
       type: "tools_available",
@@ -407,7 +409,7 @@ async function startDaemon(): Promise<void> {
       ...(externalStyles.length > 0 ? { externalToolStyles: externalStyles } : {}),
       ...(commandHandler ? { providerProxies: commandHandler.providerProxies.list() } : {}),
     });
-  };
+  }
 
   // Initialize external tools (scan + watch for changes)
   if (!isWindows) {

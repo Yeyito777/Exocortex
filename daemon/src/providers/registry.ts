@@ -14,7 +14,9 @@ import {
   type EffortLevel,
   type ReasoningEffortInfo,
 } from "@exocortex/shared/messages";
+import type { ConnectivityMonitor } from "../connectivity";
 import { log } from "../log";
+import { classifyNetworkFailure } from "./errors";
 import { getProviderAdapter, getProviderAdapters } from "./catalog";
 
 /** Keep the menu consistent across catalog refreshes and clients, without adding levels. */
@@ -95,6 +97,33 @@ let providerCache: ProviderInfo[] | null = null;
 let lastRefreshAt = 0;
 let inflightRefresh: Promise<boolean> | null = null;
 const REFRESH_TTL_MS = 5 * 60 * 1000;
+let reportCatalogOutage: (() => void) | null = null;
+
+/** Boot may discover only fallback models before DNS works. Refresh on
+ * recovery even if no turn is running and no new client asks for the list. */
+export function watchProviderConnectivity(monitor: ConnectivityMonitor, changed: () => void): () => void {
+  let retry = false;
+  const onFailure = () => {
+    retry = true;
+    monitor.reportTrouble();
+  };
+  reportCatalogOutage = onFailure;
+  const recover = async () => {
+    // A slower adapter can still be finishing the failed batch. Joining it
+    // would put its fallback back in the five-minute cache.
+    if (inflightRefresh) await inflightRefresh;
+    if (!retry || !monitor.isOnline() || reportCatalogOutage !== onFailure) return;
+    retry = false;
+    if (await refreshProviders(true) && reportCatalogOutage === onFailure) changed();
+  };
+  const unsubscribe = monitor.subscribe(({ online }) => {
+    if (online && retry) void recover().catch(err => log("warn", `provider registry: refresh after reconnect failed: ${String(err)}`));
+  });
+  return () => {
+    if (reportCatalogOutage === onFailure) reportCatalogOutage = null;
+    unsubscribe();
+  };
+}
 
 function cloneProviders(providers: ProviderInfo[]): ProviderInfo[] {
   return structuredClone(providers);
@@ -128,6 +157,7 @@ async function refreshProviderInfo(fallback: ProviderInfo): Promise<ProviderInfo
       models,
     };
   } catch (err) {
+    if (classifyNetworkFailure(err)) reportCatalogOutage?.();
     log("warn", `provider registry: using fallback ${fallback.id} models (${err instanceof Error ? err.message : err})`);
     return fallback;
   }
