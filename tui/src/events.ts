@@ -27,6 +27,7 @@ import {
   handleConversationsList,
   handleConversationUpdated,
 } from "./events/conversations";
+import { keepVoiceDraft, refusedVoiceClips } from "./voicedraft";
 import { keepRefusedDraft } from "./pendingauth";
 import { removeOptimisticConversation } from "./sidebar";
 import {
@@ -202,16 +203,18 @@ export function handleEvent(
         && daemon.hasUnresolvedCreation?.(event.convId);
       const first = event.convId ? state.sidebar.optimisticConversations.get(event.convId) : undefined;
       const rejectedCreation = !creating && event.convId !== undefined && removeOptimisticConversation(state.sidebar, event.convId);
+      const clips = refusedVoiceClips.get(event);
+      if (rejectedCreation && first) keepVoiceDraft(first, clips);
       const kept = rejectedCreation && keepRefusedDraft(state, event.convId!, first);
       // Rejected queue/BTW mutations settle the optimistic UI they created.
-      const rejectedQueueEntry = settleRejectedQueueRequest(state, event.reqId, event.message);
+      const rejectedQueueEntry = settleRejectedQueueRequest(state, event.reqId, event.message, clips);
       // Sent from the chat view: its bubble says it was not delivered.
       if (rejectedQueueEntry === "chat") break;
       const savedDraft = kept || rejectedQueueEntry === "kept";
       const refusal = savedDraft ? `Message not sent. Kept in this window. ${event.message}` : event.message;
       failBtwRequest(state, event.reqId, event.message);
       // A rejected send never stays on screen looking sent.
-      const rejectedSend = settleRejectedDirectSend(state, daemon, event.reqId, event.message, event.convId);
+      const rejectedSend = settleRejectedDirectSend(state, daemon, event.reqId, event.message, event.convId, clips);
       // Sent from the chat: its bubble stays where he sent it, marked not delivered.
       if (rejectedSend === "queued" || rejectedSend === "chat") break;
       if (rejectedSend === "kept") {

@@ -19,7 +19,8 @@ import { queuedInputEndsChronoSleep } from "@exocortex/shared/chrono";
 
 import type { KeyEvent } from "./input";
 import { randomUUID } from "node:crypto";
-import type { ImageAttachment, MessageQuote, ProviderId, UserMessage } from "./messages";
+import { keepVoiceDraft, restoreVoiceDraft } from "./voicedraft";
+import type { VoiceClip, ImageAttachment, MessageQuote, ProviderId, UserMessage } from "./messages";
 import { takeReplyTarget, waitingQuote } from "./chatreply";
 import type { RenderState, QueueTiming, QueueWaitTarget, QueuedMessage } from "./state";
 import type { QueuedCommandInvocation } from "./protocol";
@@ -208,7 +209,7 @@ export function queueDraft(state: RenderState, entry: QueuedMessage): UserMessag
  * failed unqueue lifts the removal tombstone so the next snapshot shows the
  * entry again. Keep rejected prompts for explicit recall in the same window.
  */
-export function settleRejectedQueueRequest(state: RenderState, reqId: string | undefined, reason = ""): boolean | "chat" | "kept" {
+export function settleRejectedQueueRequest(state: RenderState, reqId: string | undefined, reason = "", clips?: VoiceClip[]): boolean | "chat" | "kept" {
   const unqueueId = unqueueIdFromRequestId(reqId);
   if (unqueueId) state.pendingQueueRemovalIds.delete(unqueueId);
   const queueId = queueIdFromRequestId(reqId);
@@ -217,9 +218,11 @@ export function settleRejectedQueueRequest(state: RenderState, reqId: string | u
   if (!rejected) return false;
   state.queuedMessages = state.queuedMessages.filter(message => message !== rejected);
   if (rejected.command || rejected.automation) return true;
-  const { convId, text, images } = rejected;
+  const { convId, images } = rejected;
   const at = rejected.createdAt ?? Date.now();
   const draft = queueDraft(state, rejected);
+  keepVoiceDraft(draft, clips);
+  const { text } = draft;
   const quote = draft.metadata?.replyTo;
   const blank = rejected.creationRefused || isNewConversationQueuedMessage(rejected);
   if (!rejected.fromChat || blank) {
@@ -232,8 +235,10 @@ export function settleRejectedQueueRequest(state: RenderState, reqId: string | u
   // fresh text, photos or a new reply target to return a refused prompt.
   recordFailedSend(state, { convId, text, images, reason, at, restore: draft });
   if (state.convId !== convId) return "chat";
-  if (!state.inputBuffer && !state.pendingImages.length && state.replyTarget?.convId !== convId && !state.queuePrompt) {
+  if (!state.inputBuffer && !state.pendingImages.length && state.replyTarget?.convId !== convId && !state.queuePrompt
+      && !state.voicePrompt && !state.voicePromptJobs.length) {
     replacePrompt(state, text);
+    restoreVoiceDraft(state, draft);
     state.pendingImages = [...(images ?? [])];
     if (quote) state.replyTarget = { convId, quote };
   } else {

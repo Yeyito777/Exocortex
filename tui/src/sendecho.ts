@@ -21,7 +21,8 @@
  */
 
 import { randomUUID } from "node:crypto";
-import type { ImageAttachment, Message, SystemMessage, UserMessage } from "./messages";
+import { keepVoiceDraft, restoreVoiceDraft } from "./voicedraft";
+import type { VoiceClip, ImageAttachment, Message, SystemMessage, UserMessage } from "./messages";
 import type { DaemonActions } from "./events/types";
 import type { Command, UnwindConversationCommand, UserMessageEvent } from "./protocol";
 import { admitsPrompt, sameHistoryPrompt } from "./send-receipt";
@@ -307,7 +308,7 @@ export function takeRejectedDirectSend(state: RenderState, reqId: string | undef
 }
 
 export interface QueueRejectedSendActions {
-  queueMessage?(convId: string, text: string, timing: "message-end", images: ImageAttachment[] | undefined, options: { queueId: string; replyTo?: string }): void;
+  queueMessage?(convId: string, text: string, timing: "message-end", images: ImageAttachment[] | undefined, options: { queueId: string; replyTo?: string; voiceClips?: VoiceClip[] }): void;
 }
 
 /**
@@ -321,6 +322,7 @@ export function settleRejectedDirectSend(
   reqId: string | undefined,
   message: string,
   convId?: string,
+  voiceClips?: VoiceClip[],
 ): "queued" | "restored" | "kept" | "chat" | null {
   const send = takeRejectedDirectSend(state, reqId, convId);
   if (!send) return null;
@@ -331,18 +333,20 @@ export function settleRejectedDirectSend(
     const replyTo = replyQuote?.id;
     state.queuedMessages.push({ id: queueId, optimistic: true, convId: send.convId, text, timing: "message-end", images, source: "daemon",
       createdAt: Date.now(), ...(send.fromChat ? { fromChat: true } : {}), ...(replyTo ? { replyTo, replyQuote } : {}) });
-    daemon.queueMessage(send.convId, text, "message-end", images, { queueId, ...(replyTo ? { replyTo } : {}) });
+    daemon.queueMessage(send.convId, text, "message-end", images, { queueId, ...(replyTo ? { replyTo } : {}), ...(voiceClips ? { voiceClips } : {}) });
     return "queued";
   }
-  // Combining two replies in the prompt would silently change at least
-  // one recipient. Leave any newer reply or timing selection untouched.
+  keepVoiceDraft(send.message, voiceClips);
+  // Combining two replies can change the recipient. Combining voice drafts
+  // can detach a recording from its words. Preserve either draft separately.
   const separate = send.convId === state.convId && (state.replyTarget?.convId === send.convId
-    || (send.message.metadata?.replyTo && (state.inputBuffer || state.pendingImages.length || state.queuePrompt)));
+    || ((voiceClips || send.message.metadata?.replyTo) && (state.inputBuffer || state.pendingImages.length || state.queuePrompt))
+    || state.voicePrompt || state.voicePromptJobs.length > 0 || state.voiceDraft?.spans.length);
   if (separate) state.keptDrafts.set(send.message, send.convId);
   else if (!restoreRefusedPrompt(state, send, message)) return "chat";
   if (!chatViewActive(state)) return separate ? "kept" : "restored";
   // The chat keeps his bubble where he sent it, marked, as for a send while a turn runs.
-  recordFailedSend(state, { convId: send.convId, text, images, reason: message, at: send.startedAt });
+  recordFailedSend(state, { convId: send.convId, text: send.message.text, images, reason: message, at: send.startedAt });
   return "chat";
 }
 
@@ -434,6 +438,7 @@ export function restoreRefusedPrompt(state: RenderState, send: Pick<UnconfirmedS
     state.replyTarget = { convId: send.convId, quote };
   }
   restoreToPrompt(state, send.message);
+  restoreVoiceDraft(state, send.message);
   return true;
 }
 
@@ -443,7 +448,7 @@ export function restoreFailedSends(state: RenderState, convId: string): void {
     if (failed.convId !== convId) continue;
     if (!state.messages.includes(failed.message)) insertFailedSend(state, failed);
     if (failed.restore && state.convId === convId && !state.inputBuffer && !state.pendingImages.length
-        && state.replyTarget?.convId !== convId && !state.queuePrompt) {
+        && state.replyTarget?.convId !== convId && !state.queuePrompt && !state.voicePrompt && !state.voicePromptJobs.length) {
       // Manual recall consumes the same entry even if the bubble remains.
       if (state.keptDrafts.delete(failed.restore)) {
         restoreRefusedPrompt(state, { convId, startedAt: failed.at, message: failed.restore }, failed.reason);

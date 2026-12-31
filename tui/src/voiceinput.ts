@@ -32,13 +32,13 @@ import {
   deriveVoiceSuffixText,
   resolveVoiceInsertionPos,
 } from "./voiceposition";
+import { UNTRANSCRIBED_VOICE, type DictationSpan } from "./voicedraft";
 import { expandMacros, macroEnvironmentForState } from "./macros";
 
 const VOICE_RECORDING_REPEAT_INITIAL_GRACE_MS = 1000;
 const VOICE_RECORDING_REPEAT_IDLE_TIMEOUT_MS = 250;
 const VOICE_SPINNER_INTERVAL_MS = 80;
 const VOICE_MIN_RECORDING_MS = 500;
-const UNTRANSCRIBED_VOICE = "[voice]";
 
 interface VoiceRecorderLike {
   stop(): Promise<RecordedVoiceClip>;
@@ -75,12 +75,6 @@ export interface SubmittedVoiceTranscription {
 
 export interface SubmitVoiceTranscriptionOptions {
   queueTiming?: QueueTiming;
-}
-
-interface DictationSpan {
-  start: number;
-  end: number;
-  clip: VoiceClip;
 }
 
 interface SubmittedVoiceSession {
@@ -152,29 +146,24 @@ export function createVoiceInputController(
 
   // Track the exact text inserted by ASR. An edit inside it retires that
   // clip, while edits to the surrounding prompt just move its boundaries.
-  let spans: DictationSpan[] = [];
-  let spanBuffer = "";
-  let spanConvId = state.convId;
-
   function currentSpans(buffer: string): DictationSpan[] {
-    if (spanBuffer !== buffer || spanConvId !== state.convId) {
-      spans = [];
-      spanBuffer = "";
-    }
-    return spans;
+    const draft = state.voiceDraft;
+    if (draft?.buffer === buffer && draft.convId === state.convId) return draft.spans;
+    state.voiceDraft = undefined;
+    return [];
   }
 
-  function moveSpans(before: string, start: number, end: number, after: string): void {
+  function moveSpans(before: string, start: number, end: number, after: string): DictationSpan[] {
     const delta = after.length - before.length;
-    spans = currentSpans(before).filter(span => {
+    const spans = currentSpans(before).filter(span => {
       if (span.end <= start) return true;
       if (span.start < end) return false;
       span.start += delta;
       span.end += delta;
       return true;
     });
-    spanBuffer = after;
-    spanConvId = state.convId;
+    state.voiceDraft = { buffer: after, convId: state.convId, spans };
+    return spans;
   }
 
   function isVoicePromptContext(): boolean {
@@ -455,7 +444,7 @@ export function createVoiceInputController(
       const sharedSuffix = suffixText && promptSpacingJobs().some(other => other.insertionPos === job.insertionPos)
         ? suffixText.length : 0;
       const next = insertVoiceTranscriptPreservingCursor(prevBuffer, prevCursor, job.insertionPos, normalized, job.prefixText ?? "", suffixText);
-      moveSpans(prevBuffer, job.insertionPos, job.insertionPos, next.buffer);
+      const spans = moveSpans(prevBuffer, job.insertionPos, job.insertionPos, next.buffer);
       if (job.clip) {
         const start = job.insertionPos + (job.prefixText?.length ?? 0);
         spans.push({ start, end: start + normalized.length, clip: job.clip });
@@ -631,8 +620,7 @@ export function createVoiceInputController(
     if (!submission) return false;
 
     session.submitted = { submission, buffer, jobs, nativeAudio, spans: completed };
-    spans = [];
-    spanBuffer = "";
+    state.voiceDraft = undefined;
     state.autocomplete = null;
     state.voicePrompt = null;
     state.voicePromptJobs = [];
@@ -660,9 +648,7 @@ export function createVoiceInputController(
 
     const quote = submitted.submission.message.metadata?.replyTo;
     if (quote && state.convId) state.replyTarget = { convId: state.convId, quote };
-    spans = submitted.spans;
-    spanBuffer = submitted.buffer;
-    spanConvId = state.convId;
+    state.voiceDraft = { buffer: submitted.buffer, convId: state.convId, spans: submitted.spans };
     state.inputBuffer = submitted.buffer;
     state.cursorPos = submitted.buffer.length;
     state.pendingImages = submitted.submission.images ? [...submitted.submission.images] : [];
@@ -762,14 +748,14 @@ export function createVoiceInputController(
       session.recorder.abort();
       session.recorder = null;
     }
-    spans = [];
-    spanBuffer = "";
+    state.voiceDraft = undefined;
     resetVoiceOverlay();
   }
 
   function syncPromptEdit(previousBuffer: string): void {
     const voices = [...state.voicePromptJobs, ...(state.voicePrompt?.phase === "transcribing" ? [state.voicePrompt] : [])];
-    if (!voices.length && !spans.length) return;
+    const spans = state.voiceDraft?.spans;
+    if (!voices.length && !spans?.length) return;
     const nextBuffer = state.inputBuffer;
     if (previousBuffer === nextBuffer) return;
 
@@ -791,7 +777,7 @@ export function createVoiceInputController(
     const oldEditLength = oldEditEnd - oldEditStart;
     const newEditLength = nextBuffer.length - prefix - suffix;
 
-    if (spans.length) moveSpans(previousBuffer, oldEditStart, oldEditEnd, nextBuffer);
+    if (spans?.length) moveSpans(previousBuffer, oldEditStart, oldEditEnd, nextBuffer);
     for (const voice of voices) {
       if (oldEditStart > voice.insertionPos) continue;
       if (oldEditStart === voice.insertionPos) {
