@@ -7,7 +7,15 @@ import { flushDiskSync, removeFileSoon, writeFileSoon } from "../../disk-queue";
 import { log } from "../../log";
 import type { UsageData, UsageResetCredits, UsageWindow } from "../../messages";
 import type { UsageResetOutcome } from "../../protocol";
-import { currentOpenAILoginKind, getActiveOpenAIApiKeyInfo, getCurrentAccountKey, getVerifiedSession, type VerifiedOpenAISession } from "./auth";
+import {
+  accountScopeForKey,
+  currentOpenAILoginKind,
+  getActiveOpenAIApiKeyInfo,
+  getChatGPTAccountScope,
+  getCurrentAccountKey,
+  getVerifiedSession,
+  type VerifiedOpenAISession,
+} from "./auth";
 import { apiKeyCredit, apiKeyUsage } from "./api-key-usage";
 import {
   OPENAI_USAGE_RESET_CONSUME_URL,
@@ -188,7 +196,9 @@ export function refreshUsage(onUpdate: (usage: UsageData | null) => void): void 
 export async function refreshRemoteUsage(): Promise<UsageData | null> {
   // Usage windows belong to ChatGPT plans; an API key is billed per token instead.
   if (currentOpenAILoginKind() === "api_key") return apiKeyUsageData();
+  const generation = usageGeneration;
   const session = await getVerifiedSession({ chatgptOnly: true });
+  if (generation !== usageGeneration) return getLastUsage();
   const accountKey = accountKeyForSession(session);
   await refreshRemoteUsageForSession(session);
   return isCurrentAccount(accountKey) ? usageForAccount(accountKey) : usageForCurrentAccount();
@@ -553,7 +563,15 @@ function parseDurationMinutes(value: string | null): number | null {
 }
 
 export async function consumeUsageReset(): Promise<{ outcome: UsageResetOutcome; windowsReset: number; remainingResets?: number }> {
+  const generation = usageGeneration;
+  const requested = getChatGPTAccountScope();
   const session = await getVerifiedSession({ chatgptOnly: true });
+  // Verification follows account changes. A redemption belongs only to
+  // the plan the user selected when they requested it.
+  if (generation !== usageGeneration || requested !== accountScopeForKey(session.accountKey)
+    || requested !== getChatGPTAccountScope()) {
+    throw new Error("The OpenAI account or route changed during verification. No reset was sent.");
+  }
   return consumeUsageResetForSession(session, randomUUID());
 }
 

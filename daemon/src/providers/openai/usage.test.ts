@@ -4,17 +4,19 @@ import { dataDir, runtimeDir } from "@exocortex/shared/paths";
 import { clearProviderAuth, saveProviderAuth } from "../../store";
 import {
   clearUsage,
+  consumeUsageReset,
   consumeUsageResetForSessionForTest,
   getLastUsage,
   handleUsageHeaders,
   mergeRemoteUsageForTest,
   OPENAI_USAGE_ACCOUNT_KEY_HEADER,
+  refreshRemoteUsage,
   refreshUsage,
   setOpenAIUsageFetchForTest,
   usageLimitResetAt,
 } from "./usage";
 import type { UsageData } from "../../messages";
-import type { StoredOpenAIAuthPool } from "./auth";
+import { switchAccount, type StoredOpenAIAuthPool } from "./auth";
 import type { StoredOpenAIAuth } from "./session";
 
 function makeAuth(email: string, accountId: string, accessToken: string): StoredOpenAIAuth {
@@ -45,9 +47,9 @@ function makeAuth(email: string, accountId: string, accessToken: string): Stored
   };
 }
 
-function savePool(currentIndex: number): void {
+function savePool(currentIndex: number, firstToken = "token-one"): void {
   const accounts = [
-    makeAuth("one@example.com", "acct_one", "token-one"),
+    makeAuth("one@example.com", "acct_one", firstToken),
     makeAuth("two@example.com", "acct_two", "token-two"),
   ];
   saveProviderAuth("openai", {
@@ -291,6 +293,57 @@ describe("OpenAI usage header parsing", () => {
       expect(calls).toBe(3);
     } finally {
       Date.now = clock;
+    }
+  });
+
+  test.each(["account", "route"])("a reset cannot follow a change of %s while checking sign-in", async change => {
+    savePool(0, `checking-${change}`);
+    const original = globalThis.fetch;
+    const checking = Promise.withResolvers<void>();
+    globalThis.fetch = (async () => {
+      await checking.promise;
+      return Response.json({});
+    }) as unknown as typeof fetch;
+    const redeemed: Array<string | null> = [];
+    setOpenAIUsageFetchForTest(async (_, init) => {
+      if (init?.method !== "POST") return Response.json({});
+      redeemed.push(new Headers(init.headers).get("ChatGPT-Account-ID"));
+      return Response.json({ code: "reset", windows_reset: 1 });
+    });
+    try {
+      const pending = consumeUsageReset();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (change === "account") switchAccount("two@example.com");
+      else clearUsage();
+      checking.resolve();
+      const error = await pending.then(() => null, cause => String(cause));
+      expect(redeemed).toEqual([]);
+      expect(error).toMatch(/changed/i);
+      expect(await consumeUsageReset()).toEqual({ outcome: "reset", windowsReset: 1 });
+      expect(redeemed).toEqual([change === "account" ? "acct_two" : "acct_one"]);
+    } finally {
+      checking.resolve();
+      globalThis.fetch = original;
+    }
+  });
+
+  test("clearing usage during sign-in prevents a late poll on the old route", async () => {
+    savePool(0);
+    const original = globalThis.fetch;
+    globalThis.fetch = (async () => Response.json({})) as unknown as typeof fetch;
+    let requests = 0;
+    setOpenAIUsageFetchForTest(async () => {
+      requests++;
+      return Response.json({ available_count: 3 });
+    });
+    try {
+      const pending = refreshRemoteUsage();
+      clearUsage();
+      await pending;
+      expect(requests).toBe(0);
+      expect(getLastUsage()).toBeNull();
+    } finally {
+      globalThis.fetch = original;
     }
   });
 
