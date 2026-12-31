@@ -6,6 +6,7 @@
  * route here talks to its API directly, exactly as without /proxy.
  */
 
+import { geminiProxyAlias, geminiProxyTrusted } from "../providers/gemini/transport";
 import { hostname } from "node:os";
 import type { ProviderId, UsageData } from "../messages";
 import type { ProviderProxyAccountMove, ProviderProxyFeature, ProviderProxyRemoteAccounts, ProviderProxyRemoteStatus, ProxyableProviderId } from "@exocortex/shared/provider-proxy";
@@ -61,6 +62,30 @@ export function isProviderProxyLinkDownMessage(message: string): boolean {
   return message.includes(PROVIDER_PROXY_LINK_DOWN_PREFIX);
 }
 
+// An untrusted HTTP provider runs its entire agent on the other machine.
+// It has no forwarder and never joins the bidirectional provider link.
+export interface IsolatedRoute {
+  alias: string;
+  controller: AbortController;
+  report: (error: string | null) => void;
+}
+const isolated = new Map<ProxyableProviderId, IsolatedRoute>();
+
+export function isolatedRoute(provider: string | undefined): IsolatedRoute | null {
+  return isProxyableProvider(provider) ? isolated.get(provider) ?? null : null;
+}
+
+/** Routes which must never have a local tool executor or a client machine. */
+export function remoteToolsAlias(provider: string | undefined): string | null {
+  return provider === "gemini" && !geminiProxyTrusted() ? geminiProxyAlias() : isolatedRoute(provider)?.alias ?? null;
+}
+
+export function setIsolatedRoute(provider: ProxyableProviderId, route: IsolatedRoute | null): void {
+  isolated.get(provider)?.controller.abort();
+  if (route) isolated.set(provider, route);
+  else isolated.delete(provider);
+}
+
 const routes = new Map<ProxyableProviderId, ProviderProxyRoute>();
 let hooks: ProviderProxyHooks | null = null;
 /** The remote account's usage, kept apart from this machine's own (see daemon/src/usage.ts). */
@@ -71,7 +96,7 @@ export function providerProxyRoute(provider: ProviderId | string | undefined): P
 }
 
 export function isProviderProxied(provider: ProviderId | string | undefined): boolean {
-  return providerProxyRoute(provider) !== null;
+  return providerProxyRoute(provider) !== null || !!isolatedRoute(provider);
 }
 
 export function setProviderProxyRoute(provider: ProxyableProviderId, route: ProviderProxyRoute | null): void {
@@ -193,6 +218,7 @@ export function proxiedProviderUrl(provider: ProxyableProviderId, url: string, d
 }
 
 export function resetProviderProxyRoutesForTest(): void {
+  for (const provider of isolated.keys()) setIsolatedRoute(provider, null);
   routes.clear();
   proxiedUsage.clear();
   hooks = null;

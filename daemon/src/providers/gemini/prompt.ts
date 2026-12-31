@@ -78,11 +78,11 @@ export function resetSessionHeadsForTest(): void {
   heads = new Map();
 }
 
-export function planGeminiPrompt(messages: ApiMessage[], cwd: string, ssh?: string): GeminiPromptPlan {
+export function planGeminiPrompt(messages: ApiMessage[], cwd: string, ssh?: string, trusted = false): GeminiPromptPlan {
   for (let i = messages.length - 1; i >= 0; i--) {
     const data = messages[i].providerData?.gemini;
     if (!data) continue;
-    if (data.ssh !== ssh || data.cwd !== cwd || sessionHead(data.sessionId) !== data.mark) break;
+    if (data.ssh !== ssh || !!data.trusted !== trusted || data.cwd !== cwd || sessionHead(data.sessionId) !== data.mark) break;
     return { resume: data, pending: messages.slice(i + 1) };
   }
   return { resume: null, pending: messages };

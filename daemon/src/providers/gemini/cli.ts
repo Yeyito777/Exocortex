@@ -4,6 +4,7 @@
  * sign-in; Exocortex never reads its credentials.
  */
 
+import { proxySshEnv } from "../../provider-proxy/ssh";
 import { agySshArgs, geminiProxyAlias, type RemoteAgyCommand } from "./transport";
 import { runCommand } from "../../commands";
 import { existsSync } from "node:fs";
@@ -21,7 +22,7 @@ export const AGY_LOGIN_COMMAND = "agy acp --login";
  * or Vertex/Agent Platform credentials. Stripped, so turns always bill the
  * owner's Google AI plan.
  */
-const NON_SUBSCRIPTION_ENV = [
+export const NON_SUBSCRIPTION_ENV = [
   "GEMINI_API_KEY",
   "GOOGLE_API_KEY",
   "GOOGLE_GENAI_USE_VERTEXAI",
@@ -100,7 +101,7 @@ export async function runAgy(command: "models" | "--version", options: { timeout
   if (!target && !hasAgyBinary()) throw new AuthError(agyMissingMessage());
   const argv = target ? ["ssh", ...sshAgy(target, command)] : [agyBinary(), command];
   const { stdout, stderr, exitCode, timedOut } = await runCommand(argv, {
-    cwd: options.cwd ?? homedir(), env: agyEnv(), timeoutMs: options.timeoutMs ?? 30_000, signal: options.signal,
+    cwd: options.cwd ?? homedir(), env: target ? proxySshEnv() : agyEnv(), timeoutMs: options.timeoutMs ?? 30_000, signal: options.signal,
   });
   return { exitCode, stdout: stdout.toString(), stderr: stderr.toString(), ...(timedOut ? { timedOut } : {}) };
 }

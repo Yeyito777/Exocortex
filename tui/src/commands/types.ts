@@ -2,7 +2,7 @@ import type { FastMode } from "@exocortex/shared/messages";
 import type { ConversationDefaults } from "@exocortex/shared/config";
 import type { ModelSelection } from "./model";
 import type { RenderState } from "../state";
-import type { GoalAction, OpenAILoginMethod, QueuedCommandInvocation, QueueWaitTarget, TrimMode } from "../protocol";
+import type { GoalAction, OpenAILoginMethod, ProviderProxyCommand, QueuedCommandInvocation, QueueWaitTarget, TrimMode } from "../protocol";
 import type { ProviderId, EffortLevel } from "../messages";
 import type { ChronoRequest } from "../chronoschedule";
 import type { TokenStatsView } from "./tokens";
@@ -61,7 +61,7 @@ type CommandAction =
   | { type: "token_stats_requested"; view: TokenStatsView }
   | { type: "set_system_instructions"; text: string }
   | { type: "ssh"; action: "connect" | "status" | "cancel"; alias?: string }
-  | { type: "provider_proxy"; action: "status" | "set" | "off"; provider?: ProviderId; alias?: string }
+  | ProviderProxyCommand
   | { type: "save_user_macro"; macro: UserMacro; create: boolean; retryText?: string }
   | { type: "delete_user_macro"; name: string; retryText?: string }
   | { type: "restore_user_macro"; macro: UserMacro }

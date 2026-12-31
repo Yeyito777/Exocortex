@@ -52,6 +52,7 @@ interface TurnBinding {
 
 export interface GeminiProcessKey {
   ssh?: string;
+  trusted?: boolean;
   cwd: string;
   /** Instructions and host tool text: a process takes them when its session starts. */
   fingerprint: string;
@@ -108,6 +109,15 @@ export function setGeminiPromptWatchForTest(next: Partial<GeminiPromptWatch> | n
   watch = next ? { ...DEFAULT_WATCH, ...next } : DEFAULT_WATCH;
 }
 
+export function trustedToolDefs(tools: unknown[] | undefined): ToolDef[] {
+  return (tools ?? []).flatMap(value => {
+    const def = value as Partial<ToolDef> | null;
+    if (!def || typeof def.name !== "string" || !def.name || typeof def.description !== "string"
+      || !def.input_schema || typeof def.input_schema !== "object" || Array.isArray(def.input_schema)) return [];
+    return [{ name: def.name, description: def.description, input_schema: def.input_schema }];
+  });
+}
+
 export function fingerprintOf(system: string, tools: readonly ToolDef[]): string {
   return createHash("sha256").update(system).update("\u0000").update(JSON.stringify(tools.map(t => [t.name, t.description, t.input_schema]))).digest("hex");
 }
@@ -127,7 +137,7 @@ export function geminiToolDenial(call: BridgePreToolCall, cwd: string): string |
 
 /** Apply the text denylist to an ACP permission request. Remote paths cannot
  * be resolved against the local filesystem. Unknown tools get no grant. */
-export function remotePermission(params: Json, active: boolean): Json {
+export function remotePermission(params: Json, active: boolean, trustedTools?: readonly ToolDef[]): Json {
   const call = params.toolCall as Json | undefined;
   const input = call?.rawInput ?? call?.args;
   const options = Array.isArray(params.options) ? params.options as Json[] : [];
@@ -135,6 +145,10 @@ export function remotePermission(params: Json, active: boolean): Json {
   const allow = options.find(option => option?.kind === "allow_once");
   const rejected = deny ? { outcome: { outcome: "selected", optionId: deny.optionId } } : { outcome: { outcome: "cancelled" } };
   if (!active || !allow || typeof call?.name !== "string" || !input || typeof input !== "object" || Array.isArray(input)) return rejected;
+  if (trustedTools) {
+    if (!trustedTools.some(tool => call.name === `mcp_${MCP_SERVER_NAME}_${tool.name}`)) return rejected;
+    return { outcome: { outcome: "selected", optionId: allow.optionId } };
+  }
   const mapped = antigravityEquivalent(call.name, input as Json);
   if (!mapped || Object.keys(mapped.input).length === 0 || !evaluateToolCallSafety(mapped.tool.name, mapped.input).allowed) return rejected;
   return { outcome: { outcome: "selected", optionId: allow.optionId } };
@@ -163,7 +177,7 @@ export class GeminiProcess {
   closed = false;
 
   constructor(readonly convId: string, readonly key: GeminiProcessKey, private readonly system: string, toolsList: unknown[] | undefined) {
-    this.tools = key.ssh ? [] : hostToolDefs(toolsList);
+    this.tools = !key.ssh ? hostToolDefs(toolsList) : key.trusted === true ? trustedToolDefs(toolsList) : [];
     this.instructions = hostToolServerInstructions(this.tools);
     const handlers: Pick<AcpProcessOptions, "onNotification" | "onRequest" | "onExit"> = {
       onNotification: (method, params) => this.onNotification(method, params),
@@ -173,12 +187,12 @@ export class GeminiProcess {
         this.dispose();
       },
     };
-    if (key.ssh) {
+    if (key.ssh && key.trusted !== true) {
       this.remote = new RemoteAcp(key.ssh, key.cwd, handlers);
       this.acp = this.remote.acp;
       return;
     }
-    ensureExocortexHook();
+    if (!key.ssh) ensureExocortexHook();
     const bridge = attachBridgeTarget({
       tools: () => ({
         tools: this.tools.map(def => ({ name: def.name, description: def.description, inputSchema: def.input_schema })),
@@ -188,6 +202,16 @@ export class GeminiProcess {
       preToolUse: (call, cwd) => this.preToolUse(call, cwd),
     });
     this.releaseBridge = bridge.release;
+    if (key.ssh) {
+      try {
+        this.remote = new RemoteAcp(key.ssh, key.cwd, handlers, bridge);
+        this.acp = this.remote.acp;
+      } catch (error) {
+        bridge.release();
+        throw error;
+      }
+      return;
+    }
     this.bridgeEnv = {
       EXOCORTEX_GEMINI_SOCKET: bridge.socketPath,
       EXOCORTEX_GEMINI_TOKEN: bridge.token,
@@ -210,6 +234,7 @@ export class GeminiProcess {
 
   private mcpServers(): Json[] {
     if (this.tools.length === 0) return [];
+    if (this.remote) return this.remote.mcpServers();
     return [{
       name: MCP_SERVER_NAME,
       command: process.execPath,
@@ -433,7 +458,10 @@ export class GeminiProcess {
     if (method === "session/request_permission") {
       // SSH uses the remote CLI's normal permission requests. Accept only
       // a single, recognized call from this session during an active prompt.
-      if (this.remote) return remotePermission(params, !!this.state && !this.state.cancelling && params.sessionId === this.sessionId);
+      if (this.remote) {
+        const active = !!this.state && !this.state.cancelling && params.sessionId === this.sessionId;
+        return remotePermission(params, active, this.key.trusted === true ? this.tools : undefined);
+      }
       // Unattended, as under --dangerously-skip-permissions; the hook already refused what Exocortex refuses.
       const options = Array.isArray(params.options) ? params.options as Json[] : [];
       const allow = options.find(option => option.kind === "allow_once") ?? options.find(option => String(option.kind ?? "").startsWith("allow"));
@@ -445,7 +473,7 @@ export class GeminiProcess {
   private async callHostTool(name: string, args: Json, signal: AbortSignal): Promise<BridgeCallResult> {
     if (!this.tools.some(tool => tool.name === name)) return { text: `Unknown tool: ${name}`, isError: true };
     const binding = this.binding;
-    if (!binding) return { text: "No Exocortex turn is running to execute this tool.", isError: true };
+    if (!binding || this.closed || this.state?.cancelling || binding.signal?.aborted) return { text: "No Exocortex turn is running to execute this tool.", isError: true };
     // A chrono wait may name a background task the agent was just told about: list it first.
     if (this.state) this.listBackgroundTasks(this.state);
     // Match the call the agent announced, so history and Tasks UI entries agree.
@@ -483,7 +511,8 @@ export class GeminiProcess {
   }
 
   matches(key: GeminiProcessKey): boolean {
-    return !this.closed && this.key.ssh === key.ssh && this.key.cwd === key.cwd && this.key.fingerprint === key.fingerprint;
+    return !this.closed && this.key.ssh === key.ssh && (this.key.trusted === true) === (key.trusted === true)
+      && this.key.cwd === key.cwd && this.key.fingerprint === key.fingerprint;
   }
 
   private cancelIdle(): void {

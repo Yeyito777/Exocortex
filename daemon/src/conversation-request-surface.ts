@@ -4,7 +4,7 @@ import type { Conversation } from "./messages";
 import { scopedSubagentPromptOptions } from "./subagent-policy";
 import { buildAppAgentSystemPrompt, buildClaudeCodeSystemAppend, buildSystemPrompt } from "./system";
 import { getConversationToolNames, getToolDefs } from "./tools/registry";
-import { geminiProxyAlias } from "./providers/gemini/transport";
+import { remoteToolsAlias } from "./provider-proxy/route";
 import { getModelInfo } from "./providers/registry";
 import { getAppRecord, type AppConversationRecord } from "./app-registry";
 import { appToolSurfaceDefs, resolveAppBuiltinTools } from "./app-tools";
@@ -31,6 +31,15 @@ export function buildConversationRequestSurface(
 ) {
   const app = getAppRecord(options.conversationId);
   if (app) return buildAppRequestSurface(conversation, app, options);
+  // The remote agent provides its own environment, instructions and tools.
+  // Do not append this machine's system files or external tool manifests.
+  if (remoteToolsAlias(conversation.provider)) return {
+    system: options.conversationInstructions ?? "",
+    tools: [],
+    toolNames: [],
+    claudeCodeApp: undefined,
+    sandbox: undefined,
+  };
   const subagentMaxDepth = options.subagentMaxDepth ?? conversation.subagentMaxDepth ?? null;
   const scopedPromptOptions = scopedSubagentPromptOptions(conversation, subagentMaxDepth);
   const chatOnly = getModelInfo(conversation.provider, conversation.model)?.supportsTools === false;
@@ -44,7 +53,7 @@ export function buildConversationRequestSurface(
     system: runsOwnAgentLoop(conversation.provider) ? buildClaudeCodeSystemAppend({
       conversationInstructions: options.conversationInstructions,
       ...(scopedPromptOptions ?? {}),
-      includeExternalToolHints: !chatOnly && !(conversation.provider === "gemini" && geminiProxyAlias()),
+      includeExternalToolHints: !chatOnly,
     }) : buildSystemPrompt({
       conversationInstructions: options.conversationInstructions,
       conversationId: options.conversationId,

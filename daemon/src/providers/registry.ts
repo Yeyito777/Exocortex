@@ -17,6 +17,7 @@ import {
 import type { ConnectivityMonitor } from "../connectivity";
 import { log } from "../log";
 import { classifyNetworkFailure } from "./errors";
+import { isolatedRoute } from "../provider-proxy/route";
 import { getProviderAdapter, getProviderAdapters } from "./catalog";
 
 /** Keep the menu consistent across catalog refreshes and clients, without adding levels. */
@@ -162,6 +163,9 @@ function chooseDefaultModel(providerId: ProviderId, models: ModelInfo[]): ModelI
 }
 
 async function refreshProviderInfo(fallback: ProviderInfo): Promise<ProviderInfo> {
+  // No local login and no remote-controlled model metadata on isolated routes.
+  // The remote daemon validates the selected model again on each turn.
+  if (isolatedRoute(fallback.id)) return fallback;
   try {
     const adapter = getProviderAdapter(fallback.id);
     const models = effortMenuModels(fallback.id, await adapter.models.fetch());

@@ -24,6 +24,7 @@ import { CLIENT_HOST_DETACHED_NOTICE, clientHostNotice, userWroteFrom, type Clie
 import { log } from "./log";
 import { conversationReachesUserMachines, isAppConversation } from "./app-registry";
 import type { DaemonServer } from "./server";
+import { remoteToolsAlias } from "./provider-proxy/route";
 import { activeProviderProxyManager } from "./provider-proxy/manager";
 
 /** Told to a conversation whose provider stopped going through /proxy. */
@@ -207,11 +208,10 @@ export function pendingTurnNotices(conv: TurnNoticeState): TurnNotice[] {
   // conversation without them is told nothing of the user's machines.
   const machines = conversationReachesUserMachines(conv.id);
   const remote = machines ? remoteNotice(conv.provider) : null;
-  // agy over SSH has no client_bash bridge, even with a connected TUI.
-  const remoteGemini = conv.provider === "gemini" && remote !== null;
+  const remoteOnly = remoteToolsAlias(conv.provider);
   const notices = [
     parentNotice(conv),
-    machines && !remoteGemini ? changedNotice(conv.messages, CLIENT_HOST_NOTICE_KIND, clientNotice(conv), CLIENT_HOST_DETACHED_NOTICE) : null,
+    machines && !remoteOnly ? changedNotice(conv.messages, CLIENT_HOST_NOTICE_KIND, clientNotice(conv), CLIENT_HOST_DETACHED_NOTICE) : null,
     machines ? changedNotice(conv.messages, REMOTE_HOST_NOTICE_KIND, remote, REMOTE_HOST_DETACHED_NOTICE) : null,
     changedNotice(conv.messages, GOAL_NOTICE_KIND, conv.goal ? { text: goalNoticeText(conv.goal) } : null, GOAL_CLEARED_NOTICE),
     folderAgentsNotice(toldFolderAgents(conv.messages), conv.folderAgents ?? null),

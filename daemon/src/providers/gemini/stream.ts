@@ -35,6 +35,7 @@ export interface GeminiStreamState {
   callbacks: StreamCallbacks;
   cwd: string;
   ssh?: string;
+  trusted?: boolean;
   sessionId: string;
   blocks: ContentBlock[];
   messages: ApiMessage[];
@@ -105,6 +106,7 @@ export interface BackgroundedCommand {
 export interface GeminiStreamStateOptions {
   /** Remote sessions keep transcript files on the SSH host. */
   ssh?: string;
+  trusted?: boolean;
   /** null: no transcript (helpers, tests). Default: the session's own. */
   transcript?: AgyTranscriptReader | null;
   now?: () => number;
@@ -134,6 +136,7 @@ export function createGeminiStreamState(callbacks: StreamCallbacks, cwd: string,
     roundToolAt: null,
     commands: new Map(),
     ssh: options.ssh,
+    trusted: options.trusted,
     transcript: options.ssh ? null : options.transcript === undefined ? new AgyTranscriptReader(agyTranscriptPath(sessionId)) : options.transcript,
     announcedTasks: [],
     loggedCalls: [],
@@ -222,7 +225,7 @@ function resumePoint(state: GeminiStreamState): GeminiAssistantProviderData {
   const mark = randomUUID();
   state.lastMark = mark;
   setSessionHead(state.sessionId, mark);
-  return { gemini: { sessionId: state.sessionId, mark, cwd: state.cwd, ...(state.ssh ? { ssh: state.ssh } : {}) } };
+  return { gemini: { sessionId: state.sessionId, mark, cwd: state.cwd, ...(state.ssh ? { ssh: state.ssh } : {}), ...(state.trusted ? { trusted: true } : {}) } };
 }
 
 /** Hand the finished tool round to the agent loop. An interrupted one gets no resume mark. */
@@ -305,7 +308,7 @@ function handleToolCall(state: GeminiStreamState, update: Json): void {
   if (state.toolNames.has(id)) return;
   flushPending(state);
   const rawName = str(update.name) ?? str(update.title) ?? "tool";
-  const name = exocortexNameForAntigravity(rawName);
+  const name = exocortexNameForAntigravity(rawName, state.trusted);
   const input = toolInput(update);
   const { label, detail } = summarizeAntigravityTool(name, input);
   const summary = detail || label;
@@ -348,7 +351,7 @@ function handleToolUpdate(state: GeminiStreamState, update: Json): void {
   const failed = update.status === "failed" ? state.cancelling ? INTERRUPTED_TOOL_OUTPUT : "The tool failed." : "";
   const output = host?.output ?? (resultText(update) || (error ? str(error.message) ?? failed : failed));
   const isError = host?.isError ?? update.status === "failed";
-  const images = takeHostToolAttachments(id);
+  const images = state.ssh && !state.trusted ? undefined : takeHostToolAttachments(id);
   const shown = images?.length ? { images } : {};
   state.blocks.push({ type: "tool_result", toolUseId: id, toolName, output, isError, ...shown });
   pushMessageContent(state, "user", { type: "tool_result", tool_use_id: id, content: output, is_error: isError, ...(images?.length ? { attachments: images } : {}) });

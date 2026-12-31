@@ -1,4 +1,5 @@
 import { runsOwnAgentLoop } from "@exocortex/shared/messages";
+import { isolatedRoute } from "./provider-proxy/route";
 import { streamMessage } from "./api";
 import { openAIWireModel } from "@exocortex/shared/daybreak";
 import { log } from "./log";
@@ -967,7 +968,7 @@ export async function compactContextMessages(
       + Math.ceil(((options.system?.length ?? 0) + JSON.stringify(options.tools ?? []).length) / 4),
     options.contextLimit,
   );
-  if (options.provider === "openai" && !codexReadsOpenAIContext(options.provider)) {
+  if (options.provider === "openai" && !isolatedRoute("openai") && !codexReadsOpenAIContext(options.provider)) {
     const requestBudget: StreamRequestBudget = {
       maxAttempts: NATIVE_REQUEST_MAX_ATTEMPTS,
       attempts: 0,

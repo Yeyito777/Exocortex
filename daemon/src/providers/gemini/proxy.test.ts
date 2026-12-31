@@ -25,6 +25,7 @@ beforeEach(() => {
   script("ssh", `
     while [ "$#" -gt 2 ]; do shift; done
     echo "$1" >> '${dir}/targets'
+    if [ "$1" = other ]; then export FAKE_AGY_SIGNED_OUT=1; fi
     if [ "$1" = down ]; then echo unreachable >&2; exit 255; fi
     export HOME='${dir}' GOOGLE_API_KEY=wrong
     cd "$HOME"
@@ -56,7 +57,11 @@ afterEach(() => {
 
 test("SSH agent and helper sessions work without a local login or a local workspace", async () => {
   expect(() => sshAgy("-oBad", "models")).toThrow();
-  expect(sshAgy("lab", "acp", cwd).join(" ")).not.toContain(cwd);
+  const args = sshAgy("lab", "acp", cwd);
+  expect(args.join(" ")).not.toContain(cwd);
+  expect(args).toContain("ClearAllForwardings=yes");
+  expect(args).toContain("ForwardAgent=no");
+  expect(args).not.toContain("-R");
   await probeGeminiProxy("lab");
   expect(geminiProxyAlias()).toBeNull();
   setGeminiProxy("lab");
@@ -65,6 +70,7 @@ test("SSH agent and helper sessions work without a local login or a local worksp
   expect(agent.assistantProviderData?.gemini?.ssh).toBe("lab");
   const history = [...messages, { role: "assistant" as const, content: agent.text, providerData: agent.assistantProviderData }];
   expect(planGeminiPrompt(history, cwd, "lab").resume).toBeTruthy();
+  expect(planGeminiPrompt(history, cwd, "lab", true).resume).toBeNull();
   expect(planGeminiPrompt(history, cwd, "other").resume).toBeNull();
   expect(planGeminiPrompt(history, cwd).resume).toBeNull();
   const helper = await streamMessage(messages, "gemini-4-neon", callbacks);
@@ -81,7 +87,6 @@ test("a failed probe keeps the route; SSH failure never starts a local agent", a
   setGeminiProxy("lab");
   await expect(probeGeminiProxy("down")).rejects.toThrow("unreachable");
   expect(geminiProxyAlias()).toBe("lab");
-  process.env.FAKE_AGY_SIGNED_OUT = "1";
   await expect(probeGeminiProxy("other")).rejects.toThrow("Sign in");
   const errors: string[] = [];
   configureGeminiProxyStatus((target, error) => { if (error) errors.push(target); });

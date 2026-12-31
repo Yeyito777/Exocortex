@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { updateAutocomplete } from "../autocomplete";
 import { tryCommand } from "../commands";
+import { DaemonClient } from "../client";
 import { handleEvent, type DaemonActions } from "../events";
 import { stripAnsi } from "../historycursor";
 import { createInitialState } from "../state";
@@ -46,13 +47,36 @@ describe("/proxy", () => {
     expect(tryCommand("/proxy openai off", state)).toEqual({ type: "provider_proxy", action: "off", provider: "openai" });
   });
 
-  test("Gemini uses a remote CLI and advertises the remote workspace and login", () => {
+  test("sends a distinct untrusted action and opts into trusted Gemini only on a plain set", () => {
     const state = createInitialState();
-    expect(tryCommand("/proxy gemini box", state)).toEqual({ type: "provider_proxy", action: "set", provider: "gemini", alias: "box" });
+    const client = new DaemonClient(() => {});
+    const sent: unknown[] = [];
+    client.send = command => { sent.push(command); };
+    for (const provider of ["openai", "anthropic", "gemini"]) {
+      for (const prefix of ["", "untrusted "]) {
+        const command = tryCommand(`/proxy ${prefix}${provider} box`, state);
+        if (command?.type !== "provider_proxy") throw new Error("expected a proxy command");
+        client.providerProxy(command);
+        expect(sent.pop()).toEqual({
+          type: "provider_proxy", reqId: expect.stringMatching(/^proxy_/),
+          action: prefix ? "set_untrusted" : "set", provider, alias: "box",
+          ...(!prefix && provider === "gemini" ? { trusted: true } : {}),
+        });
+      }
+    }
     expect(tryCommand("/proxy gemini off", state)).toEqual({ type: "provider_proxy", action: "off", provider: "gemini" });
-    state.providerProxies = [{ provider: "gemini", alias: "box", state: "connected" }];
-    expect(formatProviderProxies(state)).toContain("built-in tools and working directory are remote");
-    expect(formatProviderProxies(state)).toContain("Local host tools are unavailable");
+  });
+
+  test("shows trust and tool placement per provider, including legacy Gemini", () => {
+    const state = createInitialState();
+    const gemini: ProviderProxyInfo = { provider: "gemini", alias: "box", state: "connected" };
+    state.providerProxies = [gemini, connected, { provider: "openai", alias: "box", state: "connecting", untrusted: true }];
+    const status = formatProviderProxies(state);
+    expect(status).toContain("gemini → box (untrusted · remote tools only · no client_bash)");
+    expect(status).toContain("anthropic → whale (trusted · local tools)");
+    expect(status).toContain("openai → box (untrusted · remote tools only · no client_bash)");
+    state.providerProxies = [{ ...gemini, untrusted: false }];
+    expect(formatProviderProxies(state)).toContain("gemini → box (trusted · local tools)");
     state.authInfoByProvider.gemini.source = "proxy:box";
     expect(buildLoginInfoMessage(state)).toContain("via box");
   });
@@ -64,8 +88,11 @@ describe("/proxy", () => {
     expect(tryCommand("/proxy openai -oProxyCommand=x", state)).toEqual({ type: "handled" });
     expect(lastMessage(state)).toContain("SSH alias may contain only");
     expect(tryCommand("/proxy openai", state)).toEqual({ type: "handled" });
-    expect(lastMessage(state)).toBe("Usage: /proxy [openai|anthropic|gemini <ssh-alias>|off]");
+    expect(lastMessage(state)).toBe("Usage: /proxy [untrusted] <openai|anthropic|gemini> <ssh-alias>|off");
     expect(tryCommand("/proxy openai whale extra", state)).toEqual({ type: "handled" });
+    for (const invalid of ["", "gemini", "deepseek whale", "openai -oProxyCommand=x", "anthropic whale extra"]) {
+      expect(tryCommand(`/proxy untrusted ${invalid}`, state)).toEqual({ type: "handled" });
+    }
   });
 
   test("autocompletes providers, then SSH aliases and off", () => {
@@ -87,6 +114,12 @@ describe("/proxy", () => {
     state.cursorPos = state.inputBuffer.length;
     updateAutocomplete(state);
     expect(state.autocomplete?.matches.map(match => match.name)).toEqual(["whale", "off"]);
+    for (const [input, name] of [["/proxy unt", "untrusted"], ["/proxy untrusted gem", "gemini"], ["/proxy untrusted gemini wh", "whale"]]) {
+      state.inputBuffer = input;
+      state.cursorPos = input.length;
+      updateAutocomplete(state);
+      expect(state.autocomplete?.matches[0]?.name).toBe(name);
+    }
   });
 
   test("shows the daemon's answer and lists proxies", () => {
@@ -96,7 +129,7 @@ describe("/proxy", () => {
     handleEvent({ type: "provider_proxies", reqId: "r2", proxies: [connected], message: "Anthropic now goes through whale." }, state, daemon);
     expect(lastMessage(state)).toBe("Anthropic now goes through whale.");
     handleEvent({ type: "provider_proxies", reqId: "r3", proxies: [connected] }, state, daemon);
-    expect(lastMessage(state)).toContain("anthropic → whale: connected (yeyito@whale, someone@example.com)");
+    expect(lastMessage(state)).toContain("anthropic → whale (trusted · local tools): connected (yeyito@whale, someone@example.com)");
     const before = state.messages.length;
     handleEvent({ type: "provider_proxies", proxies: [{ ...connected, state: "disconnected", message: "lost" }] }, state, daemon);
     expect(state.messages.length).toBe(before);

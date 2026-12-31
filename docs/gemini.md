@@ -201,42 +201,48 @@ which fails without a sign-in.
 
 ## Gemini over SSH
 
-Use a trusted SSH alias with noninteractive login and a signed-in Antigravity
-CLI on its PATH or in `~/.local/bin`. From the TUI, for example:
+Both modes use a noninteractive SSH alias with a signed-in Antigravity CLI
+(`agy` on PATH or in `~/.local/bin`). Google credentials stay with the remote
+CLI. Neither mode needs a remote Exocortex installation. The remote sees
+prompts, conversation instructions, history, images and tool results. It may
+retain sessions. The local daemon keeps the chat.
 
-```
-/proxy gemini workstation
-/proxy
-/proxy gemini off
-```
+### Local tools on a trusted route
 
-The first command checks `agy models` and the ACP handshake before saving
-`providers.gemini.proxy.ssh`. A failed check leaves the previous route in
-place. The second shows the last observed connection state. The third restores
-this machine’s CLI. New turns use the selected route, including model
-discovery, title generation and summaries. An SSH outage never switches a
-turn to the local login. Manage sign-in on the selected machine with
-`agy acp --login`.
+`/proxy gemini workstation` gives workstation permission to request tools
+on this machine. It needs Bun, an `agy acp` version supporting custom agents
+(`--agent`), and an SSH server allowing reverse Unix socket forwarding.
+The probe checks the model list, ACP session and MCP connection before saving.
+There is no fallback to remote tools if the bridge fails.
 
-The daemon starts `agy acp` directly over SSH. Google credentials stay with
-the CLI. **Only use a host you trust with the conversation.** The remote CLI
-receives prompts, instructions, history and images and may retain its session
-there. Exocortex stores the conversation locally. A change of host starts a
-separate CLI session with the history needed to continue.
+The remote workspace under `~/.local/share/exocortex/gemini-trusted/`
+contains a custom agent without default tools and a hook limiting calls to
+Exocortex MCP. Each process receives a fresh bridge token over ACP, and an
+SSH reverse socket connects its MCP server to the local tool executor. The
+turn's allowed tools, workspace and safety checks apply on the local host.
+Do not select this mode for a machine you would not allow to run local commands.
 
-Each workspace gets a stable directory under
-`~/.local/share/exocortex/gemini/` on the SSH host. There is no file sync.
-File edits and shell commands happen on that host. Remote sessions use the
-CLI’s normal permissions. For ACP permission requests Exocortex grants only
-one recognized operation at a time after checking its input against the
-text denylist. Local path resolution and the local PreToolUse hook do not
-apply there.
+### Remote tools on an untrusted route
 
-Local Exocortex host tools and sockets are unavailable to the remote CLI.
-The daemon delivers the final text of a user turn to owner chat. Apps that
-need a local sandbox or tools require the local route. The remote CLI’s
-transcript files stay there, so token totals come from ACP at the end of a
-prompt and remote background commands do not appear as local tasks.
+`/proxy untrusted gemini lab` runs the CLI's own tools on lab in a directory
+under `~/.local/share/exocortex/gemini/` for each workspace. No files are
+synced. No local tools, client machine or sockets are offered. The CLI uses
+the SSH user's permissions. For ACP permission requests the daemon grants one
+recognized operation at a time after a text denylist check. Local path checks
+do not apply to remote files. Owner chat receives the agent's final text.
+Local app tools and sandboxes are unavailable.
+
+### Switching and compatibility
+
+Use `/proxy` to check placement, `/proxy gemini off` to return to the local
+CLI, and `agy acp --login` on the selected machine for sign-in. Proxy changes
+apply to all Gemini conversations and helpers. An outage never switches to
+local credentials. A host or trust change starts a separate session with the
+history needed to continue. Remote usage totals come from ACP.
+
+The saved field is `providers.gemini.proxy` with `ssh` and `untrusted`.
+Older saved Gemini routes and requests from older clients remain remote-only.
+Select the trusted route explicitly with an updated TUI to allow local tools.
 
 ## Not supported
 

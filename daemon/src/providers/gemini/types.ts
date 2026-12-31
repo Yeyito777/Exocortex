@@ -8,5 +8,6 @@ export interface GeminiAssistantProviderData {
     cwd: string;
     /** Absent on a local session. */
     ssh?: string;
+    trusted?: boolean;
   };
 }

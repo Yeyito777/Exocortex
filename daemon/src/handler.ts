@@ -837,7 +837,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         type: "auth_status",
         reqId: cmd.reqId,
         message: `Claude goes through /proxy on ${proxyAlias}, which runs this machine's turns on its main account.${listed} `
-          + `Claude accounts are managed on ${proxyAlias}: add, remove or sign them in there (for example /ssh ${proxyAlias}, then /account claude add <name>), or run /proxy anthropic off first.`,
+          + `Claude accounts are managed on ${proxyAlias}: add, remove or sign them in there, or run /proxy anthropic off first.`,
       });
       return;
     }
@@ -3260,8 +3260,11 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         try {
           if (cmd.action === "status") reply();
           else if (cmd.action === "off") reply(providerProxies.off(String(cmd.provider ?? "")));
-          else if (cmd.action === "set") reply(await providerProxies.set(String(cmd.provider ?? ""), String(cmd.alias ?? "")));
-          else reply(`Unknown /proxy action: ${String(cmd.action)}`, true);
+          else if (cmd.action === "set" || cmd.action === "set_untrusted") {
+            // Clients predating trust selection only knew remote-only Gemini.
+            const untrusted = cmd.action === "set_untrusted" || (cmd.provider === "gemini" && cmd.trusted !== true);
+            reply(await providerProxies.set(String(cmd.provider ?? ""), String(cmd.alias ?? ""), untrusted));
+          } else reply(`Unknown /proxy action: ${String(cmd.action)}`, true);
         } catch (error) {
           reply(error instanceof Error ? error.message : String(error), true);
         }

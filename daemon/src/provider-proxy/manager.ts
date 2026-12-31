@@ -2,7 +2,7 @@
  * /proxy on the local side: which providers go through which SSH alias, the
  * links and the loopback forwarder (docs/provider-proxy.md).
  *
- * The setting persists in config.json (`providers.<id>.proxy.ssh`), so a
+ * The setting persists in config.json (`providers.<id>.proxy`), so a
  * restarted daemon proxies the same providers. A proxied provider never falls
  * back to its direct API: while the link is down its requests fail like any
  * network error, with the reason. The one exception is opt-in: Claude with
@@ -34,6 +34,7 @@ import { AuthError } from "../providers/errors";
 import { proxyDownCreditInfo, proxyDownCreditInMs } from "../providers/anthropic/account-pool";
 import { apiCreditConfig } from "../providers/anthropic/api-credits";
 import { log } from "../log";
+import { probeIsolated, shutdownIsolated } from "./isolated";
 import { ProviderProxyForwarder } from "./forwarder";
 import { describeRemoteHost, ProviderProxyLink, ProviderProxyUnavailableError } from "./link";
 import {
@@ -42,6 +43,8 @@ import {
   emitProxiedClaudeApiCredits,
   getProxiedUsage,
   proxiedConversationName,
+  isolatedRoute,
+  setIsolatedRoute,
   setProviderProxyRoute,
   setProxiedUsage,
   type ProviderProxyOutage,
@@ -62,6 +65,7 @@ interface PendingSwitch { alias: string; controller: AbortController }
 export interface ProviderProxyManagerOptions {
   spawnProcess?: SpawnSshProcess;
   probeGeminiProxy?: typeof probeGeminiProxy;
+  probeIsolated?: typeof probeIsolated;
   /** Persisted settings; tests substitute an in-memory copy. */
   readConfig?: () => ExocortexConfig;
   updateConfig?: (mutator: (config: ExocortexConfig) => void) => void;
@@ -100,16 +104,17 @@ export function configuredProviderProxies(config: ExocortexConfig): Map<ProxyCom
   for (const provider of PROXY_COMMAND_PROVIDERS) {
     const block = providers[provider];
     const proxy = isObject(block) ? block.proxy : undefined;
-    const alias = isObject(proxy) ? proxy.ssh : undefined;
+    const alias = isObject(proxy) ? proxy.untrustedSsh ?? proxy.ssh : undefined;
     if (typeof alias === "string" && validateSshAlias(alias) === null) result.set(provider, alias);
   }
   return result;
 }
 
-function saveProviderProxy(config: ExocortexConfig, provider: ProxyCommandProviderId, alias: string | null): void {
+function saveProviderProxy(config: ExocortexConfig, provider: ProxyCommandProviderId, alias: string | null, untrusted = false): void {
   const providers: Record<string, unknown> = isObject(config.providers) ? config.providers : {};
   const block: Record<string, unknown> = isObject(providers[provider]) ? { ...(providers[provider] as Record<string, unknown>) } : {};
-  if (alias) block.proxy = { ssh: alias };
+  if (alias) block.proxy = provider === "gemini" ? { ssh: alias, untrusted }
+    : untrusted ? { untrustedSsh: alias } : { ssh: alias };
   else delete block.proxy;
   if (Object.keys(block).length > 0) providers[provider] = block;
   else delete providers[provider];
@@ -120,7 +125,8 @@ function saveProviderProxy(config: ExocortexConfig, provider: ProxyCommandProvid
 export class ProviderProxyManager {
   // Gemini starts a new SSH process for agy, never a daemon link or a forwarder.
   private gemini: ProviderProxyInfo | null = null;
-  private geminiRevision = 0;
+  private readonly isolated = new Map<ProxyableProviderId, ProviderProxyInfo>();
+  private readonly probes = new Map<ProxyCommandProviderId, PendingSwitch & { untrusted: boolean }>();
   private readonly proxies = new Map<ProxyableProviderId, string>();
   /** Each pending switch owns its link until it fails, commits or is superseded. */
   private readonly pending = new Map<ProxyableProviderId, PendingSwitch>();
@@ -181,18 +187,35 @@ export class ProviderProxyManager {
       if (this.gemini?.alias !== alias) return;
       const state = error === null ? "connected" : "disconnected";
       if (this.gemini.state === state && this.gemini.message === (error ?? undefined)) return;
-      this.gemini = { provider: "gemini", alias, state, ...(error !== null ? { message: error } : {}) };
+      this.gemini = { provider: "gemini", alias, untrusted: this.gemini.untrusted, state, ...(error !== null ? { message: error } : {}) };
       this.notify();
     });
-    for (const [provider, alias] of configuredProviderProxies(this.readConfig())) {
+    const config = this.readConfig();
+    const saved = configuredProviderProxies(config);
+    // An old Gemini route never allowed access to this machine. If a
+    // hand-edited config mixes trust on one host, keep all its tools remote.
+    const restricted = new Set<string>();
+    for (const [provider, alias] of saved) {
+      const proxy = config.providers?.[provider]?.proxy;
+      if (proxy?.untrustedSsh || proxy?.untrusted === true || (provider === "gemini" && proxy?.untrusted !== false)) {
+        restricted.add(alias.toLowerCase());
+      }
+    }
+    for (const [provider, alias] of saved) {
+      const untrusted = restricted.has(alias.toLowerCase());
       if (provider === "gemini") {
         // Model and quota reads at startup will report the first SSH result.
-        this.gemini = { provider, alias, state: "connecting" };
+        this.gemini = { provider, alias, untrusted, state: "connecting" };
+      } else if (untrusted) {
+        this.activateIsolated(provider, alias, "connecting");
+        const route = isolatedRoute(provider)!;
+        void (this.options.probeIsolated ?? probeIsolated)(alias, provider, route.controller.signal)
+          .then(() => route.report(null), error => route.report(error instanceof Error ? error.message : String(error)));
       } else {
         this.proxies.set(provider, alias);
       }
     }
-    setGeminiProxy(this.gemini?.alias ?? null);
+    setGeminiProxy(this.gemini?.alias ?? null, this.gemini?.untrusted === false);
     if (this.proxies.size === 0) return;
     this.forwarder.start();
     for (const [provider, alias] of this.proxies) {
@@ -205,7 +228,11 @@ export class ProviderProxyManager {
   stop(): void {
     if (this.outageTimer) clearTimeout(this.outageTimer);
     this.outageTimer = null;
-    this.geminiRevision++;
+    for (const probe of this.probes.values()) probe.controller.abort();
+    this.probes.clear();
+    for (const provider of this.isolated.keys()) setIsolatedRoute(provider, null);
+    this.isolated.clear();
+    shutdownIsolated();
     configureGeminiProxyStatus(null);
     this.gemini = null;
     setGeminiProxy(null);
@@ -216,6 +243,7 @@ export class ProviderProxyManager {
     this.pending.clear();
     for (const link of this.links.values()) link.close("The daemon is shutting down.");
     this.links.clear();
+    this.proxies.clear();
     this.forwarder.stop();
     this.started = false;
   }
@@ -227,7 +255,11 @@ export class ProviderProxyManager {
    */
   remoteHostNotice(provider: string | undefined): { text: string; defaultHost?: string } | null {
     const alias = this.aliasFor(provider);
+    if (isProxyableProvider(provider) && this.isolated.has(provider)) {
+      return { text: `This conversation runs on ${alias} through /proxy untrusted. Tools and files stay there. There is no client_bash or access to the local machine.` };
+    }
     if (provider === "gemini" && alias) {
+      if (!this.gemini?.untrusted) return { text: `Gemini uses Antigravity on ${alias} through /proxy. Its Exocortex tools run locally on ${hostname()}.` };
       return { text: `Gemini runs agy acp over SSH on ${alias}. Its built-in tools and working directory are on ${alias}. Local Exocortex host tools are unavailable.` };
     }
     if (!alias || !isProxyableProvider(provider)) return null;
@@ -261,7 +293,7 @@ export class ProviderProxyManager {
 
   aliasFor(provider: string | undefined): string | null {
     if (provider === "gemini") return this.gemini?.alias ?? null;
-    return isProxyableProvider(provider) ? this.proxies.get(provider) ?? null : null;
+    return isProxyableProvider(provider) ? this.isolated.get(provider)?.alias ?? this.proxies.get(provider) ?? null : null;
   }
 
   /** The link a proxied provider uses, whatever its state. */
@@ -290,26 +322,96 @@ export class ProviderProxyManager {
         ...(provider === "anthropic" ? this.creditInfo() : {}),
       };
     });
+    for (const info of this.isolated.values()) result.push({ ...info });
     if (this.gemini) result.push({ ...this.gemini });
     return result;
   }
 
-  /** `/proxy <provider> <alias>`: verify the remote can serve the provider, then route it there. */
-  async set(provider: string, alias: string): Promise<string> {
+  private activateIsolated(provider: ProxyableProviderId, alias: string, state: ProviderProxyInfo["state"]): void {
+    const info: ProviderProxyInfo = { provider, alias, untrusted: true, state };
+    this.isolated.set(provider, info);
+    setIsolatedRoute(provider, {
+      alias,
+      controller: new AbortController(),
+      report: error => {
+        if (this.isolated.get(provider) !== info) return;
+        const state = error ? "disconnected" : "connected";
+        if (info.state === state && info.message === (error ?? undefined)) return;
+        info.state = state;
+        info.message = error ?? undefined;
+        this.notify();
+      },
+    });
+  }
+
+  private cancelProbe(provider: ProxyCommandProviderId): void {
+    this.probes.get(provider)?.controller.abort();
+    this.probes.delete(provider);
+  }
+
+  // A trusted link back to the same SSH host defeats remote-only execution.
+  // Check pending switches as well, before either probe can open a bridge.
+  private checkTrust(provider: ProxyCommandProviderId, alias: string, untrusted: boolean): void {
+    const same = (name: string) => name.toLowerCase() === alias.toLowerCase();
+    const conflict = (other: string, name: string, restricted: boolean) => {
+      if (other !== provider && same(name) && restricted !== untrusted) {
+        throw new Error(`Conflicting trust for ${alias}. Turn off /proxy ${other} before changing this host's trust.`);
+      }
+    };
+    for (const info of this.list()) conflict(info.provider, info.alias, !!info.untrusted);
+    for (const [other, check] of this.pending) conflict(other, check.alias, false);
+    for (const [other, check] of this.probes) conflict(other, check.alias, check.untrusted);
+  }
+
+  /** Verify the candidate before replacing the live route. */
+  async set(provider: string, alias: string, untrusted = false): Promise<string> {
     if (!isProxyCommandProvider(provider)) throw new Error(UNKNOWN_PROXY_PROVIDER);
     const aliasError = validateSshAlias(alias);
     if (aliasError) throw new Error(aliasError);
-    if (provider === "gemini") {
-      const revision = ++this.geminiRevision;
-      await (this.options.probeGeminiProxy ?? probeGeminiProxy)(alias);
-      if (revision !== this.geminiRevision) throw new Error("Gemini proxy change superseded.");
-      this.updateConfig(config => saveProviderProxy(config, provider, alias));
-      this.gemini = { provider, alias, state: "connected" };
-      setGeminiProxy(alias);
+    this.checkTrust(provider, alias, untrusted);
+    this.cancelProbe(provider);
+    if (provider === "gemini" || untrusted) {
+      if (provider !== "gemini") this.setPending(provider, null);
+      const probe = { alias, untrusted, controller: new AbortController() };
+      this.probes.set(provider, probe);
+      try {
+        if (provider === "gemini") await (this.options.probeGeminiProxy ?? probeGeminiProxy)(alias, !untrusted);
+        else await (this.options.probeIsolated ?? probeIsolated)(alias, provider, probe.controller.signal);
+        if (this.probes.get(provider) !== probe) throw new Error(`${PROVIDER_LABELS[provider]} proxy change superseded.`);
+        this.checkTrust(provider, alias, untrusted);
+        this.updateConfig(config => saveProviderProxy(config, provider, alias, untrusted));
+        if (provider === "gemini") {
+          this.gemini = { provider, alias, untrusted, state: "connected" };
+          setGeminiProxy(alias, !untrusted);
+        } else {
+          const previous = this.proxies.get(provider);
+          this.proxies.delete(provider);
+          this.cancelChecks(provider);
+          setProviderProxyRoute(provider, null);
+          setProxiedUsage(provider, null);
+          if (previous) {
+            if (provider === "anthropic") this.links.get(previous)?.watchAccounts(false);
+            this.retireIfUnused(previous);
+          }
+          this.activateIsolated(provider, alias, "connected");
+        }
+        // Do not leave a retiring trusted connection capable of client_bash.
+        if (untrusted) for (const [name, link] of this.links) {
+          if (name.toLowerCase() !== alias.toLowerCase()) continue;
+          clearInterval(this.retiring.get(name));
+          this.retiring.delete(name);
+          this.links.delete(name);
+          link.close("This SSH host is now untrusted.");
+        }
+      } finally {
+        if (this.probes.get(provider) === probe) this.probes.delete(provider);
+      }
       this.listeners.onRouteChange?.(provider);
       this.notify();
-      return `Gemini now runs agy acp over SSH on ${alias}. Its built-in tools and working directory are remote. `
-        + "Local Exocortex host tools are unavailable. Saved for future daemon starts. Use /proxy gemini off to stop.";
+      const placement = untrusted
+        ? "Untrusted: built-in tools and working directory are remote. No local tools or client_bash. The remote receives conversation content."
+        : "Trusted: tools and files stay on this machine. The remote can request local tool calls.";
+      return `${PROVIDER_LABELS[provider]} now goes through ${alias}. ${placement} Saved. Use /proxy ${provider} off to stop.`;
     }
     const label = PROVIDER_LABELS[provider];
     const previous = this.proxies.get(provider);
@@ -331,6 +433,8 @@ export class ProviderProxyManager {
       }
       this.forwarder.start();
       this.updateConfig((config) => saveProviderProxy(config, provider, alias));
+      this.isolated.delete(provider);
+      setIsolatedRoute(provider, null);
       this.proxies.set(provider, alias);
     } catch (error) {
       // Superseding the switch may itself have closed a now-unused link.
@@ -363,12 +467,14 @@ export class ProviderProxyManager {
     const alias = this.aliasFor(provider);
     // Clear a saved setting even when it was not running (e.g. an invalid alias).
     this.updateConfig((config) => saveProviderProxy(config, provider, null));
+    this.cancelProbe(provider);
     if (provider === "gemini") {
-      this.geminiRevision++;
       this.gemini = null;
       setGeminiProxy(null);
     } else {
       this.setPending(provider, null);
+      this.isolated.delete(provider);
+      setIsolatedRoute(provider, null);
     }
     if (!alias) return `${label} is not proxied.`;
     if (provider !== "gemini") {

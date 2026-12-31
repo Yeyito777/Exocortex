@@ -1,4 +1,8 @@
 import type { ProviderId, ModelId, EffortLevel, ApiMessage, ApiContentBlock } from "./messages";
+import { isProxyableProvider } from "@exocortex/shared/provider-proxy";
+import { isolatedRoute } from "./provider-proxy/route";
+import { streamIsolated } from "./provider-proxy/isolated";
+import { getAppRecord } from "./app-registry";
 import { getProviderAdapter } from "./providers/catalog";
 import type { ApiToolCall, ContentBlock, ProviderTurnSession, StreamResult, StreamCallbacks, StreamOptions } from "./providers/types";
 import { AuthError } from "./providers/errors";
@@ -19,6 +23,7 @@ export interface StreamMessageOptions extends StreamOptions {
 }
 
 export function createProviderTurnSession(provider: ProviderId): ProviderTurnSession | null {
+  if (isolatedRoute(provider)) return null;
   return getProviderAdapter(provider).createTurnSession?.() ?? null;
 }
 
@@ -39,7 +44,27 @@ export async function streamMessage(
       providerOptions.cyberAccessProgram = cyberAccessProgramForSelection(provider, model);
     }
   }
-  const result = await getProviderAdapter(provider).streamMessage(messages, model, callbacks, providerOptions);
+  const route = isolatedRoute(provider);
+  let result: StreamResult;
+  if (route && isProxyableProvider(provider)) {
+    const id = options.tracking?.conversationId;
+    const app = id ? getAppRecord(id) : null;
+    if (app && (app.sandbox || app.builtin === "all" || app.builtin.length || app.appTools.length)) {
+      throw new Error("An untrusted proxy cannot run local app tools or a local sandbox.");
+    }
+    const signal = options.signal ? AbortSignal.any([options.signal, route.controller.signal]) : route.controller.signal;
+    try {
+      result = await streamIsolated(route.alias, provider, messages, model, callbacks, {
+        ...providerOptions, signal, toolExecutor: undefined, tools: undefined, turnSession: undefined,
+      });
+      route.report(null);
+    } catch (error) {
+      if (!signal.aborted) route.report(error instanceof Error ? error.message : String(error));
+      throw error;
+    }
+  } else {
+    result = await getProviderAdapter(provider).streamMessage(messages, model, callbacks, providerOptions);
+  }
   if (options.tracking) {
     recordTokenUsage(provider, model, {
       ...(result.accountedUsage ?? {

@@ -1,12 +1,12 @@
 /**
  * /proxy: borrow another machine's provider login over SSH.
  *
- * For OpenAI and Claude, a daemon with `/proxy <provider> <ssh-alias>` keeps doing everything
- * locally (conversations, tools, files) but sends that provider's model API
+ * For OpenAI and Claude, a daemon sends the provider's model API
  * traffic over one SSH connection per alias to the remote machine's daemon
  * (`ssh <alias> exocortexd proxy`, the same bridge /ssh uses). The remote
  * daemon attaches its own credentials and makes the upstream request, so
- * credentials never leave it. See docs/provider-proxy.md.
+ * credentials never leave it. Trusted proxies keep primary tools local.
+ * Untrusted proxies run tools only on the SSH host. See docs/provider-proxy.md.
  *
  * This module is the wire contract both daemons share: the link messages, the
  * upstream allowlist and the header policy.
@@ -472,11 +472,14 @@ export function isProxyCommandProvider(value: unknown): value is ProxyCommandPro
 
 export const UNKNOWN_PROXY_PROVIDER = `Supported /proxy providers are ${PROXY_COMMAND_PROVIDERS.join(", ")}.`;
 
-/** `/proxy`: list (`status`), enable (`set`) or disable (`off`) a provider's proxy. */
+/** `/proxy`: list, enable or disable a provider's proxy. */
 export interface ProviderProxyCommand {
   type: "provider_proxy";
   reqId?: string;
-  action: "status" | "set" | "off";
+  /** Separate action so older daemons cannot mistake untrusted for a trusted set. */
+  action: "status" | "set" | "set_untrusted" | "off";
+  /** Only for a trusted Gemini set. Older clients never explicitly opted into trust. */
+  trusted?: true;
   provider?: ProviderId;
   alias?: string;
 }
@@ -487,6 +490,8 @@ export interface ProviderProxyInfo {
   provider: ProxyCommandProviderId;
   alias: string;
   state: ProviderProxyLinkState;
+  /** Remote tools only. Older daemons omit this and run only Gemini tools remotely. */
+  untrusted?: boolean;
   /** Why the link is down, or why the remote cannot serve this provider. */
   message?: string;
   /** `user@hostname` of the remote machine once connected. */

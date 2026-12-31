@@ -16,7 +16,8 @@ import type { ModelId, ProviderId } from "./messages";
 import { getConversationToolNames, getToolDefs } from "./tools/registry";
 import { EXOCORTEX_SOURCE_DIR_PLACEHOLDER, getLoadedExternalTools } from "./external-tools";
 import { hostToolDefs } from "./providers/anthropic/host-tools";
-import { geminiProxyAlias } from "./providers/gemini/transport";
+import { remoteToolsAlias } from "./provider-proxy/route";
+import { geminiProxyTrusted } from "./providers/gemini/transport";
 import { getModelInfo } from "./providers/registry";
 import { readToolTextFile, toolTextPath, toolTextToken, toolTextValues, type ToolTextKind } from "./tools/tool-text";
 import { expandTemplate, type TemplateToken } from "./tools/tool-text-template";
@@ -99,9 +100,9 @@ export function describeToolTextTargets(provider: ProviderId, model: ModelId | n
     return block(target, label);
   };
 
-  const alias = provider === "gemini" && geminiProxyAlias();
+  const alias = remoteToolsAlias(provider);
   if (alias) {
-    return { view: { route: `The Antigravity CLI runs its built-in tools on ${alias}. Local host tools are unavailable.`, internal: [], external: [] }, targets };
+    return { view: { route: `The remote agent runs its built-in tools on ${alias}. Local host tools are unavailable.`, internal: [], external: [] }, targets };
   }
   const chatOnly = model ? getModelInfo(provider, model)?.supportsTools === false : false;
   if (chatOnly) {
@@ -114,7 +115,8 @@ export function describeToolTextTargets(provider: ProviderId, model: ModelId | n
   });
 
   // Claude Code brings its own tools; only the host tools are Exocortex's.
-  const claudeCode = runsOwnAgentLoop(provider);
+  const trustedGemini = provider === "gemini" && geminiProxyTrusted();
+  const claudeCode = runsOwnAgentLoop(provider) && !trustedGemini;
   const defs = getToolDefs(getConversationToolNames(provider), conversationId, provider);
   const internal = (claudeCode ? hostToolDefs(defs) : defs).map((def): ToolInstructionsEntry => {
     const description = internalTarget(def.name, "description", provider);
@@ -128,7 +130,7 @@ export function describeToolTextTargets(provider: ProviderId, model: ModelId | n
       blocks: [add(description, LABELS.description), add(hint, LABELS.hint)],
     };
   });
-  return { view: { route: provider === "gemini" ? ROUTES.antigravity : provider === "openai" && claudeCode ? ROUTES.codex : claudeCode ? ROUTES.claudeCode : ROUTES.exocortex, internal, external }, targets };
+  return { view: { route: trustedGemini ? ROUTES.exocortex : provider === "gemini" ? ROUTES.antigravity : provider === "openai" && claudeCode ? ROUTES.codex : claudeCode ? ROUTES.claudeCode : ROUTES.exocortex, internal, external }, targets };
 }
 
 /** Tool text for a turn on `provider`/`model` (see buildConversationRequestSurface). */

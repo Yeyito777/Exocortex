@@ -102,11 +102,11 @@ export function antigravityEquivalent(name: string, input: Input): { tool: Tool;
 }
 
 /** Name to record an Antigravity tool call under: host tools take their Exocortex name. */
-export function exocortexNameForAntigravity(name: string): string {
+export function exocortexNameForAntigravity(name: string, trusted = false): string {
   const prefix = hostToolPrefix();
   if (!name.startsWith(prefix)) return name;
   const bare = name.slice(prefix.length);
-  return isClaudeCodeHostTool(bare) ? bare : name;
+  return trusted || isClaudeCodeHostTool(bare) ? bare : name;
 }
 
 /** Labels for calls with no Exocortex counterpart. Plain strings: the tools above are an import cycle at load time. */

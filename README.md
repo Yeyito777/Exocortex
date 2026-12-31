@@ -261,14 +261,20 @@ command line:
 exocortex --ssh <alias>
 ```
 
-`/proxy <openai|anthropic> <alias>` is narrower: conversations, tools and files
-stay on this machine, and only that provider's model requests go through the
-other machine's daemon, which adds its own login.
+Use `/proxy <provider> <alias>` with a **trusted** host to borrow its login
+and keep ordinary tools and files on this machine. The remote can request
+local tool execution. OpenAI and Anthropic use the remote Exocortex daemon.
+Gemini needs Antigravity CLI, Bun and SSH Unix socket forwarding there.
 
-`/proxy gemini <alias>` runs the signed-in Antigravity CLI and its built-in
-tools on a trusted SSH host. Prompts and conversation history reach that
-host. Files stay in a separate remote workspace. Use `/proxy gemini off`
-to return to the local CLI. See [docs/provider-proxy.md](docs/provider-proxy.md).
+Use `/proxy untrusted <provider> <alias>` to run the tools and workspace on
+the SSH host without giving it a command channel back to this machine.
+For example, `/proxy untrusted gemini lab` uses only the signed-in Antigravity
+CLI on lab. Both modes send conversation content to the host and apply to
+**all** conversations using that provider. Use `/proxy` to inspect placement
+and `/proxy <provider> off` to stop. See [provider proxies](docs/provider-proxy.md).
+
+`/ssh` is a separate connection that offers `client_bash`. Use it only with
+trusted daemons, even if a provider uses an untrusted proxy.
 
 #### Update
 

@@ -1736,10 +1736,10 @@ function handleSubmit(): void {
           daemon.ssh(cmdResult.action, cmdResult.alias);
           break;
         case "provider_proxy":
-          if (cmdResult.action === "set") {
+          if (cmdResult.action === "set" || cmdResult.action === "set_untrusted") {
             pushSystemMessage(state, `Connecting to ${cmdResult.alias} for ${cmdResult.provider}…`, theme.muted);
           }
-          daemon.providerProxy(cmdResult.action, cmdResult.provider, cmdResult.alias);
+          daemon.providerProxy(cmdResult);
           break;
         case "save_user_macro":
         case "delete_user_macro":

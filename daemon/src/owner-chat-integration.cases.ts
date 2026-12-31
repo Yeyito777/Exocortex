@@ -7,6 +7,7 @@ import { REACTION_KIND, SENT_MESSAGE_KIND, type StoredMessage } from "./messages
 import { chatMessageId, splitOwnerMessageId } from "@exocortex/shared/messages";
 import { buildDisplayData } from "./display";
 import { orchestrateSendMessage, type OrchestrationCallbacks } from "./orchestrator";
+import { setIsolatedRoute } from "./provider-proxy/route";
 import { resetOwnerPresenceForTest, setClientPresence, setPushRunnerForTest } from "./owner-chat";
 
 const OWNER_RELAY = "[notification] Discord/paramount · DM\nYeyito [ch:1]\n\n→ Yeyito <@3> [owner]:\nare you there?\n[msg:5]\n\nAction: answer on Discord.";
@@ -45,12 +46,13 @@ const toolRound = (id: string, name: string, input: Record<string, unknown>) => 
 });
 
 /** A stream that plays `rounds` in order, one per provider call. */
-function scripted(rounds: any[], seen: { tools?: string[][]; messages?: any[][] } = {}): OrchestrationCallbacks {
+function scripted(rounds: any[], seen: { tools?: string[][]; messages?: any[][]; executors?: boolean[] } = {}): OrchestrationCallbacks {
   let call = 0;
   return {
     onHeaders() {}, onComplete() {},
     streamMessageFn: (async (_provider: unknown, messages: any[], _model: unknown, _callbacks: unknown, options: any) => {
       (seen.messages ??= []).push(structuredClone(messages));
+      (seen.executors ??= []).push(!!options?.toolExecutor);
       (seen.tools ??= []).push((options?.tools ?? []).map((tool: { name: string }) => tool.name));
       const round = rounds[Math.min(call++, rounds.length - 1)];
       return typeof round === "function" ? round() : round;
@@ -91,7 +93,7 @@ test("every turn's final response is its work log, his turns too: stamped false,
   expect(conversations.isUnread(id)).toBe(false);
 });
 
-test("only SSH Gemini delivers its final text to the owner, and only on a user turn", async () => {
+test("untrusted Gemini delivers its final text on an owner turn while trusted Gemini uses local tools", async () => {
   const id = newConversation("gemini", "gemini");
   const gemini = { sessionId: "s", mark: "m", cwd: "/remote", ssh: "box" };
   const remote = {
@@ -106,10 +108,26 @@ test("only SSH Gemini delivers its final text to the owner, and only on a user t
   expect(conversations.isUnread(id)).toBe(true);
   expect(lastAssistant(id)?.metadata?.ownerReply).toBe(false);
   await turn(id, "wakeup", [remote], { automation: { kind: "chrono_wake" } });
+  await turn(id, "trusted", [{ ...reply("work log"), assistantProviderData: { gemini: { ...gemini, trusted: true } } }]);
   await turn(id, "local", [{ ...reply("log"), assistantProviderData: { gemini: { ...gemini, ssh: undefined } } }]);
   const sent = conversations.get(id)!.messages.filter(message => message.metadata?.kind === SENT_MESSAGE_KIND);
   expect(sent.map(message => message.content)).toEqual(["Answer"]);
   expect(sent[0]?.metadata?.sent?.images).toBeUndefined();
+});
+
+test("isolated OpenAI delivers the remote text once without local tools", async () => {
+  const id = newConversation("isolated");
+  setIsolatedRoute("openai", { alias: "remote", controller: new AbortController(), report() {} });
+  try {
+    const seen: { tools?: string[][]; executors?: boolean[] } = {};
+    await turn(id, "question", [reply("Remote answer")], { seen });
+    expect(seen.executors).toEqual([false]);
+    expect(seen.tools).toEqual([[]]);
+    const sent = conversations.get(id)!.messages.filter(message => message.metadata?.kind === SENT_MESSAGE_KIND);
+    expect(sent.map(m => m.content)).toEqual(["Remote answer"]);
+  } finally {
+    setIsolatedRoute("openai", null);
+  }
 });
 
 test("a provider transcript with no assistant entry leaves no completion badge", async () => {

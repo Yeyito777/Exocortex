@@ -14,6 +14,7 @@
  * once and wins where it says the window stays spent for longer.
  */
 
+import { proxySshEnv } from "../../provider-proxy/ssh";
 import { job } from "../../freeze-monitor";
 import type { UsageData, UsageWindow } from "@exocortex/shared/messages";
 import type { GeminiQuotaWindows } from "@exocortex/shared/protocol";
@@ -255,7 +256,7 @@ async function readUsageScreen(): Promise<string> {
   const argv = alias ? ["ssh", ...sshAgy(alias, "interactive")] : [agyBinary()];
   const proc = job("start agy", () => Bun.spawn(argv, {
     cwd,
-    env: agyEnv({ TERM: "xterm-256color" }),
+    env: { ...(alias ? proxySshEnv() : agyEnv()), TERM: "xterm-256color" },
     terminal: {
       cols: 160,
       rows: 60,

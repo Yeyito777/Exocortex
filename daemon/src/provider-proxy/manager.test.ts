@@ -20,13 +20,13 @@ import { hostToolDefs } from "../providers/anthropic/host-tools";
 import { exocortexToolName, isClaudeCodeHostTool } from "../tools/claude-code";
 import { remoteBash } from "../tools/remote-bash";
 import { pendingTurnNotices, turnNoticeMessages, type TurnNotice } from "../turn-notices";
-import { geminiProxyAlias, reportGeminiProxy } from "../providers/gemini/transport";
+import { geminiProxyAlias, geminiProxyTrusted, reportGeminiProxy } from "../providers/gemini/transport";
 import { isProxyableProvider } from "@exocortex/shared/provider-proxy";
 import { getAuthInfo, hasConfiguredCredentials } from "../auth";
 import { consumeUsageReset, getLastUsage, handleUsageHeaders, refreshUsage } from "../usage";
 import { getProviderAdapter } from "../providers/catalog";
 import { configuredProviderProxies, ProviderProxyManager, setActiveProviderProxyManager } from "./manager";
-import { proxiedProviderUrl, providerProxyRoute, resetProviderProxyRoutesForTest } from "./route";
+import { isolatedRoute, remoteToolsAlias, proxiedProviderUrl, providerProxyRoute, resetProviderProxyRoutesForTest } from "./route";
 import { fakeSsh, loggedIn, stubAuth } from "./testing";
 import { runWithProxyLinkWait } from "../proxy-link-wait";
 import { RetryableStreamAbortController } from "../watchdog-retry";
@@ -34,7 +34,7 @@ import { RetryableStreamAbortController } from "../watchdog-retry";
 const managers: ProviderProxyManager[] = [];
 const dirs: string[] = [];
 
-function makeManager(spawnProcess: (alias: string) => SshProcess, config: ExocortexConfig = {}, probeGeminiProxy?: (alias: string) => Promise<void>) {
+function makeManager(spawnProcess: (alias: string) => SshProcess, config: ExocortexConfig = {}, probeGeminiProxy?: (alias: string) => Promise<void>, probeIsolated?: (alias: string) => Promise<void>) {
   const dir = mkdtempSync(join(tmpdir(), "exocortex-proxy-manager-"));
   dirs.push(dir);
   const store = { config };
@@ -42,6 +42,7 @@ function makeManager(spawnProcess: (alias: string) => SshProcess, config: Exocor
   const manager = new ProviderProxyManager({
     spawnProcess,
     probeGeminiProxy,
+    probeIsolated,
     readConfig: () => structuredClone(store.config),
     updateConfig: (mutator) => { const next = structuredClone(store.config); mutator(next); store.config = next; },
     forwarderStateFile: join(dir, "forwarder.json"),
@@ -449,11 +450,11 @@ describe("/proxy gemini", () => {
       if (alias === "bad") throw new Error("agy not signed in");
     });
     await expect(manager.set("gemini", "-oProxyCommand=x")).rejects.toThrow("SSH alias may contain only");
-    expect(await manager.set("gemini", "box")).toContain("built-in tools and working directory are remote");
+    expect(await manager.set("gemini", "box", true)).toContain("built-in tools and working directory are remote");
     await expect(manager.set("gemini", "bad")).rejects.toThrow("agy not signed in");
     expect(probes).toEqual(["box", "bad"]);
-    expect(store.config.providers?.gemini).toEqual({ binary: "/local/agy", proxy: { ssh: "box" } });
-    expect(manager.list()).toEqual([{ provider: "gemini", alias: "box", state: "connected" }]);
+    expect(store.config.providers?.gemini).toEqual({ binary: "/local/agy", proxy: { ssh: "box", untrusted: true } });
+    expect(manager.list()).toEqual([{ provider: "gemini", alias: "box", untrusted: true, state: "connected" }]);
     expect(geminiProxyAlias()).toBe("box");
     expect(hasConfiguredCredentials("gemini")).toBe(true);
     expect(getAuthInfo("gemini")).toMatchObject({ source: "proxy:box", configured: true, subscriptionType: null });
@@ -474,13 +475,14 @@ describe("/proxy gemini", () => {
   test("startup restores the route without a daemon or forwarder and follows SSH outcomes", () => {
     const { manager, stateFile, changes } = makeManager(noLink, { providers: { gemini: { proxy: { ssh: "box" } } } });
     expect(geminiProxyAlias()).toBe("box");
+    expect(geminiProxyTrusted()).toBe(false);
     expect(existsSync(stateFile)).toBe(false);
     expect(manager.list()[0]?.state).toBe("connecting");
     reportGeminiProxy("old", "stale");
     reportGeminiProxy("box", "SSH failed");
     expect(manager.list()[0]).toMatchObject({ state: "disconnected", message: "SSH failed" });
     reportGeminiProxy("box", null);
-    expect(manager.list()[0]).toEqual({ provider: "gemini", alias: "box", state: "connected" });
+    expect(manager.list()[0]).toEqual({ provider: "gemini", alias: "box", untrusted: true, state: "connected" });
     expect(changes).toEqual(["change", "change"]);
     manager.stop();
     expect(geminiProxyAlias()).toBeNull();
@@ -540,8 +542,8 @@ describe("provider wiring under /proxy", () => {
     expect(getAuthInfo("openai")).toMatchObject({ configured: true, authenticated: true, source: "proxy:whale" });
   });
 
-  test("a local usage refresh cannot replace a proxy reading after switching routes", async () => {
-    const { manager } = makeManager(fakeSsh({ deps: { auth: stubAuth() } }).spawn);
+  test.each([false, true])("a local usage refresh cannot replace a proxy reading after switching routes (untrusted=%s)", async untrusted => {
+    const { manager } = makeManager(fakeSsh({ deps: { auth: stubAuth() } }).spawn, {}, undefined, async () => {});
     const adapter = getProviderAdapter("openai").usage;
     const original = adapter.refreshRemoteUsage;
     const pending = Promise.withResolvers<typeof loggedIn.usage>();
@@ -550,11 +552,11 @@ describe("provider wiring under /proxy", () => {
       adapter.refreshRemoteUsage = () => pending.promise;
       const record = (usage: typeof loggedIn.usage) => updates.push(usage?.fiveHour?.utilization ?? null);
       refreshUsage("openai", record);
-      await manager.set("openai", "box");
+      await manager.set("openai", "box", untrusted);
       record(getLastUsage("openai"));
       pending.resolve({ fiveHour: { utilization: 91, resetsAt: null }, sevenDay: null });
       await pending.promise;
-      expect(updates.at(-1)).toBe(12);
+      expect(updates.at(-1)).toBe(untrusted ? null : 12);
     } finally {
       adapter.refreshRemoteUsage = original;
     }
@@ -696,5 +698,84 @@ describe("remote_bash", () => {
     expect((await run({ host: "WHALE" })).isError).toBe(false);
     expect([execsOn(0), execsOn(1)]).toEqual([2, 1]);
     expect(remoteBash.summarize!({ command: "uptime", host: "box" })).toEqual({ label: "Remote box $", detail: "uptime" });
+  });
+});
+
+describe("proxy trust selection", () => {
+  const noLink = (): never => { throw new Error("unexpected trusted link"); };
+  const pass = async () => {};
+
+  test("a trusted Gemini selection must be explicit on disk and can be revoked on the same alias", async () => {
+    const { manager, store } = makeManager(noLink, {}, pass);
+    await manager.set("gemini", "box");
+    expect(store.config.providers?.gemini?.proxy).toEqual({ ssh: "box", untrusted: false });
+    expect(manager.list()[0]?.untrusted).toBe(false);
+    expect(geminiProxyTrusted()).toBe(true);
+    expect(getConversationToolNames("gemini")).toContain("bash");
+    expect(getConversationToolNames("gemini")).toContain("send_user_message");
+    expect(manager.remoteHostNotice("gemini")?.text).toContain("locally");
+    manager.stop();
+    const restored = makeManager(noLink, store.config, pass);
+    expect(geminiProxyTrusted()).toBe(true);
+    await restored.manager.set("gemini", "box", true);
+    expect(geminiProxyTrusted()).toBe(false);
+    expect(getConversationToolNames("gemini")).toEqual([]);
+    expect(remoteToolsAlias("gemini")).toBe("box");
+  });
+
+  test.each(["openai", "anthropic"] as const)("%s remote agent never starts a local forwarder, including after restart", async provider => {
+    const { manager, store, stateFile } = makeManager(noLink, {}, pass, async alias => {
+      if (alias === "bad") throw new Error("bad agent");
+    });
+    await manager.set(provider, "remote", true);
+    expect(store.config.providers?.[provider]?.proxy).toEqual({ untrustedSsh: "remote" });
+    expect(manager.list()).toEqual([{ provider, alias: "remote", state: "connected", untrusted: true }]);
+    expect(manager.remoteExecAliases()).toEqual([]);
+    expect(providerProxyRoute(provider)).toBeNull();
+    expect(getConversationToolNames(provider)).toEqual([]);
+    expect(getAuthInfo(provider).source).toBe("proxy:remote");
+    if (provider === "openai") await expect(getVerifiedSession()).rejects.toThrow("untrusted proxy");
+    await expect(consumeUsageReset(provider)).rejects.toThrow("untrusted SSH host");
+    expect(hasConfiguredCredentials(provider)).toBe(true);
+    expect(existsSync(stateFile)).toBe(false);
+    await expect(manager.set(provider, "bad", true)).rejects.toThrow("bad agent");
+    expect(manager.aliasFor(provider)).toBe("remote");
+    const first = isolatedRoute(provider)!;
+    manager.stop();
+    expect(first.controller.signal.aborted).toBe(true);
+    const restored = makeManager(noLink, store.config, pass, pass);
+    expect(remoteToolsAlias(provider)).toBe("remote");
+    expect(restored.manager.linkFor(provider)).toBeNull();
+    expect(restored.manager.remoteExecAliases()).toEqual([]);
+    restored.manager.off(provider);
+    expect(remoteToolsAlias(provider)).toBeNull();
+    expect(restored.store.config.providers).toBeUndefined();
+  });
+
+  test("same-host trust cannot be bypassed by sharing a provider link, including during probes", async () => {
+    const ready = Promise.withResolvers<void>();
+    const { manager } = makeManager(noLink, {}, () => ready.promise, pass);
+    const pending = manager.set("gemini", "box", true);
+    await expect(manager.set("openai", "BOX")).rejects.toThrow("Conflicting trust");
+    ready.resolve();
+    await pending;
+    await expect(manager.set("anthropic", "box")).rejects.toThrow("Conflicting trust");
+    await manager.set("openai", "box", true);
+    await expect(manager.set("gemini", "box")).rejects.toThrow("Conflicting trust");
+    expect(manager.remoteExecAliases()).toEqual([]);
+  });
+
+  test("downgrading an HTTP provider retires its command link and upgrading cancels isolated work", async () => {
+    const { manager } = makeManager(fakeSsh({ deps: { auth: stubAuth() } }).spawn, {}, pass, pass);
+    await manager.set("openai", "box");
+    expect(manager.linkForAlias("box")).not.toBeNull();
+    await manager.set("openai", "box", true);
+    expect(manager.linkForAlias("box")).toBeNull();
+    expect(providerProxyRoute("openai")).toBeNull();
+    const signal = isolatedRoute("openai")!.controller.signal;
+    await manager.set("openai", "box");
+    expect(signal.aborted).toBe(true);
+    expect(isolatedRoute("openai")).toBeNull();
+    expect(manager.linkForAlias("box")).not.toBeNull();
   });
 });

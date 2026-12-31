@@ -1,15 +1,47 @@
 # /proxy: use another machine's provider login
 
-`/proxy <provider> <ssh-alias>` uses another machine’s login for one provider.
-The setting applies to all conversations on this daemon and survives a restart.
-`/ssh` moves the whole TUI to the other daemon.
+Proxy settings are daemon-wide and survive restarts. They apply to new
+requests from every conversation using that provider, including helpers.
+The host receives conversation content (including prior messages and images)
+and may retain it. Only send material you are comfortable sharing.
 
-- For **Gemini**, [run Antigravity over SSH](gemini.md#gemini-over-ssh).
-  The remote CLI runs the agent and its built-in tools in a remote workspace.
-  It needs no Exocortex installation.
-- For **OpenAI and Anthropic**, the remote Exocortex daemon adds its login
-  to model requests. Conversations, tools and files stay local. The diagram
-  and daemon link details below cover these two providers.
+| Command | Agent tools and working directory | Remote requirements |
+|---|---|---|
+| `/proxy openai HOST`, `/proxy anthropic HOST` | Local, with the usual two-way shell link | Signed-in Exocortex daemon |
+| `/proxy gemini HOST` | Local, through a scoped MCP bridge | [Antigravity CLI, Bun and SSH socket forwarding](gemini.md#gemini-over-ssh) |
+| `/proxy untrusted openai HOST`, `/proxy untrusted anthropic HOST` | Remote only | Signed-in Exocortex daemon with the app API |
+| `/proxy untrusted gemini HOST` | Remote only | Signed-in Antigravity CLI |
+
+### Trust and tool placement
+
+Use plain `/proxy` to see the mode, host and connection status. A trusted host
+can request commands on your machine. A failed probe preserves the previous
+route. To change modes, run the corresponding command again. Turn off any
+conflicting routes for the same SSH alias first. Different aliases for the
+same machine are your responsibility.
+
+An untrusted route never registers the local machine for `client_bash`, forwards
+an agent or local tool socket, or shares the trusted model link. The local
+daemon stores the conversation. Remote files are separate. This restriction
+applies to the proxy connection only. **Do not also connect via `/ssh HOST`**
+to an untrusted daemon, since that independent TUI connection offers
+`client_bash`. If you need a remote terminal, ordinary SSH with forwarding
+disabled keeps the TUI itself on that machine.
+
+Untrusted OpenAI and Anthropic turns use an ephemeral remote app conversation
+with a stable directory under `~/.local/share/exocortex/isolated/` per local
+workspace. The host receives the conversation as a transcript and runs its own
+shell, file and web tools. Only reply text returns to the local chat. Local
+app tools and local sandboxes are unavailable. Helpers have no tools. This
+mode uses the built-in model menu, omits remote usage bars, and never falls
+back to local credentials or Claude API credits. The remote must serve the
+provider directly. The saved field is `providers.<provider>.proxy.untrustedSsh`
+so older versions cannot interpret it as a trusted model link.
+
+### Trusted OpenAI and Anthropic links
+
+The diagrams, account behavior and bidirectional command protocol below apply
+to the regular OpenAI and Anthropic proxy. Gemini uses [ACP over SSH](gemini.md#gemini-over-ssh).
 
 ```
  laptop daemon                                            remote daemon (whale)
@@ -29,12 +61,12 @@ The setting applies to all conversations on this daemon and survives a restart.
 
 | Command | Effect |
 |---|---|
-| `/proxy gemini workstation` | Check the SSH host’s signed-in `agy models`, then run Gemini and its tools there. |
+| `/proxy gemini workstation` | Check Antigravity and the MCP bridge, then run tools locally. |
 | `/proxy anthropic whale` | Check that `whale` is reachable, runs a daemon with `/proxy`, and is logged in to Anthropic; then route Anthropic there. |
 | `/proxy openai off` | Use this machine's own OpenAI login again. |
 | `/proxy` | List proxied providers and their link state. |
 
-The setting is saved in `config/config.json` as
+The trusted HTTP setting is saved in `config/config.json` as
 `providers.<provider>.proxy.ssh` and restored when the daemon starts, so a
 proxied provider never silently falls back to a local login (Claude can be
 told to, see [API keys when the proxy is down](#api-keys-when-the-proxy-is-down)).
@@ -330,7 +362,7 @@ account's usage. A `claude-pool` remote (hello `features`) routes each Claude
 request by its `x-exocortex-proxy-conversation` header (set through Claude
 Code's `ANTHROPIC_CUSTOM_HEADERS`) and marks a response that moved the
 conversation with `x-exocortex-claude-account-move`, which the forwarder takes
-off and turns into the transcript notice. Clients use `provider_proxy` (`status`/`set`/`off`) and receive
+off and turns into the transcript notice. Clients use `provider_proxy` (`status`/`set`/`set_untrusted`/`off`) and receive
 `provider_proxies`, which `tools_available` also carries.
 
 Code: `daemon/src/provider-proxy/` (`manager.ts` local state and config,

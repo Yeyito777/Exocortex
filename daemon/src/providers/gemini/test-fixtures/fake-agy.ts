@@ -118,7 +118,7 @@ function configOptions(model: string, level: string): Json[] {
   ];
 }
 
-async function callMcp(server: Json, tool: string, args: Json): Promise<string> {
+async function callMcp(server: Json, tool?: string, args?: Json): Promise<string> {
   const env: Record<string, string> = { ...process.env as Record<string, string> };
   for (const entry of (server.env as { name: string; value: string }[]) ?? []) env[entry.name] = entry.value;
   const proc = Bun.spawn([String(server.command), ...((server.args as string[]) ?? [])], { env, stdin: "pipe", stdout: "pipe", stderr: "inherit" });
@@ -142,6 +142,7 @@ async function callMcp(server: Json, tool: string, args: Json): Promise<string> 
   await next();
   send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
   const listed = await next();
+  if (!tool) { proc.kill(); return ""; }
   const names = (((listed.result as Json).tools as Json[]) ?? []).map(t => t.name);
   if (!names.includes(tool)) throw new Error(`no ${tool} in ${names.join(",")}`);
   send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: tool, arguments: { ...args, toolSummary: "added by the CLI" } } });
@@ -255,6 +256,10 @@ async function handle(message: Json): Promise<void> {
       out({ jsonrpc: "2.0", id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, promptCapabilities: { image: true } } } });
       return;
     case "session/new": {
+      // Trusted probes check MCP discovery before sending any prompt.
+      if (process.argv.includes("exocortex-trusted") && (params.mcpServers as Json[])?.length) {
+        await callMcp((params.mcpServers as Json[])[0]);
+      }
       const sessionId = `fake-session-${process.pid}-${++counter}`;
       sessions.set(sessionId, { mcp: (params.mcpServers as Json[]) ?? [], model: "gemini-4-neon", level: "high" });
       if (process.env.FAKE_AGY_OFFLINE) {

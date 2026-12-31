@@ -15,7 +15,7 @@ import type { EnsureAuthResult, LoginCallbacks, LoginOptions, LoginResult } from
 import type { OAuthProfile } from "../../store";
 import { createHash } from "node:crypto";
 import { log } from "../../log";
-import { providerProxyReady, providerProxyRemoteStatus, providerProxyRoute } from "../../provider-proxy/route";
+import { isolatedRoute, isProviderProxied, providerProxyReady, providerProxyRemoteStatus, providerProxyRoute } from "../../provider-proxy/route";
 import {
   clearOpenAIApiKey,
   deactivateOpenAIApiKey,
@@ -657,7 +657,7 @@ function apiKeyProfile(stored: StoredOpenAIApiKey): OAuthProfile {
 
 /** The selected API key's display identity, when the API key is the login in use. */
 export function getActiveOpenAIApiKeyInfo(): { label: string; displayName: string; updatedAt: string } | null {
-  if (providerProxyRoute("openai")) return null;
+  if (isProviderProxied("openai")) return null;
   if (currentOpenAILoginKind() !== "api_key") return null;
   const stored = loadOpenAIApiKey();
   return stored ? { label: stored.label, displayName: apiKeyProfile(stored).displayName ?? stored.label, updatedAt: stored.updatedAt } : null;
@@ -757,6 +757,7 @@ function proxiedAccountKey(remoteScope: string | null | undefined, alias: string
 export async function getVerifiedSession(opts: { forceRefresh?: boolean; chatgptOnly?: boolean; proxySignal?: AbortSignal } = {}): Promise<VerifiedOpenAISession> {
   const proxied = await proxiedSession(opts.proxySignal);
   if (proxied) return proxied;
+  if (isolatedRoute("openai")) throw new AuthError("Direct OpenAI requests are unavailable through an untrusted proxy.");
   if (opts.chatgptOnly) return getVerifiedChatGPTSession(opts);
   const apiKey = loadOpenAIApiKey();
   if (!apiKey) return getVerifiedChatGPTSession(opts);
@@ -820,6 +821,8 @@ async function getVerifiedChatGPTSession(opts: { forceRefresh?: boolean } = {}):
 }
 
 export function getCurrentAccountKey(): string | null {
+  const remote = isolatedRoute("openai");
+  if (remote) return `untrusted:${remote.alias}`;
   const route = providerProxyRoute("openai");
   if (route) return proxiedAccountKey(providerProxyRemoteStatus("openai")?.accountScope, route.alias);
   if (currentOpenAILoginKind() === "api_key") {

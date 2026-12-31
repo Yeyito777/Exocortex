@@ -25,7 +25,7 @@ import type { StreamCallbacks, StreamOptions, StreamResult } from "../types";
 import { getModelInfo } from "../registry";
 import { hostToolDefs } from "../anthropic/host-tools";
 import { getAppRecord } from "../../app-registry";
-import { geminiProxyAlias, reportGeminiProxy } from "./transport";
+import { geminiProxyAlias, geminiProxyTrusted, reportGeminiProxy } from "./transport";
 import { RemoteAcp } from "./remote-acp";
 import { AcpProcess, AcpClosedError, type AcpProcessOptions } from "./acp";
 import { AuthError } from "../errors";
@@ -33,7 +33,7 @@ import { invalidateGeminiSignIn, noteGeminiSignInWorking, requireGeminiAuth } fr
 import { agyBinary, agyEnv, GeminiUnreachableError } from "./cli";
 import { agyModelLevel } from "./models";
 import { buildGeminiHelperPrompt, buildGeminiPromptContent, planGeminiPrompt } from "./prompt";
-import { fingerprintOf, getGeminiProcess, openGeminiProcess, translateAcpError } from "./session";
+import { fingerprintOf, trustedToolDefs, getGeminiProcess, openGeminiProcess, translateAcpError } from "./session";
 import { createGeminiStreamState } from "./stream";
 import { GeminiQuotaError, geminiQuotaError, isGeminiQuotaText, noteGeminiQuotaRefusal } from "./usage";
 
@@ -53,22 +53,23 @@ export async function streamMessage(
 ): Promise<StreamResult> {
   const { signal } = options;
   const alias = geminiProxyAlias();
+  const trusted = geminiProxyTrusted();
   await requireGeminiAuth(signal);
-  if (alias !== geminiProxyAlias()) throw new Error("Gemini route changed before the turn began.");
+  if (alias !== geminiProxyAlias() || trusted !== geminiProxyTrusted()) throw new Error("Gemini route changed before the turn began.");
   if (signal?.aborted) throw createAbortError();
   const convId = options.tracking?.conversationId;
   try {
     const app = alias && convId ? getAppRecord(convId) : undefined;
-    if (alias && app && (app.sandbox || isAgentTurn(options))) {
+    if (alias && !trusted && app && (app.sandbox || app.builtin === "all" || isAgentTurn(options))) {
       throw new Error("Gemini over SSH cannot run a local app sandbox or app tools. Use /proxy gemini off.");
     }
-    // On SSH there are no host tool schemas. A normal conversation still
+    // On untrusted SSH there are no host tool schemas. A normal conversation still
     // needs the CLI's agent session and resume handling, unlike a helper.
-    const agent = alias ? !app && options.tracking?.source === "conversation" : isAgentTurn(options);
+    const agent = alias && !trusted ? !app && options.tracking?.source === "conversation" : isAgentTurn(options);
     const result = convId && agent
       ? await runAgentTurn(convId, messages, model, callbacks, options)
       : await runHelper(messages, model, callbacks, options);
-    if (alias === geminiProxyAlias()) {
+    if (alias === geminiProxyAlias() && trusted === geminiProxyTrusted()) {
       noteGeminiSignInWorking();
       reportGeminiProxy(alias, null);
     }
@@ -76,7 +77,7 @@ export async function streamMessage(
   } catch (error) {
     // Hold Gemini turns until the reset, and show the limit.
     if (alias === geminiProxyAlias() && error instanceof GeminiQuotaError) noteGeminiQuotaRefusal(model, error.resetAt);
-    if (alias && alias === geminiProxyAlias() && !signal?.aborted && (error instanceof AcpClosedError || error instanceof AuthError)) {
+    if (alias && alias === geminiProxyAlias() && trusted === geminiProxyTrusted() && !signal?.aborted && (error instanceof AcpClosedError || error instanceof AuthError)) {
       invalidateGeminiSignIn();
       reportGeminiProxy(alias, error.message);
     }
@@ -88,12 +89,17 @@ async function runAgentTurn(convId: string, messages: ApiMessage[], model: Model
   const { signal } = options;
   const cwd = options.workingDirectory ?? process.cwd();
   const ssh = geminiProxyAlias() ?? undefined;
-  const system = ssh ? [
+  const trusted = geminiProxyTrusted();
+  const system = trusted ? [
+    options.system,
+    `Antigravity runs on ${ssh}. Use the exocortex MCP tools for all actions. They run on the local host in ${cwd}. The remote working directory is not the user's workspace.`,
+  ].filter(Boolean).join("\n\n") : ssh ? [
     options.system,
     `This Gemini session runs via SSH on ${ssh}. Your workspace and built-in tools are there. Local files and Exocortex host tools are unavailable. Answer the user directly in your final text. Do not try to call send_user_message.`,
   ].filter(Boolean).join("\n\n") : options.system ?? "";
-  const key = { cwd, ssh, fingerprint: fingerprintOf(system, ssh ? [] : hostToolDefs(options.tools)) };
-  const plan = planGeminiPrompt(messages, cwd, ssh);
+  const defs = trusted ? trustedToolDefs(options.tools) : ssh ? [] : hostToolDefs(options.tools);
+  const key = { cwd, ssh, trusted, fingerprint: fingerprintOf(system, defs) };
+  const plan = planGeminiPrompt(messages, cwd, ssh, trusted);
   const modelInfo = getModelInfo("gemini", model);
 
   let live = getGeminiProcess(convId);
@@ -123,7 +129,7 @@ async function runAgentTurn(convId: string, messages: ApiMessage[], model: Model
   } catch (error) {
     throw translateAcpError(error);
   }
-  const state = createGeminiStreamState(callbacks, cwd, proc.sessionId!, { ssh });
+  const state = createGeminiStreamState(callbacks, cwd, proc.sessionId!, { ssh, trusted });
   return proc.prompt(state, buildGeminiPromptContent(pending), options.toolExecutor, signal);
 }
 

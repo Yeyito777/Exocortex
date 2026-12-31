@@ -97,7 +97,8 @@ import { runWithProxyLinkWait, type ProxyLinkWaitDeps, type ProxyLinkWaitOptions
 import { isUsageLimitError, runWithUsageLimitWait, UsageLimitedError, type UsageAvailability } from "./usage-limit-wait";
 import { conversationAllowsApiCredits, conversationWaitsForUsageLimits, isAppConversation } from "./app-registry";
 import { claudeProxyFallbackInMs, claudeUsageAvailability } from "./providers/anthropic/availability";
-import { isProviderProxied, providerProxyConnect, providerProxyRoute } from "./provider-proxy/route";
+import { geminiProxyAlias, geminiProxyTrusted } from "./providers/gemini/transport";
+import { isolatedRoute, remoteToolsAlias, isProviderProxied, providerProxyConnect, providerProxyRoute } from "./provider-proxy/route";
 import { needsHardwareKey, classifyNetworkFailureMessage, ClaudeAccountFailoverError } from "./providers/errors";
 import { getModelInfo, cyberAccessProgramForSelection, refreshProviders } from "./providers/registry";
 import { isDaybreakModelId } from "@exocortex/shared/daybreak";
@@ -1380,7 +1381,7 @@ async function orchestrateAdmittedAssistantTurn(
         if (!compacting) convStore.resumeActivity(convId);
         syncConnectionWait();
       },
-    }, { label: convId }), () => provider === "anthropic"
+    }, { label: convId }), () => provider === "anthropic" && !isolatedRoute(provider)
       ? (ext.usageAvailability?.() ?? (ext.streamMessageFn ? { ready: true, resetAt: null } : claudeUsageAvailability(Date.now(), { apiCredits: conversationAllowsApiCredits(convId) })))
       : provider === "gemini" && !ext.streamMessageFn ? geminiUsageAvailability(conv.model)
       : { ready: true, resetAt: null }, {
@@ -1398,9 +1399,13 @@ async function orchestrateAdmittedAssistantTurn(
     });
   };
 
-  // The app watchdog interrupts only the current provider invocation. Give each
-  // retry a fresh child signal while preserving `ac.signal` as the terminal turn
-  // signal used by user interrupts and daemon lifecycle operations.
+  // A remote-only turn must never acquire a local executor or silently retry
+  // on another machine after a route change.
+  const remoteOnly = remoteToolsAlias(conv.provider);
+  const assertToolRoute = () => {
+    if (remoteToolsAlias(conv.provider) !== remoteOnly) throw new Error("Proxy tool placement changed. Send a new turn.");
+  };
+  // Watchdog retries get fresh signals under the terminal turn signal.
   const streamMessageWithWatchdogRetries: typeof streamMessage = async (
     provider,
     messages,
@@ -1421,15 +1426,14 @@ async function orchestrateAdmittedAssistantTurn(
     const attempt = () => {
       if (attempted) callbacks.onAttemptDiscarded?.();
       attempted = true;
-      return runWithStaleStreamRetries(
-      ac,
-      callbacks,
-      (attemptSignal) => (ext.streamMessageFn ?? streamMessage)(provider, messages, model, callbacks, {
-        ...streamOptions,
-        wholeHistory: withOlder,
-        signal: attemptSignal,
-      }),
-      );
+      return runWithStaleStreamRetries(ac, callbacks, attemptSignal => {
+        assertToolRoute();
+        return (ext.streamMessageFn ?? streamMessage)(provider, messages, model, callbacks, {
+          ...streamOptions,
+          wholeHistory: withOlder,
+          signal: attemptSignal,
+        });
+      });
     };
     return runWithProviderWaits(provider, attempt);
   };
@@ -2551,6 +2555,8 @@ async function orchestrateAdmittedAssistantTurn(
   // long-running/background lifecycle.
   const rawExecutor = buildExecutor(toolContext, allowedToolNames);
   const executor: typeof rawExecutor = async (calls, signal?) => {
+    assertToolRoute();
+    if (remoteOnly) throw new Error("Local tools are unavailable on an untrusted proxy.");
     const pauseWatchdog = toolCallsRequireWatchdogPause(calls, convId);
     if (pauseWatchdog && turnIsCurrent()) convStore.pauseActivity(convId);
     try {
@@ -2582,8 +2588,8 @@ async function orchestrateAdmittedAssistantTurn(
     if (contextPreparationError) throw contextPreparationError;
     // Session providers handle their own context. Count only the prompt
     // they need to receive, including any history sent to a new session.
-    const claudePlan = conv.provider === "anthropic" ? planClaudePrompt(apiMessages, workingDirectory) : null;
-    const geminiPlan = conv.provider === "gemini" ? planGeminiPrompt(apiMessages, workingDirectory) : null;
+    const claudePlan = conv.provider === "anthropic" && !remoteOnly ? planClaudePrompt(apiMessages, workingDirectory) : null;
+    const geminiPlan = conv.provider === "gemini" ? planGeminiPrompt(apiMessages, workingDirectory, geminiProxyAlias() ?? undefined, geminiProxyTrusted()) : null;
     const pendingPrompt = manualCompaction ? null
       : claudePlan ? claudePlan.pending
       : geminiPlan ? geminiPlan.pending
@@ -2645,7 +2651,7 @@ async function orchestrateAdmittedAssistantTurn(
         ...(requestSurface.claudeCodeApp ? { claudeCodeApp: requestSurface.claudeCodeApp } : {}),
         signal: ac.signal,
         tools: toolDefs,
-        executor,
+        executor: remoteOnly ? undefined : executor,
         summarizer: (name, input) => {
           const s = summarizeTool(name, input, convId);
           return s.detail || s.label;
@@ -2702,11 +2708,13 @@ async function orchestrateAdmittedAssistantTurn(
         ...(m.contextCheckpoint ? { contextCheckpoint: m.contextCheckpoint } : {}),
       }));
       const lastAssistant = [...storedMessages].reverse().find(m => m.role === "assistant");
-      // The SSH-hosted CLI cannot call send_user_message. Deliver only text
+      // A remote-only agent cannot call send_user_message. Deliver only text
       // from its final assistant entry, never tool output, thoughts or files.
       // Read the completed session's route, since /proxy may have changed.
-      if (ownerChat && ownerInTurn && !result.suspended && conv.provider === "gemini"
-        && lastAssistant?.providerData?.gemini?.ssh && turnIsCurrent() && !ac.signal.aborted) {
+      const gemini = lastAssistant?.providerData?.gemini;
+      const needsDelivery = conv.provider === "gemini" ? gemini?.ssh && !gemini.trusted : remoteOnly;
+      if (ownerChat && ownerInTurn && !result.suspended && needsDelivery
+        && lastAssistant && turnIsCurrent() && !ac.signal.aborted) {
         const content = lastAssistant.content;
         const text = typeof content === "string" ? content : content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n");
         if (text.trim()) await deliverUserMessage({ text, paths: [], images: [] });

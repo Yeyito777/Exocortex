@@ -13,7 +13,7 @@ import { randomUUID } from "crypto";
 import { StringDecoder } from "node:string_decoder";
 import { homedir, hostname, userInfo } from "os";
 import type { SidebarViewHint } from "@exocortex/shared/sidebar-first-page";
-import type { ClientCapability, ClientHostInfo, Command, DaemonShutdownMode, Event, GoalAction, HistoryViewport, MoveSidebarItemsOptions, OpenAILoginMethod, QueuedCommandInvocation, QueueTiming, QueueWaitTarget, TrimMode, SidebarItemRef, GetImageCommand, ImageDataEvent, ToolInstructionsEdit, UserMacro } from "./protocol";
+import type { ClientCapability, ClientHostInfo, Command, DaemonShutdownMode, Event, GoalAction, HistoryViewport, MoveSidebarItemsOptions, OpenAILoginMethod, ProviderProxyCommand, QueuedCommandInvocation, QueueTiming, QueueWaitTarget, TrimMode, SidebarItemRef, GetImageCommand, ImageDataEvent, ToolInstructionsEdit, UserMacro } from "./protocol";
 import type { ProviderId, ModelId, EffortLevel, ImageAttachment, TokenUsageSource } from "./messages";
 import { socketPath, isWindows } from "@exocortex/shared/paths";
 import { PERFORMANCE_PROFILING_ENABLED } from "@exocortex/shared/performance-profiling";
@@ -1528,8 +1528,8 @@ export class DaemonClient {
   }
 
   /** /proxy: list, enable or disable a provider proxy on the connected daemon. */
-  providerProxy(action: "status" | "set" | "off", provider?: ProviderId, alias?: string): void {
-    this.send({ type: "provider_proxy", reqId: `proxy_${Date.now().toString(36)}`, action, ...(provider ? { provider } : {}), ...(alias ? { alias } : {}) });
+  providerProxy(command: ProviderProxyCommand): void {
+    this.send({ ...command, reqId: `proxy_${Date.now().toString(36)}` });
   }
 
   /** Request a fresh token_stats snapshot; returns the reqId its reply carries. */

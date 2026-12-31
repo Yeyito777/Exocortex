@@ -62,7 +62,16 @@ export interface OpenersConfig {
   rules?: OpenFileRuleConfig[];
 }
 
+export interface ProviderProxyConfig {
+  ssh?: string;
+  /** Gemini aliases from before trust selection are remote-only. */
+  untrusted?: boolean;
+  /** Older HTTP forwarders must never restore this as a trusted link. */
+  untrustedSsh?: string;
+}
+
 export interface OpenAIProviderConfig {
+  proxy?: ProviderProxyConfig;
   /**
    * What runs OpenAI conversation turns. `native` (default): Exocortex's own
    * Responses client and tools. `codex`: OpenAI's Codex CLI (app-server), its
@@ -111,7 +120,7 @@ export interface OpenCodeProviderConfig {
 
 export interface AnthropicProviderConfig {
   /** /proxy: send Claude requests through another machine's logins (daemon/src/provider-proxy/manager.ts). */
-  proxy?: { ssh?: string };
+  proxy?: ProviderProxyConfig;
   /**
    * Run Claude turns on Claude API credits (an API key) while every Claude
    * subscription account is at a usage limit (docs/claude-accounts.md).
@@ -238,7 +247,7 @@ export interface AnthropicApiCreditGrantConfig {
 
 export interface GeminiProviderConfig {
   /** /proxy gemini starts the Antigravity CLI on this SSH host. */
-  proxy?: { ssh?: string };
+  proxy?: ProviderProxyConfig;
   /** Path to the Antigravity CLI (`agy`). Defaults to ~/.local/bin/agy, then PATH. */
   binary?: string;
 }

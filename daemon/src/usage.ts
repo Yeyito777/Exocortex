@@ -2,7 +2,7 @@ import type { ProviderId, UsageData } from "./messages";
 import { getProviderAdapter } from "./providers/catalog";
 import type { UsageResetOutcome } from "./protocol";
 import { log } from "./log";
-import { getProxiedUsage, providerProxyHooks, providerProxyRoute, proxiedClaudeAccounts, setProxiedUsage } from "./provider-proxy/route";
+import { isolatedRoute, isProviderProxied, getProxiedUsage, providerProxyHooks, providerProxyRoute, proxiedClaudeAccounts, setProxiedUsage } from "./provider-proxy/route";
 import { withProxyDownCredits } from "./providers/anthropic/account-pool";
 import { announcedResets } from "./announced-resets";
 
@@ -32,11 +32,13 @@ export function withAnnouncedReset(provider: ProviderId, usage: UsageData | null
 }
 
 export function getLastUsage(provider: ProviderId): UsageData | null {
+  if (isolatedRoute(provider)) return null;
   if (providerProxyRoute(provider)) return withAnnouncedReset(provider, proxiedUsage(provider));
   return withAnnouncedReset(provider, getProviderAdapter(provider).usage.getLastUsage());
 }
 
 export function refreshUsage(provider: ProviderId, onUpdate: (usage: UsageData | null) => void): void {
+  if (isolatedRoute(provider)) return onUpdate(null);
   const route = providerProxyRoute(provider);
   if (route) {
     onUpdate(proxiedUsage(provider));
@@ -51,7 +53,7 @@ export function refreshUsage(provider: ProviderId, onUpdate: (usage: UsageData |
   }
   const adapter = getProviderAdapter(provider).usage;
   const updateLocal = (usage: UsageData | null) => {
-    if (!providerProxyRoute(provider)) onUpdate(usage);
+    if (!isProviderProxied(provider)) onUpdate(usage);
   };
   adapter.refreshUsage(updateLocal);
   if (adapter.refreshRemoteUsage) {
@@ -66,6 +68,7 @@ export function refreshUsage(provider: ProviderId, onUpdate: (usage: UsageData |
 export async function consumeUsageReset(
   provider: ProviderId,
 ): Promise<{ outcome: UsageResetOutcome; windowsReset: number; remainingResets?: number }> {
+  if (isolatedRoute(provider)) throw new Error("Manage usage resets on the untrusted SSH host.");
   const route = providerProxyRoute(provider);
   const hooks = providerProxyHooks();
   if (route && hooks) {
@@ -79,6 +82,7 @@ export async function consumeUsageReset(
 }
 
 export function handleUsageHeaders(provider: ProviderId, headers: Headers, onUpdate: (usage: UsageData) => void): void {
+  if (isolatedRoute(provider)) return;
   const route = providerProxyRoute(provider);
   if (route) {
     getProviderAdapter(provider).usage.handleUsageHeaders(headers, (usage) => {

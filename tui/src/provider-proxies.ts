@@ -26,16 +26,24 @@ function proxyCreditsNote(proxy: ProviderProxyInfo): string {
   return credits.label ? `; API credits after ${credits.afterSeconds}s down` : "; no API-credit key usable";
 }
 
+function proxyPlacement(proxy: ProviderProxyInfo): string {
+  // Before the trust flag, Gemini always ran tools on the SSH host.
+  const untrusted = proxy.untrusted ?? (proxy.provider === "gemini");
+  return untrusted ? "untrusted · remote tools only · no client_bash" : "trusted · local tools";
+}
+
 export function formatProviderProxies(state: Pick<RenderState, "providerProxies" | "hideSensitiveInfo">): string {
   const proxies = state.providerProxies ?? [];
   if (proxies.length === 0) {
-    return `No provider goes through /proxy. Use /proxy <${PROXY_COMMAND_PROVIDERS.join("|")}> <ssh-alias>. Gemini runs agy acp and its tools on the SSH host.`;
+    return [
+      "No provider goes through /proxy.",
+      `/proxy <${PROXY_COMMAND_PROVIDERS.join("|")}> <ssh-alias> trusts the host and keeps tools local.`,
+      "/proxy untrusted <provider> <ssh-alias> runs tools only on the SSH host, without client_bash.",
+    ].join("\n");
   }
   return [
     "Saved proxies:",
-    ...proxies.map(proxy => `  ${proxy.provider} → ${proxy.alias}: ${describeProviderProxyState(proxy, state.hideSensitiveInfo)}`),
-    ...(proxies.some(proxy => proxy.provider !== "gemini") ? ["OpenAI and Claude keep tools and files on this machine."] : []),
-    ...(proxies.some(proxy => proxy.provider === "gemini") ? ["Gemini runs agy acp over SSH. Its built-in tools and working directory are remote. Local host tools are unavailable."] : []),
+    ...proxies.map(proxy => `  ${proxy.provider} → ${proxy.alias} (${proxyPlacement(proxy)}): ${describeProviderProxyState(proxy, state.hideSensitiveInfo)}`),
     "/proxy <provider> off stops one.",
   ].join("\n");
 }
