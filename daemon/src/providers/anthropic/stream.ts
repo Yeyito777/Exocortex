@@ -652,15 +652,32 @@ function noteAgentTitle(state: ClaudeStreamState, toolUseId: string, toolUseResu
   if (agentId && description) state.taskTitles.set(agentId, description);
 }
 
-function recordToolResult(state: ClaudeStreamState, toolUseId: string, raw: string, isError: boolean, images?: ImageRef[]): void {
+/** Keep the display text (including image labels) when projecting a result
+ * back out of history, but also retain the images Claude actually saw. The
+ * receiving provider validates the bytes and applies its own replay cap. */
+function replayToolContent(raw: unknown, output: string): string | ApiContentBlock[] {
+  if (!Array.isArray(raw)) return output;
+  const images: ApiContentBlock[] = [];
+  for (const part of raw) {
+    if (asRecord(part)?.type !== "image") continue;
+    const source = asRecord(part.source);
+    if (source?.type !== "base64") continue;
+    const media_type = str(source.media_type);
+    const data = str(source.data);
+    if (media_type && data) images.push({ type: "image", source: { type: "base64", media_type, data } });
+  }
+  return images.length ? [{ type: "text", text: output }, ...images] : output;
+}
+
+function recordToolResult(state: ClaudeStreamState, toolUseId: string, raw: unknown, isError: boolean, images?: ImageRef[]): void {
   state.toolAnswer = undefined;
   const toolName = state.toolNames.get(toolUseId) ?? "";
-  const output = claudeCodeResultText(toolName, raw);
+  const output = claudeCodeResultText(toolName, toolResultText(raw));
   const shown = images?.length ? { images } : {};
   state.hostResults.delete(toolUseId);
   state.blocks.push({ type: "tool_result", toolUseId, toolName, output, isError, ...shown });
   pushMessageContent(state, "user", {
-    type: "tool_result", tool_use_id: toolUseId, content: output, is_error: isError,
+    type: "tool_result", tool_use_id: toolUseId, content: replayToolContent(raw, output), is_error: isError,
     ...(images?.length ? { attachments: images } : {}),
   });
   state.callbacks.onToolResult?.({ type: "tool_result", toolCallId: toolUseId, toolName, output, isError, ...shown });
@@ -676,7 +693,7 @@ function handleUserMessage(state: ClaudeStreamState, message: SdkRecord): void {
     if (state.toolBoundary && state.openToolUses.has(toolUseId)) answer ??= takeToolAnswer(state);
     closedToolUse = state.openToolUses.delete(toolUseId) || closedToolUse;
     noteAgentTitle(state, toolUseId, message.tool_use_result);
-    recordToolResult(state, toolUseId, toolResultText(block.content), block.is_error === true, takeHostToolAttachments(toolUseId));
+    recordToolResult(state, toolUseId, block.content, block.is_error === true, takeHostToolAttachments(toolUseId));
   }
   if (closedToolUse && state.openToolUses.size === 0) commitRound(state);
   if (answer) restoreToolAnswer(state, answer);

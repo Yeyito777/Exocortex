@@ -2,9 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { buildConversationApiContext, needsPortableCheckpoint, portableCheckpoint } from "../context-compaction";
 import { createConversation, historyPrefixHash, isValidActiveContext, type ActiveContext, type ApiMessage, type StoredMessage } from "../messages";
 import type { streamMessage } from "../api";
-import { buildClaudeUserContent } from "./anthropic/prompt";
+import { createClaudeStreamState, pushClaudeMessage } from "./anthropic/stream";
+import { buildClaudeUserContent, planClaudePrompt } from "./anthropic/prompt";
 import { buildGeminiPromptContent } from "./gemini/prompt";
-import { buildOpenAIInput } from "./openai/request";
+import { buildOpenAIInput, type OpenAIInputItem } from "./openai/request";
 import { buildOpenAICompatibleMessages } from "./openai-compatible/request";
 import { MAX_HANDOFF_IMAGES, MISSING_TOOL_RESULT, assistantProvider, hasOtherProviderTurns, pairToolCalls, renderHandoffParts } from "./handoff";
 
@@ -100,6 +101,58 @@ describe("handoff transcripts", () => {
     expect(content.filter(block => block.type === "image")).toHaveLength(2);
     expect(JSON.stringify(content)).toContain("[tool result call_1]\\nNOTE-42");
     expect(content.at(-1)).toEqual({ type: "text", text: "what did the note say?" });
+  });
+});
+
+describe("switching between Claude Code and Astra", () => {
+  test("a Read image stays available across switches without replaying Claude's own rounds on resume", () => {
+    const conv = createConversation("switch-read", "openai", "gpt-6-astra");
+    const shown: string[] = [];
+    const state = createClaudeStreamState({
+      onText() {}, onThinking() {},
+      onToolResult: block => shown.push(block.output),
+      onProviderRound: round => {
+        for (const message of round.messages) conv.messages.push({ ...message, metadata: null });
+      },
+    }, "/work");
+    for (let i = 0; i < 40; i++) {
+      const id = `toolu_${i}`;
+      const content = i === 39 ? [{ type: "text", text: "latest" }, image] : "earlier";
+      pushClaudeMessage(state, { type: "assistant", uuid: `a-${i}`, session_id: "session", message: {
+        content: [{ type: "tool_use", id, name: "Read", input: { file_path: `/work/${i}` } }],
+      } });
+      pushClaudeMessage(state, { type: "user", uuid: `u-${i}`, session_id: "session", message: {
+        content: [{ type: "tool_result", tool_use_id: id, content }],
+      } });
+    }
+    expect(shown.at(-1)).toBe("latest\n[image]");
+    conv.messages.push({ role: "user", content: "describe the image", metadata: null });
+    const replay = () => buildOpenAIInput(buildConversationApiContext(conv).messages);
+    const picture: OpenAIInputItem = {
+      type: "message", role: "user", content: [
+        { type: "input_text", text: "Image output for tool call toolu_39." },
+        { type: "input_image", image_url: `data:image/png;base64,${PNG}` },
+      ],
+    };
+    expect(replay().at(-2)).toEqual(picture);
+    conv.messages.push(
+      { role: "assistant", content: "a square", metadata: meta("gpt-6-astra", "openai") },
+      { role: "user", content: "your turn", metadata: null },
+    );
+    conv.provider = "anthropic";
+    conv.model = "claude-opus-5-5";
+    const plan = planClaudePrompt(buildConversationApiContext(conv).messages, "/work");
+    expect(plan.resume?.resumeAt).toBe("u-39");
+    const prompt = JSON.stringify(buildClaudeUserContent(plan.pending));
+    expect(prompt).toContain("a square");
+    expect(prompt).not.toContain(PNG);
+    conv.messages.push(
+      { role: "assistant", content: "agreed", metadata: meta(conv.model, "anthropic") },
+      { role: "user", content: "check again", metadata: null },
+    );
+    conv.provider = "openai";
+    conv.model = "gpt-6-astra";
+    expect(replay().filter(item => item.type === "message" && item.role === "user" && item.content.some(p => p.type === "input_image"))).toEqual([picture]);
   });
 });
 
