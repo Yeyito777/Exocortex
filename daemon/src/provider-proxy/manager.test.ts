@@ -23,7 +23,8 @@ import { pendingTurnNotices, turnNoticeMessages, type TurnNotice } from "../turn
 import { geminiProxyAlias, reportGeminiProxy } from "../providers/gemini/transport";
 import { isProxyableProvider } from "@exocortex/shared/provider-proxy";
 import { getAuthInfo, hasConfiguredCredentials } from "../auth";
-import { consumeUsageReset, getLastUsage, handleUsageHeaders } from "../usage";
+import { consumeUsageReset, getLastUsage, handleUsageHeaders, refreshUsage } from "../usage";
+import { getProviderAdapter } from "../providers/catalog";
 import { configuredProviderProxies, ProviderProxyManager, setActiveProviderProxyManager } from "./manager";
 import { proxiedProviderUrl, providerProxyRoute, resetProviderProxyRoutesForTest } from "./route";
 import { fakeSsh, loggedIn, stubAuth } from "./testing";
@@ -502,6 +503,26 @@ describe("provider wiring under /proxy", () => {
     expect(getCurrentAccountKey()).toBe("proxy:sha256:remote");
     expect(hasConfiguredCredentials("openai")).toBe(true);
     expect(getAuthInfo("openai")).toMatchObject({ configured: true, authenticated: true, source: "proxy:whale" });
+  });
+
+  test("a local usage refresh cannot replace a proxy reading after switching routes", async () => {
+    const { manager } = makeManager(fakeSsh({ deps: { auth: stubAuth() } }).spawn);
+    const adapter = getProviderAdapter("openai").usage;
+    const original = adapter.refreshRemoteUsage;
+    const pending = Promise.withResolvers<typeof loggedIn.usage>();
+    const updates: Array<number | null> = [];
+    try {
+      adapter.refreshRemoteUsage = () => pending.promise;
+      const record = (usage: typeof loggedIn.usage) => updates.push(usage?.fiveHour?.utilization ?? null);
+      refreshUsage("openai", record);
+      await manager.set("openai", "box");
+      record(getLastUsage("openai"));
+      pending.resolve({ fiveHour: { utilization: 91, resetsAt: null }, sevenDay: null });
+      await pending.promise;
+      expect(updates.at(-1)).toBe(12);
+    } finally {
+      adapter.refreshRemoteUsage = original;
+    }
   });
 
   test("a remote logout clears the previous account's usage and a new login publishes its own", async () => {

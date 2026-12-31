@@ -50,10 +50,13 @@ export function refreshUsage(provider: ProviderId, onUpdate: (usage: UsageData |
     return;
   }
   const adapter = getProviderAdapter(provider).usage;
-  adapter.refreshUsage(onUpdate);
+  const updateLocal = (usage: UsageData | null) => {
+    if (!providerProxyRoute(provider)) onUpdate(usage);
+  };
+  adapter.refreshUsage(updateLocal);
   if (adapter.refreshRemoteUsage) {
     void adapter.refreshRemoteUsage()
-      .then(onUpdate)
+      .then(updateLocal)
       .catch((err) => {
         log("debug", `${provider} remote usage refresh failed: ${err instanceof Error ? err.message : err}`);
       });
