@@ -1108,7 +1108,7 @@ export function createInitialState(): RenderState {
     replyTarget: null,
     voicePrompt: null,
     voicePromptJobs: [],
-    nativeAudio: readConfig().tui?.nativeAudio === true,
+    nativeAudio: readConfig().tui?.nativeAudio ?? true,
     voiceMessage: null,
     instructionsModal: null,
     instructionsStore: createInstructionsStore(),

@@ -350,7 +350,7 @@ export interface ConversationDefaults {
 }
 
 export interface TuiConfig {
-  /** Send recorded audio to capable models and transcribe for display. */
+  /** Send recorded audio to capable models and transcribe for display. Defaults to true. */
   nativeAudio?: boolean;
   /** If true, the TUI censors account/email labels in status and auth UI. */
   hideSensitiveInfo?: boolean;

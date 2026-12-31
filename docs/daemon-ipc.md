@@ -97,8 +97,8 @@ daemon's own OpenAI login and answer `transcription_result` /
 provider credential is ever handed to a tool process, its argv, environment or
 command text.
 
-A bootstrap `pong` with `nativeAudio: true` enables the TUI's opt-in
-`/audio` mode on GPT-6.3 Astra. A `send_message`, `queue_message` or
+A bootstrap `pong` with `nativeAudio: true` enables the TUI's native audio
+mode on GPT-6.3 Astra unless the user has set `/audio off`. A `send_message`, `queue_message` or
 `new_conversation.initialMessage` can carry `voiceClips` containing a UUID,
 base64 WAV and optional completed transcript per `[voice:UUID]` in the text.
 Only submitted clips are saved under the daemon data directory in `voice/`.

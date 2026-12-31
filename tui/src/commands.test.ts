@@ -218,18 +218,18 @@ beforeEach(() => {
   writeExocortexConfig(defaultExocortexConfig());
 });
 
-test("/audio is opt-in, persists across sessions and rejects invalid settings", () => {
+test("/audio defaults on, preserves opt-outs across sessions and rejects invalid settings", () => {
   const state = createInitialState();
-  expect(state.nativeAudio).toBe(false);
-  expect(tryCommand("/audio on", state)).toEqual({ type: "handled" });
-  expect(createInitialState().nativeAudio).toBe(true);
-  tryCommand("/audio off extra", state);
   expect(state.nativeAudio).toBe(true);
-  tryCommand("/audio", state);
+  expect(tryCommand("/audio off", state)).toEqual({ type: "handled" });
+  const reopened = createInitialState();
+  expect(reopened.nativeAudio).toBe(false);
+  tryCommand("/audio on extra", reopened);
+  expect(reopened.nativeAudio).toBe(false);
+  tryCommand("/audio on", reopened);
+  expect(createInitialState().nativeAudio).toBe(true);
+  tryCommand("/audio", reopened);
   expect(createInitialState().nativeAudio).toBe(false);
-  tryCommand("/audio on", state);
-  tryCommand("/audio off", state);
-  expect(state.nativeAudio).toBe(false);
 });
 
 describe("/diagnostics", () => {

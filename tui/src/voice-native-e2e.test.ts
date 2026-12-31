@@ -16,8 +16,6 @@ test("Astra receives WAV before ASR, resolves its echo once and keeps audio prov
   broadcast({ type: "pong", nativeAudio: true, directSendIds: true });
   broadcast({ type: "conversation_created", convId, ...selection });
   await waitFor(() => commands.some(c => c.type === "subscribe" && c.convId === convId));
-  proc.stdin.write("/audio on\r");
-  await waitFor(() => rows().includes("Native audio on"));
   await holdSpace();
   proc.stdin.write("\x1b[32;1:3u");
   const upload = await waitFor(() => commands.find(isTranscribeAudioCommand));
