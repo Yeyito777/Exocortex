@@ -174,6 +174,40 @@ describe("tool calls paired for strict APIs", () => {
     expect(pairToolCalls(history, true)).toBe(history);
   });
 
+  test("interleaved Claude calls keep their late answers and images exactly once", () => {
+    const history: ApiMessage[] = [];
+    const state = createClaudeStreamState({
+      onText() {}, onThinking() {},
+      onProviderRound: round => history.push(...round.messages),
+    }, "/work");
+    const call = (id: string) => pushClaudeMessage(state, {
+      type: "assistant", uuid: `a-${id}`,
+      message: { id: "parallel", content: [{ type: "tool_use", id, name: "Read", input: { file_path: id } }] },
+    });
+    const answer = (id: string, content: unknown = id) => pushClaudeMessage(state, {
+      type: "user", uuid: `u-${id}`, message: { content: [{ type: "tool_result", tool_use_id: id, content }] },
+    });
+    // Claude can finish a fast tool while it is still generating more calls.
+    call("fast");
+    call("slow");
+    answer("fast");
+    call("last");
+    answer("slow", [{ type: "text", text: "found it" }, image]);
+    answer("last");
+    expect(history.map(message => message.role)).toEqual(["assistant", "user", "assistant", "user"]);
+    const original = structuredClone(history);
+    const paired = pairToolCalls(history);
+    expect(paired[1].content).toMatchObject([
+      { tool_use_id: "fast", content: "fast" }, { tool_use_id: "slow", is_error: false },
+    ]);
+    expect(paired[3].content).toMatchObject([{ tool_use_id: "last" }]);
+    expect(pairToolCalls(history, true)).toEqual(paired);
+    const input = buildOpenAIInput(history);
+    expect(input.filter(i => i.type === "function_call_output").map(i => i.output)).toEqual(["fast", "found it\n[image]", "last"]);
+    expect(JSON.stringify(input).split(PNG)).toHaveLength(2);
+    expect(history).toEqual(original);
+  });
+
   test("repeated repairs preserve the source and isolate placeholders between requests", () => {
     const history: ApiMessage[] = [
       ...["a", "b", "c"].map((id): ApiMessage => ({ role: "assistant", content: [{ type: "tool_use", id, name: "bash", input: {} }] })),

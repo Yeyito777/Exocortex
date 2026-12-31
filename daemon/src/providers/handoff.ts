@@ -191,8 +191,17 @@ export function handoffTranscript(history: ApiMessage[], maxImages = MAX_HANDOFF
 
 export const MISSING_TOOL_RESULT = "No result was recorded for this tool call.";
 
-function placeholders(ids: string[]): ApiContentBlock[] {
-  return ids.map(id => ({ type: "tool_result", tool_use_id: id, content: MISSING_TOOL_RESULT, is_error: true }));
+// Claude can return one parallel result before emitting its last call.
+// Remember positions only in our own repair arrays. When a later message
+// carries the real result, use it in place of the provisional error.
+type MissingResults = Map<string, { content: ApiContentBlock[]; index: number }>;
+
+function addPlaceholders(content: ApiContentBlock[], ids: Iterable<string>, missing?: MissingResults): ApiContentBlock[] {
+  for (const id of ids) {
+    missing?.set(id, { content, index: content.length });
+    content.push({ type: "tool_result", tool_use_id: id, content: MISSING_TOOL_RESULT, is_error: true });
+  }
+  return content;
 }
 
 /** The usual case takes no sets or temporary blocks. Parallel results
@@ -209,28 +218,41 @@ function answeredInOrder(content: ApiMessage["content"], open: string[]): boolea
   return next === open.length;
 }
 
-function repairResults(message: ApiMessage, open: string[], keepStrayResults: boolean): ApiMessage {
+function repairResults(message: ApiMessage, open: string[], keepStrayResults: boolean, missing: MissingResults): ApiMessage {
   const blocks: ApiContentBlock[] = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
   const calls = new Set(open);
-  const answered = new Set<string>();
-  let stray = false;
+  const kept: ApiContentBlock[] = [];
+  let movedOrDropped = false;
   for (const block of blocks) {
     if (block.type !== "tool_result") continue;
-    if (keepStrayResults || calls.has(block.tool_use_id)) answered.add(block.tool_use_id);
-    else stray = true;
+    const id = block.tool_use_id;
+    if (calls.delete(id)) {
+      kept.push(block);
+      continue;
+    }
+    const earlier = missing.get(id);
+    if (earlier) {
+      earlier.content[earlier.index] = block;
+      missing.delete(id);
+    } else if (keepStrayResults) {
+      kept.push(block);
+      continue;
+    }
+    movedOrDropped = true;
   }
-  const missing = open.filter(id => !answered.has(id));
-  if (!stray && !missing.length) return message;
-  const kept = blocks.filter(block => block.type === "tool_result" && answered.has(block.tool_use_id));
-  return { ...message, content: [...kept, ...placeholders(missing), ...blocks.filter(block => block.type !== "tool_result")] };
+  if (!movedOrDropped && calls.size === 0) return message;
+  addPlaceholders(kept, calls, missing);
+  for (const block of blocks) if (block.type !== "tool_result") kept.push(block);
+  return { ...message, content: kept };
 }
 
 /**
  * History with every tool call answered by the message after it and every
  * tool result answering a call just before it, as the OpenAI and
  * chat-completions APIs require. Histories from agent CLIs (another model's
- * turn, an interrupted round) need not pair up: an unanswered call gets a
- * placeholder result, a result without its call is dropped (unless
+ * turn, an interrupted round) need not pair up: late answers move back
+ * alongside their peers, an unanswered call gets a placeholder result,
+ * and a result without its call is dropped (unless
  * `keepStrayResults`: an OpenAI compaction item can hold the call). Returns
  * `messages` itself when nothing changes.
  */
@@ -238,12 +260,13 @@ export function pairToolCalls(messages: ApiMessage[], keepStrayResults = false):
   // Copy only up to the first repair. Inserting each placeholder in the
   // middle of a full copy repeatedly moves all the messages after it.
   let out: ApiMessage[] | undefined;
+  let missing: MissingResults | undefined;
   const open: string[] = [];
   for (let i = 0; i < messages.length; i++) {
     let message = messages[i];
     if (message.role === "assistant") {
       if (open.length > 0) {
-        (out ??= messages.slice(0, i)).push({ role: "user", content: placeholders(open) });
+        (out ??= messages.slice(0, i)).push({ role: "user", content: addPlaceholders([], open, missing ??= new Map()) });
         open.length = 0;
       }
       if (typeof message.content !== "string") {
@@ -251,13 +274,13 @@ export function pairToolCalls(messages: ApiMessage[], keepStrayResults = false):
       }
     } else {
       if (!answeredInOrder(message.content, open)) {
-        message = repairResults(message, open, keepStrayResults);
+        message = repairResults(message, open, keepStrayResults, missing ??= new Map());
         if (message !== messages[i]) out ??= messages.slice(0, i);
       }
       open.length = 0;
     }
     out?.push(message);
   }
-  if (open.length > 0) (out ??= messages.slice()).push({ role: "user", content: placeholders(open) });
+  if (open.length > 0) (out ??= messages.slice()).push({ role: "user", content: addPlaceholders([], open) });
   return out ?? messages;
 }
