@@ -196,6 +196,7 @@ let deferredSleepReadyListener: DeferredSleepReady | null = null;
 let deferredSleepCancelledListener: ConversationChanged | null = null;
 let timer: ReturnType<typeof setTimeout> | null = null;
 let started = false;
+let bootWait: { through: number; controller: AbortController } | null = null;
 let waitSubscriptionsEnabled = false;
 let processingDue = false;
 let unregisterConversationRemoval: (() => void) | null = null;
@@ -422,12 +423,17 @@ function deferredSleepReadyAt(sleep: DeferredChronoSleep): number {
   return Math.max(sleep.dueAt, sleep.retryAt ?? 0);
 }
 
+function waitingForBoot(occurrence: PendingOccurrence): boolean {
+  return !!bootWait && occurrence.dueAt <= bootWait.through
+    && occurrence.target.kind === "command" && !occurrence.commandResult;
+}
+
 function armTimer(): void {
   clearTimer();
   if (!started) return;
   let earliest = Number.POSITIVE_INFINITY;
   for (const occurrence of pending.values()) {
-    if (!processing.has(occurrence.id)) earliest = Math.min(earliest, occurrence.retryAt ?? 0);
+    if (!processing.has(occurrence.id) && !waitingForBoot(occurrence)) earliest = Math.min(earliest, occurrence.retryAt ?? 0);
   }
   for (const schedule of schedules.values()) earliest = Math.min(earliest, schedule.nextAt);
   for (const sleep of deferredSleeps.values()) {
@@ -1751,6 +1757,7 @@ async function processPendingAndDue(now = Date.now()): Promise<void> {
     await chronoSaved();
     if (!started) return;
     for (const occurrence of pending.values()) {
+      if (waitingForBoot(occurrence)) continue;
       if ((occurrence.retryAt ?? 0) <= now) runDetached(`occurrence ${occurrence.id}`, executeOccurrence(occurrence));
     }
     for (const sleep of deferredSleeps.values()) {
@@ -1782,10 +1789,28 @@ export function resumeDeferredChronoWaits(): void {
   for (const sleep of deferredSleeps.values()) watchDeferredWait(sleep);
 }
 
-export async function startChronoService(options: { deferWaitSubscriptions?: boolean } = {}): Promise<number> {
+export async function startChronoService(options: {
+  deferWaitSubscriptions?: boolean;
+  waitForBootNetwork?: (signal: AbortSignal) => Promise<void>;
+} = {}): Promise<number> {
   if (started) return schedules.size;
   load();
   started = true;
+  const through = Date.now();
+  if (options.waitForBootNetwork && (
+    [...pending.values()].some(o => o.target.kind === "command" && !o.commandResult && o.dueAt <= through)
+    || [...schedules.values()].some(s => s.target.kind === "command" && s.nextAt <= through)
+  )) {
+    // Keep the occurrence in the normal cancellable outbox. Neither a
+    // command's running time nor its deadline starts until actual launch.
+    const controller = new AbortController();
+    bootWait = { through, controller };
+    runDetached("waiting for boot", options.waitForBootNetwork(controller.signal).finally(() => {
+      if (bootWait?.controller !== controller) return;
+      bootWait = null;
+      armTimer();
+    }));
+  }
   waitSubscriptionsEnabled = !options.deferWaitSubscriptions;
   unregisterConversationRemoving ??= onConversationRemoving(quiesceChronoCommandsForConversation);
   unregisterConversationRemoval ??= onConversationRemoved(cancelChronoSchedulesForConversation);
@@ -1836,6 +1861,8 @@ export async function startChronoService(options: { deferWaitSubscriptions?: boo
 export function stopChronoService(): void {
   clearTimer();
   started = false;
+  bootWait?.controller.abort();
+  bootWait = null;
   waitSubscriptionsEnabled = false;
   for (const id of deferredWaitControllers.keys()) stopDeferredWait(id);
   for (const controller of activeCommandControllers.values()) controller.abort("daemon shutdown");

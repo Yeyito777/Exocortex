@@ -104,3 +104,13 @@ conversation. The expansion lasts only for the TUI session.
 
 Implementation: `publishSchedule` in `daemon/src/chrono-service.ts` and
 `tui/src/activitypanel.ts`.
+
+## Catching up during Linux boot
+
+The primary daemon can start before the network interfaces appear, even
+after systemd reports `network-online.target`. While the system is still
+starting, shell wakes already overdue stay pending until the daemon's
+connectivity monitor sees the network or system startup ends, whichever
+comes first. The wait leaves them cancellable. It does not consume command
+runtime, delay message wakes or replay a command that returned a result.
+Ordinary daemon restarts on a running system have no network prerequisite.

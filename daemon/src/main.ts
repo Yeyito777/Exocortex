@@ -42,6 +42,7 @@ import { getRunningConversationIds, prepareRestartForReplay, prepareStopWithoutR
 import { clearRestartRecoveryForStop, deliverPendingSubagentNotifications, prepareCatchableShutdownForReplay, prepareCatchableShutdownWithoutReplay, journalLiveTurns, recoverActiveGoals, recoverInterruptedStreams } from "./restart-recovery";
 import { scheduleActiveGoalTimeLimits } from "./goal-time-limit";
 import { finishRequestedRestartBoot, prepareRequestedRestartBoot, runRequestedRestart } from "./requested-restart";
+import { waitForBootNetwork } from "./boot-network";
 import { startChronoService, stopChronoService, listChronoSchedules, resumeDeferredChronoWaits } from "./chrono-service";
 import { startWatchdog, stopWatchdog } from "./watchdog";
 import { keepFilesInMemory } from "@exocortex/shared/kept-files";
@@ -59,7 +60,7 @@ import { clearLiveTurns, clearStopRequest, hasFreshStopRequest, takeLiveTurnsLef
 import { setRestartRecoverableJobsListener } from "./streaming";
 import { getToolDisplayInfo } from "./tools/registry";
 import { getProviders, refreshProviders, watchProviderConnectivity } from "./providers/registry";
-import { socketPath, pidPath, runtimeDir, worktreeName, isWindows, externalToolsDir, repoRoot } from "@exocortex/shared/paths";
+import { socketPath, pidPath, runtimeDir, worktreeName, isWindows, isPrimaryInstance, externalToolsDir, repoRoot } from "@exocortex/shared/paths";
 import { warmToolManifestCache } from "./helper-tool-manifest";
 import { join } from "path";
 import { getActiveBackgroundTaskCount, stopAllBackgroundTasks, waitForBackgroundTasksToStop } from "./conversation-activity";
@@ -389,7 +390,10 @@ async function startDaemon(): Promise<void> {
   }
   const pendingExternalSoftWakeCount = startExternalNotificationSoftWakeService();
   profileMark("external_notification_soft_wakes_started", { pendingCount: pendingExternalSoftWakeCount });
-  const chronoScheduleCount = await startChronoService({ deferWaitSubscriptions: true });
+  const chronoScheduleCount = await startChronoService({
+    deferWaitSubscriptions: true,
+    waitForBootNetwork: process.platform === "linux" && isPrimaryInstance() ? waitForBootNetwork : undefined,
+  });
   profileMark("chrono_started", { scheduleCount: chronoScheduleCount });
   mark("start: chrono ready");
   recoverPendingTitles(server);

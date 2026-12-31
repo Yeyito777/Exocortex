@@ -1207,6 +1207,49 @@ describe("Chrono scheduler", () => {
     expect(JSON.stringify(result.content)).toContain("user stopped the goal");
   });
 
+  test("offline boot keeps overdue commands cancellable and durable without blocking a message wake", async () => {
+    const owner = makeConversation("boot-network");
+    const now = Date.now() - 4 * 60 * 60_000;
+    const createOverdue = (command: string) => createChronoSchedule({
+      ownerConversationId: owner, afterSeconds: 1, command, hardWake: { when: "failure" },
+    }, now).schedule!;
+    const kept = createOverdue("catch-up");
+    const cancelled = createOverdue("cancel-me");
+    createChronoSchedule({ ownerConversationId: owner, afterSeconds: 1, message: "wake immediately" }, now);
+    await chronoSaved();
+    const run = spyOn(bash, "executeBashBackgroundable").mockResolvedValue({ output: "", isError: false });
+    const first = Promise.withResolvers<void>(), second = Promise.withResolvers<void>();
+    try {
+      await startChronoService({ waitForBootNetwork: () => first.promise });
+      await waitUntil(() => getQueuedMessages(owner).length === 1);
+      expect(getQueuedMessages(owner)[0].text).toContain("wake immediately");
+      expect(run).not.toHaveBeenCalled();
+      expect(cancelChronoSchedule(cancelled.id, owner).cancelled).toBeDefined();
+      stopChronoService();
+      await chronoSaved();
+      const saved = JSON.parse(readFileSync(chronoInternalsForTest.statePath(), "utf8"));
+      expect(saved.pending).toMatchObject([{ scheduleId: kept.id }]);
+
+      await startChronoService({ waitForBootNetwork: () => second.promise });
+      first.resolve(); // the previous boot cannot release this one
+      await chronoSaved();
+      createChronoSchedule({ ownerConversationId: owner, afterSeconds: 0.01, command: "new-local-task" });
+      await waitUntil(() => run.mock.calls.length > 0);
+      expect(run.mock.calls[0][0].command).toContain("new-local-task");
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(listChronoSchedules(owner).find(s => s.id === kept.id)?.status).toBe("pending");
+      second.resolve();
+      await waitUntil(() => listChronoSchedules(owner).length === 0);
+      expect(run).toHaveBeenCalledTimes(2);
+      expect(run.mock.calls[1][0].command).toContain(kept.id);
+      expect(getQueuedMessages(owner)).toHaveLength(1);
+    } finally {
+      first.resolve();
+      second.resolve();
+      run.mockRestore();
+    }
+  });
+
   test("a failing command soft-wake escalates to a model hard-wake", async () => {
     const owner = makeConversation("softwake");
     await startChronoService();
