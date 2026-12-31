@@ -561,6 +561,7 @@ async function consumeUsageResetForSession(
   session: VerifiedOpenAISession,
   redeemRequestId: string,
 ): Promise<{ outcome: UsageResetOutcome; windowsReset: number; remainingResets?: number }> {
+  const generation = usageGeneration;
   const response = await fetchOpenAIJson<OpenAIConsumeResetPayload>(OPENAI_USAGE_RESET_CONSUME_URL, session, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -568,13 +569,16 @@ async function consumeUsageResetForSession(
   });
   const outcome = parseConsumeOutcome(response.code);
   const windowsReset = parseAvailableCount(response.windows_reset) ?? 0;
+  // Keep the receipt across logout or a route change, but never restart
+  // the old session's reads or attribute a new session's balance to it.
+  if (generation !== usageGeneration) return { outcome, windowsReset };
   const accountKey = accountKeyForSession(session);
-
   try {
     await refreshRemoteUsageForSession(session, { force: true });
   } catch {
-    applyConsumeFallback(accountKey, outcome, windowsReset);
+    if (generation === usageGeneration) applyConsumeFallback(accountKey, outcome, windowsReset);
   }
+  if (generation !== usageGeneration) return { outcome, windowsReset };
 
   const remainingResets = usageForAccount(accountKey)?.resetCredits?.availableCount;
   return {

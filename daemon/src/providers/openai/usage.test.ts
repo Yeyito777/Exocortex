@@ -294,6 +294,42 @@ describe("OpenAI usage header parsing", () => {
     }
   });
 
+  test("a reset receipt after a usage clear survives without restarting reads on the old route", async () => {
+    const receipt = Promise.withResolvers<Response>();
+    const methods: string[] = [];
+    setOpenAIUsageFetchForTest(async (_, init) => {
+      methods.push(init?.method ?? "GET");
+      if (init?.method === "POST") return receipt.promise;
+      return Response.json({ available_count: 1 });
+    });
+
+    const session = { accessToken: "", accountId: null, accountKey: null };
+    const reset = consumeUsageResetForSessionForTest(session, "test-redeem");
+    clearUsage();
+    receipt.resolve(Response.json({ code: "reset", windows_reset: 2 }));
+    const result = await reset;
+    expect(methods).toEqual(["POST"]);
+    expect(result).toEqual({ outcome: "reset", windowsReset: 2 });
+    expect(getLastUsage()).toBeNull();
+  });
+
+  test("a failed post-reset refresh cannot apply fallback credits after a usage clear", async () => {
+    const failed = Promise.withResolvers<Response>();
+    setOpenAIUsageFetchForTest(async (_, init) => {
+      if (init?.method === "POST") return Response.json({ code: "no_credit", windows_reset: 0 });
+      return failed.promise;
+    });
+
+    const session = { accessToken: "", accountId: null, accountKey: null };
+    const reset = consumeUsageResetForSessionForTest(session, "test-redeem");
+    await new Promise<void>(resolve => setImmediate(resolve));
+    clearUsage();
+    failed.reject(new Error("disconnected"));
+    const result = await reset;
+    expect(getLastUsage()).toBeNull();
+    expect(result).toEqual({ outcome: "no_credit", windowsReset: 0 });
+  });
+
   test("uses the Codex WHAM reset endpoints and redeem request contract", async () => {
     resetUsageStorage();
     const requests: Array<{ url: string; init?: RequestInit }> = [];
