@@ -1362,3 +1362,49 @@ describe("voice input controller", () => {
     }
   });
 });
+
+test.each(["still recording", "failed", "deleted", "too short", "empty"] as const)(
+  "two clips before a slash macro preserve its word boundary when the second is %s", async outcome => {
+    const state = createInitialState();
+    state.panelFocus = "chat";
+    state.chatFocus = "prompt";
+    state.vim.mode = "normal";
+    state.inputBuffer = "/go";
+    state.cursorPos = 0;
+    let clock = 0;
+    const requests: Array<{ succeed: (text: string) => void; fail: (message: string) => void }> = [];
+    const controller = createVoiceInputController(state, {
+      transcribeAudio(_audio, _mime, succeed, fail) {
+        requests.push({ succeed, fail: fail! });
+      },
+    }, () => {}, {
+      startRecorder: () => ({
+        stop: async () => ({ bytes: Buffer.from([1]), mimeType: "audio/wav" }),
+        abort() {},
+      }),
+      now: () => clock,
+    });
+    try {
+      const press = () => controller.handleKey({ type: "char", char: " ", event: "press" });
+      const release = () => controller.handleKey({ type: "char", char: " ", event: "release" });
+      press();
+      clock += 600;
+      release();
+      await Promise.resolve();
+      press();
+      const recording = outcome === "still recording" || outcome === "too short";
+      if (recording) requests[0]!.succeed("context");
+      clock += outcome === "too short" ? 50 : 600;
+      release();
+      await Promise.resolve();
+      if (!recording) requests[0]!.succeed("context");
+      if (outcome === "deleted") expect(controller.handleKey({ type: "backspace" })).toBe(true);
+      if (outcome === "failed") requests[1]!.fail("transcription failed");
+      if (outcome === "empty") requests[1]!.succeed("");
+      if (outcome === "still recording") requests[1]!.succeed("details");
+      expect(state.voicePromptJobs).toHaveLength(0);
+      expect(state.inputBuffer).toBe(outcome === "still recording" ? "context details /go" : "context /go");
+      expect(expandMacros(state.inputBuffer)).toContain("Go ahead and implement that");
+    } finally { controller.cleanup(); }
+  },
+);

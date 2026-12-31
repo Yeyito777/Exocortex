@@ -327,15 +327,13 @@ export function createVoiceInputController(
     return sortVoicePromptJobs(state.voicePromptJobs);
   }
 
-  function shiftPromptJobsAfter(insertionPos: number, delta: number): void {
-    if (delta === 0) return;
-    for (const job of state.voicePromptJobs) {
-      if (job.insertionPos >= insertionPos) job.insertionPos += delta;
+  function shiftPromptJobsAfter(insertionPos: number, delta: number, sharedSuffix: number): void {
+    for (const job of promptSpacingJobs()) {
+      if (job.insertionPos < insertionPos) continue;
+      job.insertionPos += job.insertionPos === insertionPos ? delta - sharedSuffix : delta;
+      if (job === state.voicePrompt) session.insertionPos = job.insertionPos;
     }
-    if (state.voicePrompt && state.voicePrompt.insertionPos >= insertionPos) {
-      state.voicePrompt.insertionPos += delta;
-      session.insertionPos = state.voicePrompt.insertionPos;
-    }
+    if (sharedSuffix) refreshVoiceSpacingAt(insertionPos + delta - sharedSuffix);
   }
 
   function flushCompletedPromptJobs(): void {
@@ -362,16 +360,16 @@ export function createVoiceInputController(
       const prevBuffer = state.inputBuffer;
       const prevCursor = state.cursorPos;
       pushUndo(state.undo, prevBuffer, prevCursor);
-      const hasLaterJobAtSameInsertion = state.voicePromptJobs.some(other =>
-        other.id !== job.id
-        && other.insertionPos === job.insertionPos
-        && (other.id ?? 0) > (job.id ?? 0)
-      );
-      const suffixText = hasLaterJobAtSameInsertion ? "" : job.suffixText ?? "";
+      // Commit the boundary before the typed suffix with the first clip.
+      // Later clips (including one still recording) insert before that
+      // space. Deleting or losing the last clip then keeps the words apart.
+      const suffixText = job.suffixText ?? "";
+      const sharedSuffix = suffixText && promptSpacingJobs().some(other => other.insertionPos === job.insertionPos)
+        ? suffixText.length : 0;
       const next = insertVoiceTranscriptPreservingCursor(prevBuffer, prevCursor, job.insertionPos, normalized, job.prefixText ?? "", suffixText);
       state.inputBuffer = next.buffer;
-      state.cursorPos = next.cursorPos;
-      shiftPromptJobsAfter(job.insertionPos, next.buffer.length - prevBuffer.length);
+      state.cursorPos = next.cursorPos - (prevCursor === job.insertionPos ? sharedSuffix : 0);
+      shiftPromptJobsAfter(job.insertionPos, next.buffer.length - prevBuffer.length, sharedSuffix);
       state.autocomplete = null;
       flushed = true;
     }
