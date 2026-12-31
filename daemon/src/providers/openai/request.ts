@@ -190,6 +190,7 @@ export function buildOpenAIInput(history: ApiMessage[]): OpenAIInputItem[] {
 
       // Repair of an interrupted tool call can prepend a placeholder to
       // the next user prompt. Send all its text and images after the results.
+      let toolImages: OpenAIInputItem[] | undefined;
       const parts: Array<{ type: "input_text"; text: string } | { type: "input_image"; image_url: string }> = [];
       for (const block of message.content) {
         if (block.type === "text") {
@@ -210,7 +211,7 @@ export function buildOpenAIInput(history: ApiMessage[]): OpenAIInputItem[] {
         const images = extractToolResultImages(block.content, imageLimiter.validImage)
           .filter(() => shouldSendNextValidImage(imageLimiter));
         if (images.length > 0) {
-          input.push({
+          (toolImages ??= []).push({
             type: "message",
             role: "user",
             content: [
@@ -223,6 +224,8 @@ export function buildOpenAIInput(history: ApiMessage[]): OpenAIInputItem[] {
           });
         }
       }
+      // Keep parallel outputs together before any image messages.
+      if (toolImages) input.push(...toolImages);
       if (parts.length > 0) {
         input.push({ type: "message", role: "user", content: parts });
       }

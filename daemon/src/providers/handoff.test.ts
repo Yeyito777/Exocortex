@@ -6,6 +6,7 @@ import { createClaudeStreamState, pushClaudeMessage } from "./anthropic/stream";
 import { buildClaudeUserContent, planClaudePrompt } from "./anthropic/prompt";
 import { buildGeminiPromptContent } from "./gemini/prompt";
 import { buildOpenAIInput, type OpenAIInputItem } from "./openai/request";
+import { buildOpenCodeMessages } from "./opencode/request";
 import { buildOpenAICompatibleMessages } from "./openai-compatible/request";
 import { MAX_HANDOFF_IMAGES, MISSING_TOOL_RESULT, assistantProvider, hasOtherProviderTurns, pairToolCalls, renderHandoffParts } from "./handoff";
 
@@ -207,6 +208,59 @@ describe("tool calls paired for strict APIs", () => {
     ];
     expect(pairToolCalls(history)).toBe(history);
     expect(pairToolCalls(history, true)).toBe(history);
+  });
+
+  const upload = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+  const parallel: ApiMessage[] = [
+    { role: "assistant", content: ["a", "b"].map(id => ({ type: "tool_use", id, name: "Read", input: {} })) },
+    { role: "user", content: [
+      { type: "tool_result", tool_use_id: "a", content: [image, { type: "text", text: "photo" }] },
+      { type: "text", text: "compare" }, { ...image, source: { ...image.source, data: upload } },
+      { type: "tool_result", tool_use_id: "b", content: "note",
+        attachments: [{ id: "display-only", mediaType: "image/png", width: 1, height: 1, sizeBytes: 1 }] },
+    ] },
+    { role: "assistant", content: [{ type: "tool_use", id: "c", name: "Read", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "c", content: "done" }] },
+  ];
+
+  test("OpenCode gets every parallel response before tool images and the mixed prompt", () => {
+    const messages = buildOpenCodeMessages(parallel);
+    expect(JSON.stringify(messages)).not.toContain("display-only");
+    expect(messages.slice(1)).toMatchObject([
+      { role: "tool", tool_call_id: "a", content: "photo" },
+      { role: "tool", tool_call_id: "b", content: "note" },
+      { role: "user", content: [
+        { type: "text", text: "Image output for tool call a." },
+        { type: "image_url", image_url: { url: `data:image/png;base64,${PNG}` } },
+      ] },
+      { role: "user", content: [
+        { type: "text", text: "compare" },
+        { type: "image_url", image_url: { url: `data:image/png;base64,${upload}` } },
+      ] },
+      { role: "assistant" },
+      { role: "tool", tool_call_id: "c", content: "done" },
+    ]);
+    const textOnly = buildOpenAICompatibleMessages(parallel, undefined, { providerLabel: "Text", supportsImages: false, mapEffort: () => ({}) });
+    expect(JSON.stringify(textOnly)).not.toMatch(/base64|display-only|Image output/);
+  });
+
+  test("Responses gets every parallel output before the corresponding images", () => {
+    const input = buildOpenAIInput(parallel);
+    expect(JSON.stringify(input)).not.toContain("display-only");
+    expect(input.slice(2)).toMatchObject([
+      { type: "function_call_output", call_id: "a", output: "photo" },
+      { type: "function_call_output", call_id: "b", output: "note" },
+      { type: "message", role: "user", content: [
+        { type: "input_text", text: "Image output for tool call a." },
+        { type: "input_image", image_url: `data:image/png;base64,${PNG}` },
+      ] },
+      { type: "message", role: "user", content: [
+        { type: "input_text", text: "compare" },
+        { type: "input_image", image_url: `data:image/png;base64,${upload}` },
+      ] },
+      { type: "function_call", call_id: "c" },
+      { type: "function_call_output", call_id: "c", output: "done" },
+    ]);
   });
 
   test("interleaved Claude calls keep their late answers and images exactly once", () => {

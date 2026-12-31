@@ -165,7 +165,9 @@ export function buildOpenAICompatibleMessages(
         continue;
       }
 
-      // Emit all tool responses (and their images) before any user parts.
+      // Strict chat APIs require consecutive tool rows for parallel calls.
+      // Tool images are user messages, so hold them until the group closes.
+      let toolImages: OpenAICompatibleMessage[] | undefined;
       for (const result of message.content) {
         if (result.type !== "tool_result") continue;
         out.push({
@@ -176,7 +178,7 @@ export function buildOpenAICompatibleMessages(
         if (profile.supportsImages) {
           const images = extractToolResultImages(result.content);
           if (images.length > 0) {
-            out.push({
+            (toolImages ??= []).push({
               role: "user",
               content: [
                 { type: "text", text: `Image output for tool call ${result.tool_use_id}.` },
@@ -189,6 +191,7 @@ export function buildOpenAICompatibleMessages(
           }
         }
       }
+      if (toolImages) for (const item of toolImages) out.push(item);
       const parts = userPartsFromBlocks(message.content, profile);
       appendUserParts(out, parts, profile);
       continue;
