@@ -1,4 +1,4 @@
-import type { FastMode } from "./messages";
+import type { FastMode, VoiceClip } from "./messages";
 import type { MessageQuote } from "./messages";
 import type { ConversationDefaults } from "./config";
 import type { ActiveTaskInfo } from "./messages";
@@ -166,6 +166,7 @@ export interface NewConversationCommand {
    * message context needed to resolve it.
    */
   initialMessage?: {
+    voiceClips?: VoiceClip[];
     text: string;
     startedAt: number;
     images?: ImageAttachment[];
@@ -222,6 +223,7 @@ export interface SendMessageCommand {
   sender?: string;
   legacy?: boolean;
   type: "send_message";
+  voiceClips?: VoiceClip[];
   reqId?: string;
   convId: string;
   text: string;
@@ -1199,6 +1201,7 @@ export interface QueueMessageCommand {
   sender?: string;
   legacy?: boolean;
   type: "queue_message";
+  voiceClips?: VoiceClip[];
   reqId?: string;
   /** Stable optimistic id. The daemon generates one when omitted by non-UI callers. */
   queueId?: string;
@@ -1429,6 +1432,7 @@ export interface RetiredToolSelectionCommand {
 
 export interface TranscribeAudioCommand {
   type: "transcribe_audio";
+  voiceId?: string;
   reqId?: string;
   /** Base64-encoded audio payload (typically WAV) captured by the TUI. */
   audioBase64: string;
@@ -1916,6 +1920,7 @@ export type Command =
   | RetiredToolSelectionCommand
   | ListTasksCommand
   | StopTaskCommand
+  | { type: "get_voice_transcript"; id: string }
   | TranscribeAudioCommand
   | GenerateImageCommand
   | LoginCommand
@@ -1946,6 +1951,7 @@ export interface PongEvent {
   type: "pong";
   /** Supports distinguishing direct sends from clients with equal clocks. */
   directSendIds?: true;
+  nativeAudio?: true;
   /** Identifies IDs minted during this daemon process, independent of client clocks. */
   deliveryEpoch?: string;
   /** Successful undo_delete and redo_delete requests receive an ack after their sidebar patch. */
@@ -3541,6 +3547,7 @@ export type Event =
   | SystemPromptEvent
   | TasksListEvent
   | TaskStoppedEvent
+  | { type: "voice_transcript"; id: string; text: string }
   | TranscriptionResultEvent
   | ImageGenerationResultEvent
   | ExternalToolDaemonResultEvent

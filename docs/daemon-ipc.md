@@ -97,6 +97,21 @@ daemon's own OpenAI login and answer `transcription_result` /
 provider credential is ever handed to a tool process, its argv, environment or
 command text.
 
+A bootstrap `pong` with `nativeAudio: true` enables the TUI's opt-in
+`/audio` mode on GPT-6.3 Astra. A `send_message`, `queue_message` or
+`new_conversation.initialMessage` can carry `voiceClips` containing a UUID,
+base64 WAV and optional completed transcript per `[voice:UUID]` in the text.
+Only submitted clips are saved under the daemon data directory in `voice/`.
+Include this directory with backups. The daemon keeps recordings and transcripts
+there independently of chat deletion. The UUID keeps typed text and multiple
+clips in order without copying the audio into history or changing replay hashes.
+
+A matching `voiceId` on `transcribe_audio` shares the draft's in-flight
+transcription with the sent message. Otherwise submission starts transcription.
+The sender gets `voice_transcript` with `id` and `text`. Other clients and
+cached pages can request it with `get_voice_transcript` and the same `id`.
+This display update never starts a turn.
+
 For an idle conversation ending in repeated errors, `trim_conversation` with
 `mode: "duplicate-errors"` and a positive `count` removes up to that many
 earlier copies of the final system error. It stops at a different system

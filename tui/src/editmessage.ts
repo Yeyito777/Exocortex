@@ -14,7 +14,7 @@ import { isClientOnlyHistoryRow, isOfflineSend, reviewedPrompt } from "./sendech
 import { samePendingVoiceEcho } from "./pendingvoice";
 import { waitingQuote } from "./chatreply";
 import type { KeyEvent } from "./input";
-import { isQueuedObligation, type UserMessage } from "./messages";
+import { voiceText, voiceIds, isQueuedObligation, type UserMessage } from "./messages";
 import { queueContentHash } from "@exocortex/shared/history-delta";
 import type { Event, UnwindConversationCommand } from "./protocol";
 import type { RenderState, EditMessageItem, QueuedMessage } from "./state";
@@ -23,6 +23,7 @@ import {
   clearPendingAI,
   clearStreamingTailMessages,
   focusPrompt,
+  pushSystemMessage,
 } from "./state";
 import { computeEditMessageOverlayLayout, type EditMessageOverlayLayout } from "./editmessage-layout";
 import { isNewConversationQueuedMessage, queuedMessagesInDisplayOrder } from "./queue";
@@ -67,7 +68,7 @@ export function openEditMessageModal(state: RenderState): void {
       items.push({
         userMessageIndex: waiting ? EDIT_INDEX_QUEUED : absoluteUserIdx,
         ...(waiting ? { waitingForSignIn: true as const } : {}),
-        text: itemMessage.text,
+        text: voiceText(itemMessage.text, state.voiceTranscript),
         isQueued: false,
         images: itemMessage.images,
         message: itemMessage,
@@ -111,7 +112,7 @@ export function openEditMessageModal(state: RenderState): void {
   for (const qm of queued) {
     items.push({
       userMessageIndex: EDIT_INDEX_QUEUED,
-      text: qm.text,
+      text: voiceText(qm.text, state.voiceTranscript),
       isQueued: true,
       images: qm.images,
       queuedMessage: qm,
@@ -243,7 +244,8 @@ type ReviewedQueue = NonNullable<UnwindConversationCommand["expectedQueue"]>;
 
 function sameQueueItem(item: EditMessageItem, current: QueuedMessage): boolean {
   const original = item.queuedMessage;
-  return !!original && original.timing === current.timing && item.text === current.text && original.replyTo === current.replyTo
+  const snapshot = original && voiceIds(original.text).length ? original.text : item.text;
+  return !!original && original.timing === current.timing && snapshot === current.text && original.replyTo === current.replyTo
     && (item.images?.length ?? 0) === (current.images?.length ?? 0)
     && !current.images?.some((image, i) => !image.base64 || image.base64 !== item.images?.[i]?.base64
       || image.mediaType !== item.images?.[i]?.mediaType);
@@ -284,6 +286,17 @@ export function confirmEditMessage(state: RenderState): EditConfirmResult {
 
   if (!item || (!item.isQueued && item.userMessageIndex >= 0 && item.message?.contextCheckpoint?.editable === false)) {
     return { action: "cancel" };
+  }
+
+  const source = item.queuedMessage ?? item.message;
+  const ids = source && voiceIds(source.text);
+  if (source && ids?.length) {
+    // A pending placeholder is never an editable copy of what was said.
+    if (ids.some(id => !state.voiceTranscript?.(id))) {
+      pushSystemMessage(state, "Audio is still transcribing. The message was left untouched.");
+      return { action: "cancel" };
+    }
+    item.text = voiceText(source.text, state.voiceTranscript);
   }
 
   // Queue snapshots replace object identities even when only a different

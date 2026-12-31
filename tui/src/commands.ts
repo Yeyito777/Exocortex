@@ -1,5 +1,6 @@
 import type { RenderState } from "./state";
 import type { SubmittedPrompt } from "./slashsearch";
+import { AUDIO_COMMAND } from "./commands/audio";
 import { ACCOUNT_COMMAND } from "./commands/account";
 import { ACCOUNTS_COMMAND } from "./commands/accounts";
 import { BTW_COMMAND } from "./btw/command";
@@ -74,6 +75,7 @@ function allCommands(): SlashCommand[] {
     QUIT_COMMAND,
     EXIT_COMMAND,
     NEW_COMMAND,
+    AUDIO_COMMAND,
     ACCOUNT_COMMAND,
     ACCOUNTS_COMMAND,
     REPLAY_COMMAND,

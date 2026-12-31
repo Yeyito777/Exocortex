@@ -2,7 +2,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, jest, mock, spyOn, te
 import { EventEmitter } from "node:events";
 import type { Socket } from "node:net";
 import { defaultExocortexConfig, writeExocortexConfig } from "@exocortex/shared/config";
-import type { ApiMessage } from "../../messages";
+import { createMessageMetadata, voiceMarker, type ApiMessage } from "../../messages";
+import { saveVoiceClips, saveVoiceTranscript } from "../../voice-clips";
 import {
   buildOpenAIInputForTest,
   buildRequestBodyForTest,
@@ -1680,6 +1681,55 @@ describe("OpenAI replay input", () => {
 
     expect(new Headers(calls[0].headers).get("Cookie")).toBeNull();
     expect(new Headers(calls[1].headers).get("Cookie")).toBe("__cf_bm=abc123");
+  });
+
+  test("native voice recordings survive full replay and late transcription preserves the incremental prefix", async () => {
+    const id = crypto.randomUUID();
+    const marker = voiceMarker(id);
+    const base64 = Buffer.from("RIFF0000WAVEtest").toString("base64");
+    saveVoiceClips(marker, [{ id, base64 }]);
+    const model = "gpt-6.3-astra";
+    const metadata = createMessageMetadata(0, model);
+    const messages: ApiMessage[] = [
+      { role: "user", content: marker, metadata: { ...metadata, system: true } },
+      { role: "user", content: marker, metadata: { ...metadata, automation: { kind: "chrono_wake" } } },
+      { role: "assistant", content: marker },
+      { role: "user", content: [{ type: "text", text: "before " + marker + " after" }] },
+    ];
+    const calls = mockOpenAIWebSocket([{ events: ["a", "b"].flatMap(id => [
+      { type: "response.created", response: { id } },
+      { type: "response.completed", response: {
+        id, output: [{ type: "message", id: "msg_" + id, content: [{ type: "output_text", text: "OK" }] }],
+      } },
+    ]) }]);
+    const turnSession = createOpenAITurnSession();
+    const send = () => streamMessageWithSession({ accessToken: "test-token", accountId: null }, messages, model,
+      { onText: () => {}, onThinking: () => {} }, { turnSession, promptCacheKey: "voice" });
+    try {
+      const first = await send();
+      const full = JSON.parse(calls[0].sent[0]);
+      expect(full.input.slice(-4).map((item: { content: unknown }) => item.content)).toEqual([
+        [{ type: "input_text", text: marker }],
+        [{ type: "input_text", text: marker }],
+        [{ type: "output_text", text: marker }],
+        [
+          { type: "input_text", text: expect.stringMatching(/^before .*\.wav/) },
+          { type: "input_audio", audio_url: "data:audio/wav;base64," + base64 },
+          { type: "input_text", text: " after" },
+        ],
+      ]);
+      saveVoiceTranscript(id, "spoken words");
+      messages.push({ role: "assistant", content: "OK", providerData: first.assistantProviderData }, { role: "user", content: "again" });
+      await send();
+      expect(JSON.parse(calls[0].sent[1])).toMatchObject({
+        previous_response_id: "a", input: [{ role: "user", content: [{ type: "input_text", text: "again" }] }],
+      });
+      const replay = JSON.stringify(buildRequestBodyForTest(messages, "gpt-6.2-astra", 1234, {}));
+      expect(replay).toContain("before spoken words");
+      expect(replay).not.toContain("input_audio");
+    } finally {
+      turnSession.close();
+    }
   });
 
   test("reuses a turn websocket and sends incremental tool-result follow-ups", async () => {

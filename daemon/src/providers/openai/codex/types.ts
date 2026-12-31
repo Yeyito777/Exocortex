@@ -14,5 +14,7 @@ export interface CodexAssistantProviderData {
     shape?: string;
     /** The host tools and account alone (codexToolShape). Absent on marks from before Dec 25 2026. */
     toolShape?: string;
+    /** A thread containing audio must be replayed as text for models that cannot hear it. */
+    hasNativeAudio?: boolean;
   };
 }

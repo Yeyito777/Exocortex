@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { voiceIds, voiceMarker, type VoiceClip } from "@exocortex/shared/messages";
 import { createInitialState } from "./state";
 import { createVoiceInputController } from "./voiceinput";
 import type { UserMessage } from "./messages";
@@ -1408,3 +1409,229 @@ test.each(["still recording", "failed", "deleted", "too short", "empty"] as cons
     } finally { controller.cleanup(); }
   },
 );
+
+describe("native voice input", () => {
+  function setup(nativeAudioEnabled: (buffer: string) => boolean = () => true) {
+    const state = createInitialState();
+    state.panelFocus = "chat";
+    state.chatFocus = "prompt";
+    state.vim.mode = "normal";
+    let clock = 0;
+    const requests: Array<{ id?: string; succeed: (text: string) => void; fail: (message: string) => void }> = [];
+    const sent: Array<{ text: string; clips?: VoiceClip[] }> = [];
+    const failures: string[] = [];
+    const captures: PromiseWithResolvers<{ bytes: Buffer; mimeType: string }>[] = [];
+    const controller = createVoiceInputController(state, {
+      transcribeAudio(_audio, _mime, succeed, fail, id) {
+        requests.push({ id, succeed, fail: fail! });
+      },
+    }, () => {}, {
+      now: () => clock,
+      nativeAudioEnabled,
+      startRecorder() {
+        const capture = Promise.withResolvers<{ bytes: Buffer; mimeType: string }>();
+        captures.push(capture);
+        return { stop: () => capture.promise, abort() {} };
+      },
+      submitPendingTranscription(text) {
+        state.inputBuffer = "";
+        state.cursorPos = 0;
+        return {
+          message: { role: "user", text, metadata: null }, startedAt: clock, convId: state.convId,
+          provider: state.provider, model: state.model, effort: state.effort, fastMode: state.fastMode,
+          folderId: null, wasStreaming: false,
+        };
+      },
+      completePendingTranscription(submission, text) { sent.push({ text, clips: submission.voiceClips }); },
+      failPendingTranscription(_submission, message) { failures.push(message); },
+    });
+    function record(submit = false) {
+      expect(controller.handleKey({ type: "char", char: " ", event: "press" })).toBe(true);
+      clock += 600;
+      expect(controller.handleKey(submit ? { type: "enter" } : { type: "char", char: " ", event: "release" })).toBe(true);
+      const index = captures.length - 1;
+      return async (error?: string) => {
+        if (error) captures[index]!.reject(new Error(error));
+        else captures[index]!.resolve({ bytes: Buffer.from([index + 1]), mimeType: "audio/wav" });
+        await Promise.resolve();
+      };
+    }
+    function edit(text: string, cursor = text.length) {
+      const previous = state.inputBuffer;
+      state.inputBuffer = text;
+      state.cursorPos = cursor;
+      controller.syncPromptEdit(previous);
+    }
+    return { state, controller, requests, sent, failures, record, edit };
+  }
+
+  test("Enter while recording sends once on capture, and late ASR cannot touch the next draft", async () => {
+    const { state, controller, requests, sent, failures, record, edit } = setup();
+    try {
+      edit("hello!");
+      const finish = record(true);
+      expect(sent).toHaveLength(0);
+      await finish();
+      expect(requests).toHaveLength(0);
+      const id = sent[0]!.clips![0]!.id;
+      expect(voiceIds(sent[0]!.text)).toEqual([id]);
+      expect(sent).toEqual([{ text: `hello! ${voiceMarker(id)}`, clips: [{ id, base64: "AQ==" }] }]);
+      expect(state.voiceMessage).toBeNull();
+      edit("next");
+      await record()();
+      expect(controller.handleKey({ type: "enter" })).toBe(true);
+      expect(sent[1]?.text).toBe(`next ${voiceMarker(requests[0]!.id!)}`);
+      edit("another draft");
+      requests[0]!.succeed("old");
+      requests[0]!.fail("old error");
+      expect(sent).toHaveLength(2);
+      expect(state.inputBuffer).toBe("another draft");
+      expect(failures).toEqual([]);
+    } finally { controller.cleanup(); }
+  });
+
+  test("Enter during ASR preserves slot order when the earlier capture is still closing", async () => {
+    const { controller, requests, sent, record, edit } = setup();
+    try {
+      edit("leftright", 4);
+      const first = record();
+      await record()();
+      requests[0]!.succeed("second");
+      expect(controller.handleKey({ type: "enter" })).toBe(true);
+      expect(sent).toHaveLength(0);
+      await first();
+      const secondId = requests[0]!.id!, firstId = sent[0]!.clips![0]!.id;
+      expect(sent).toEqual([{
+        text: `left ${voiceMarker(firstId)} ${voiceMarker(secondId)} right`,
+        clips: [{ id: firstId, base64: "AQ==" }, { id: secondId, base64: "Ag==", transcript: "second" }],
+      }]);
+    } finally { controller.cleanup(); }
+  });
+
+  test("normal Enter preserves unedited dictation and surrounding typed changes", async () => {
+    const { state, controller, requests, sent, record, edit } = setup();
+    try {
+      await record()();
+      requests[0]!.succeed("  one  ");
+      edit("before one");
+      edit("before one after");
+      expect(state.voicePromptJobs).toHaveLength(0);
+      expect(controller.handleKey({ type: "enter" })).toBe(true);
+      const id = requests[0]!.id!;
+      expect(sent).toEqual([{
+        text: `before ${voiceMarker(id)} after`, clips: [{ id, base64: "AQ==", transcript: "one" }],
+      }]);
+    } finally { controller.cleanup(); }
+  });
+
+  test("editing one transcript sends the correction as text alongside completed and pending clips", async () => {
+    const { controller, requests, sent, record, edit } = setup();
+    try {
+      await record()();
+      requests[0]!.succeed("one");
+      await record()();
+      requests[1]!.succeed("two");
+      edit("corrected two");
+      await record()();
+      expect(controller.handleKey({ type: "enter" })).toBe(true);
+      const two = requests[1]!.id!, three = requests[2]!.id!;
+      expect(sent).toEqual([{
+        text: `corrected ${voiceMarker(two)} ${voiceMarker(three)}`,
+        clips: [{ id: two, base64: "Ag==", transcript: "two" }, { id: three, base64: "Aw==" }],
+      }]);
+    } finally { controller.cleanup(); }
+  });
+
+  test("edited dictation falls through to text submission", async () => {
+    const { controller, requests, sent, record, edit } = setup();
+    try {
+      await record()();
+      requests[0]!.succeed("do it");
+      edit("do not do it");
+      expect(controller.handleKey({ type: "enter" })).toBe(false);
+      expect(sent).toHaveLength(0);
+    } finally { controller.cleanup(); }
+  });
+
+  test("model eligibility is checked again on submit using the updated buffer", async () => {
+    const { controller, requests, sent, record, edit } = setup(buffer => !buffer.includes("/model other"));
+    try {
+      await record()();
+      edit("/model other");
+      expect(controller.handleKey({ type: "enter" })).toBe(true);
+      expect(sent).toHaveLength(0);
+      requests[0]!.succeed("spoken");
+      expect(sent).toEqual([{ text: "spoken /model other", clips: undefined }]);
+      await record(true)();
+      expect(sent[1]?.clips?.[0]?.base64).toBe("Ag==");
+    } finally { controller.cleanup(); }
+  });
+
+  test("an off-mode capture can be submitted natively after a model change", async () => {
+    let enabled = false;
+    const { controller, requests, sent, record } = setup(() => enabled);
+    try {
+      await record()();
+      expect(requests[0]!.id).toBeUndefined();
+      requests[0]!.succeed("draft");
+      enabled = true;
+      expect(controller.submitActiveTranscription({ queueTiming: "message-end" })).toBe(true);
+      const clip = sent[0]!.clips![0]!;
+      expect(clip).toMatchObject({ base64: "AQ==", transcript: "draft" });
+      expect(voiceIds(sent[0]!.text)).toEqual([clip.id]);
+    } finally { controller.cleanup(); }
+  });
+
+  test("inserting a clip inside earlier dictation keeps the split words as text", async () => {
+    const { state, controller, requests, sent, record } = setup();
+    try {
+      await record()();
+      requests[0]!.succeed("red blue");
+      state.cursorPos = 3;
+      await record(true)();
+      const id = sent[0]!.clips![0]!.id;
+      expect(sent).toEqual([{ text: `red ${voiceMarker(id)} blue`, clips: [{ id, base64: "Ag==" }] }]);
+    } finally { controller.cleanup(); }
+  });
+
+  test("a transcription error while awaiting another WAV still delivers both clips", async () => {
+    const { controller, requests, sent, failures, record } = setup();
+    try {
+      await record()();
+      const next = record(true);
+      requests[0]!.fail("unavailable");
+      await next();
+      expect(sent[0]?.clips?.map(clip => clip.base64)).toEqual(["AQ==", "Ag=="]);
+      expect(failures).toEqual([]);
+    } finally { controller.cleanup(); }
+  });
+
+  test.each(["empty", "error"])("keeps native audio after %s ASR and blocks text-only sends", async outcome => {
+    let enabled = true;
+    const { state, controller, requests, sent, record } = setup(() => enabled);
+    try {
+      await record()();
+      if (outcome === "empty") requests[0]!.succeed(" ");
+      else requests[0]!.fail("unavailable");
+      expect(state.inputBuffer).toBe("[voice]");
+      enabled = false;
+      expect(controller.handleKey({ type: "enter" })).toBe(true);
+      expect(sent).toHaveLength(0);
+      expect(state.messages.at(-1)).toMatchObject({ role: "system", text: expect.stringContaining("replace [voice]") });
+      enabled = true;
+      expect(controller.handleKey({ type: "enter" })).toBe(true);
+      const id = requests[0]!.id!;
+      expect(sent).toEqual([{ text: voiceMarker(id), clips: [{ id, base64: "AQ==" }] }]);
+    } finally { controller.cleanup(); }
+  });
+
+  test("failed capture cannot send a partial native message", async () => {
+    const { controller, sent, failures, record, edit } = setup();
+    try {
+      edit("typed");
+      await record(true)("microphone lost");
+      expect(sent).toHaveLength(0);
+      expect(failures).toEqual(["Voice capture failed: microphone lost"]);
+    } finally { controller.cleanup(); }
+  });
+});

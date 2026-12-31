@@ -10,6 +10,7 @@
  * Codex passes Exocortex's safety hook (hook.ts).
  */
 
+import { supportsNativeAudio } from "@exocortex/shared/messages";
 import { estimateContextTokens } from "../../../context-compaction";
 import { getMaxContext } from "../../registry";
 import { log } from "../../../log";
@@ -159,6 +160,7 @@ interface ThreadChoice {
   fingerprint: string;
   shape: string;
   toolShape: string;
+  hasNativeAudio?: boolean;
   /** Instructions the thread has not been told yet. */
   newInstructions?: string;
   threadId: string;
@@ -211,12 +213,15 @@ async function openThread(server: CodexAppServer, messages: ApiMessage[], model:
   const plan = planCodexThread(messages, cwd, system, tools, scope);
   const { shape, toolShape } = plan;
   const instructions = developerInstructions(system, tools);
-  const changed = plan.newInstructions ? { newInstructions: instructions } : {};
-  if (plan.resume) {
+  // A resumed or forked thread would still send its old audio to a text-only model.
+  const hasNativeAudio = (plan.resume ?? plan.fork?.source)?.hasNativeAudio;
+  const compatible = !hasNativeAudio || supportsNativeAudio("openai", model);
+  const continued = { hasNativeAudio, ...(plan.newInstructions ? { newInstructions: instructions } : {}) };
+  if (compatible && plan.resume) {
     const { threadId } = plan.resume;
     // A thread that was told the current instructions is marked with them.
     const fingerprint = plan.newInstructions ? plan.fingerprint : plan.resume.fingerprint;
-    if (server.loadedThreads.has(threadId) && !plan.newInstructions) return { threadId, resumeMark: plan.resume.mark, fingerprint, shape, toolShape, pending: plan.pending, mode: "continued" };
+    if (server.loadedThreads.has(threadId) && !plan.newInstructions) return { threadId, resumeMark: plan.resume.mark, fingerprint, shape, toolShape, hasNativeAudio, pending: plan.pending, mode: "continued" };
     try {
       let current = threadId;
       if (server.loadedThreads.has(threadId)) {
@@ -233,7 +238,7 @@ async function openThread(server: CodexAppServer, messages: ApiMessage[], model:
       }
       registerLoadedThread(server, current);
       return {
-        threadId: current, fingerprint, shape, toolShape, ...changed, pending: plan.pending,
+        threadId: current, fingerprint, shape, toolShape, ...continued, pending: plan.pending,
         ...(current === threadId ? { mode: "continued", resumeMark: plan.resume.mark } : { mode: "forked" }),
       };
     } catch (error) {
@@ -241,7 +246,7 @@ async function openThread(server: CodexAppServer, messages: ApiMessage[], model:
       log("warn", `codex: resuming thread ${threadId} failed (${error instanceof Error ? error.message : error}); starting a new one`);
     }
   }
-  if (plan.fork) {
+  if (compatible && plan.fork) {
     const { source } = plan.fork;
     try {
       const lastTurnId = await forkTurnId(server, plan.fork, signal);
@@ -265,7 +270,7 @@ async function openThread(server: CodexAppServer, messages: ApiMessage[], model:
         throw error;
       }
       registerLoadedThread(server, threadId);
-      return { threadId, fingerprint: plan.newInstructions ? plan.fingerprint : source.fingerprint, shape, toolShape, ...changed, pending: plan.pending, mode: "forked" };
+      return { threadId, fingerprint: plan.newInstructions ? plan.fingerprint : source.fingerprint, shape, toolShape, ...continued, pending: plan.pending, mode: "forked" };
     } catch (error) {
       if (signal?.aborted) throw createAbortError();
       log("warn", `codex: forking thread ${source.threadId} failed (${error instanceof Error ? error.message : error}); starting a new one`);
@@ -293,9 +298,8 @@ async function openThread(server: CodexAppServer, messages: ApiMessage[], model:
   return { threadId, fingerprint: plan.fingerprint, shape, toolShape, pending: messages, mode: "new thread" };
 }
 
-async function injectHistory(server: CodexAppServer, choice: ThreadChoice, history: ApiMessage[], signal?: AbortSignal): Promise<void> {
+async function injectHistory(server: CodexAppServer, choice: ThreadChoice, items: ReturnType<typeof codexHistoryItems>, signal?: AbortSignal): Promise<void> {
   const { threadId, resumeMark } = choice;
-  const items = codexHistoryItems(history);
   if (!choice.newInstructions && items.length === 0) return;
   if (signal?.aborted) throw createAbortError();
   // Once submitted, the write can land even after Stop. A retry must
@@ -315,7 +319,7 @@ async function injectHistory(server: CodexAppServer, choice: ThreadChoice, histo
     if (signal?.aborted || !items.some(item => item.type === "compaction")) throw error;
     // A checkpoint Codex would not take: the history after it still goes in.
     log("warn", `codex: injecting history with its compaction checkpoint failed (${error instanceof Error ? error.message : error}); injecting it without`);
-    await inject(codexHistoryItems(history, { keepCompaction: false }));
+    await inject(items.filter(item => item.type !== "compaction"));
   }
 }
 
@@ -356,9 +360,11 @@ async function runTurn(
   if (signal?.aborted) throw createAbortError();
   const { threadId, fingerprint, shape, toolShape } = choice;
   clearTimeout(idleTimers.get(threadId));
-  const { history, input } = splitCodexPending(choice.pending);
+  const nativeAudio = supportsNativeAudio("openai", model);
+  const { history, input } = splitCodexPending(choice.pending, nativeAudio);
+  const items = codexHistoryItems(history, nativeAudio);
   try {
-    await injectHistory(server, choice, history, signal);
+    await injectHistory(server, choice, items, signal);
     if (signal?.aborted) throw createAbortError();
   } catch (error) {
     if (!server.closed) scheduleUnload(server, threadId);
@@ -369,6 +375,8 @@ async function runTurn(
   const state = createCodexStreamState(callbacks, {
     cwd, threadId, fingerprint, shape, toolShape, model, accountKey: auth.accountKey, billingTier: tier.billing, conversationId: convId,
   });
+  state.hasNativeAudio = choice.hasNativeAudio || input.some(part => part.type === "audio")
+    || items.some(item => item.type === "message" && item.role === "user" && item.content.some(part => part.type === "input_audio"));
   log("info", `codex: turn for ${convId} (model=${model}, effort=${options.effort ?? "default"}, cwd=${cwd}, thread=${threadId}, ${choice.mode}${choice.newInstructions ? " with new instructions" : ""}, pending=${choice.pending.length}, history items=${history.length})`);
 
   let turnId: string | null = null;
@@ -378,7 +386,7 @@ async function runTurn(
   completed.catch(() => {});
 
   // Queued input steered into the turn, by its queue id, until Codex takes it in.
-  const steered = new Map<string, QueuedInput>();
+  const steered = new Map<string, { queued: QueuedInput; parts: CodexUserInput[] }>();
   // Acknowledgement can precede durable dequeue. Queue observers fire for
   // other conversations too, so reserve each id for this entire turn.
   const submitted = new Set<string>();
@@ -478,16 +486,22 @@ async function runTurn(
   /** A userMessage item that is a steered queued message: commit it where it joined. */
   const takeSteered = (item: Json): boolean => {
     const clientId = typeof item.clientId === "string" ? item.clientId : null;
-    let input = clientId ? steered.get(clientId) : undefined;
-    if (!input && !clientId) {
+    let receipt = clientId ? steered.get(clientId) : undefined;
+    if (!clientId) {
+      // Codex echoes the expanded parts, not the stored voice marker.
       const content = Array.isArray(item.content) ? item.content as Json[] : [];
       const text = content.filter(part => part.type === "text").map(part => String(part.text ?? "")).join("\n");
-      const images = content.filter(part => part.type === "image").map(part => part.url);
-      input = [...steered.values()].find(candidate => candidate.text === text
-        && (candidate.images?.length ?? 0) === images.length
-        && (candidate.images ?? []).every((image, i) => images[i] === `data:${image.mediaType};base64,${image.base64}`));
+      const media = content.filter(part => part.type === "image" || part.type === "audio");
+      receipt = [...steered.values()].find(({ parts }) => {
+        const sentMedia = parts.filter(part => part.type !== "text");
+        return sentMedia.length === media.length
+          && sentMedia.every((part, i) => part.type === media[i].type && part.url === media[i].url)
+          && parts.filter(part => part.type === "text").map(part => part.text).join("\n") === text;
+      });
     }
-    if (!input) return false;
+    if (!receipt) return false;
+    const input = receipt.queued;
+    if (receipt.parts.some(part => part.type === "audio")) state.hasNativeAudio = true;
     steered.delete(input.id);
     noteQueuedInputTaken(state);
     // A yielded host call no longer marks a tool boundary for later input.
@@ -532,10 +546,10 @@ async function runTurn(
     for (const queued of source.pending()) {
       if (submitted.has(queued.id)) continue;
       if (queued.timing !== "steer" && !inTool) continue;
-      const steerInput: CodexUserInput[] = queuedCodexInput(queued.text, queued.images ?? []);
+      const steerInput = queuedCodexInput(queued, nativeAudio);
       if (steerInput.length === 0) continue;
       submitted.add(queued.id);
-      steered.set(queued.id, queued);
+      steered.set(queued.id, { queued, parts: steerInput });
       server.request("turn/steer", { threadId, expectedTurnId: turnId, clientUserMessageId: queued.id, input: steerInput }).catch((error) => {
         // The turn is ending: the message stays queued for the next turn.
         steered.delete(queued.id);

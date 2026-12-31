@@ -1,4 +1,5 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
+import { voiceHistoryEntry } from "./voice-clips";
 import { ChatReadAhead } from "./chat-read-ahead";
 import { applyGoalStatus, normalizeConversationGoal } from "@exocortex/shared/goals";
 import { createHash, randomUUID } from "node:crypto";
@@ -4242,7 +4243,7 @@ export class SqliteConversationStore implements ConversationRepository {
       this.ahead?.entryForward(id, expected, page.totalEntries);
       for (const row of this.iterateRows<ProjectionRow, [string]>(`${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.pinned=0 ORDER BY d.entry_index`, id)) {
         if (row.entry_index !== expected++) throw new ConversationIntegrityError("Requested display chunk is non-contiguous");
-        yield this.withPageImages(id, this.readDisplay(id, row).entry, row, page.totalEntries);
+        yield voiceHistoryEntry(this.withPageImages(id, this.readDisplay(id, row).entry, row, page.totalEntries));
         this.ahead?.entryForward(id, expected, page.totalEntries);
       }
       if (expected !== page.totalEntries) throw new ConversationIntegrityError("Requested display chunk is non-contiguous");

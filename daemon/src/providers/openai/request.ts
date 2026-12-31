@@ -1,4 +1,6 @@
 import type { ApiMessage, ApiContentBlock, ModelId, EffortLevel } from "../../messages";
+import { isAutomatedUserPrompt, supportsNativeAudio, type MessageMetadata } from "@exocortex/shared/messages";
+import { voiceParts } from "../../voice-clips";
 import type { StreamOptions } from "../types";
 import { buildPromptCacheBodyFields } from "./cache";
 import {
@@ -18,8 +20,13 @@ import { pairToolCalls } from "../handoff";
 import { openAIToolCallItem } from "./tool-wire";
 import { DAYBREAK_MODEL_ID, DAYBREAK_RETIRED_MODEL, isDaybreakModelId, isDaybreakSolModel, openAIWireModel } from "@exocortex/shared/daybreak";
 
+type UserInputPart =
+  | { type: "input_text"; text: string }
+  | { type: "input_image"; image_url: string }
+  | { type: "input_audio"; audio_url: string };
+
 export type OpenAIInputItem =
-  | { type: "message"; role: "user"; content: Array<{ type: "input_text"; text: string } | { type: "input_image"; image_url: string }> }
+  | { type: "message"; role: "user"; content: UserInputPart[] }
   | { type: "message"; role: "assistant"; content: Array<{ type: "output_text"; text: string }>; id?: string }
   | { type: "message"; role: "developer"; content: Array<{ type: "input_text"; text: string }> }
   | { type: "additional_tools"; role: "developer"; tools: OpenAIResponsesLiteTool[] }
@@ -165,7 +172,21 @@ function extractToolResultImages(content: string | unknown[], validImage: ImageV
     .filter((image) => validImage(image.mediaType, image.base64));
 }
 
-export function buildOpenAIInput(history: ApiMessage[]): OpenAIInputItem[] {
+type PromptMetadata = Pick<MessageMetadata, "system" | "automation"> | null | undefined;
+
+/** Codex and Responses both carry system notices and automated prompts as user messages. */
+export function userPromptParts(text: string, metadata: PromptMetadata, nativeAudio: boolean): ReturnType<typeof voiceParts> {
+  if (metadata?.system || isAutomatedUserPrompt(text, metadata)) return [{ type: "text", text }];
+  return voiceParts(text, nativeAudio);
+}
+
+function responsesTextParts(text: string, metadata: PromptMetadata, nativeAudio: boolean): UserInputPart[] {
+  return userPromptParts(text, metadata, nativeAudio).map(part => part.type === "audio"
+    ? { type: "input_audio", audio_url: part.url }
+    : { type: "input_text", text: part.text });
+}
+
+export function buildOpenAIInput(history: ApiMessage[], nativeAudio = false): OpenAIInputItem[] {
   // Another model's history can leave a call unanswered (../handoff.ts).
   const messages = pairToolCalls(history, history.some(message => (message.providerData?.openai?.compactionItems?.length ?? 0) > 0));
   const input: OpenAIInputItem[] = [];
@@ -181,7 +202,7 @@ export function buildOpenAIInput(history: ApiMessage[]): OpenAIInputItem[] {
         input.push({
           type: "message",
           role: "user",
-          content: [{ type: "input_text", text: message.content }],
+          content: responsesTextParts(message.content, message.metadata, nativeAudio),
         });
         continue;
       }
@@ -189,10 +210,10 @@ export function buildOpenAIInput(history: ApiMessage[]): OpenAIInputItem[] {
       // Repair of an interrupted tool call can prepend a placeholder to
       // the next user prompt. Send all its text and images after the results.
       let toolImages: OpenAIInputItem[] | undefined;
-      const parts: Array<{ type: "input_text"; text: string } | { type: "input_image"; image_url: string }> = [];
+      const parts: UserInputPart[] = [];
       for (const block of message.content) {
         if (block.type === "text") {
-          parts.push({ type: "input_text", text: block.text });
+          parts.push(...responsesTextParts(block.text, message.metadata, nativeAudio));
         } else if (block.type === "image") {
           parts.push(buildImageInputPart(block.source.media_type, block.source.data, imageLimiter, i));
         }
@@ -393,7 +414,7 @@ export function buildRequestBody(
   options: StreamOptions,
 ): Record<string, unknown> {
   ({ model, options } = resolveOpenAIRequestSelection(model, options));
-  const input = buildOpenAIInput(messages);
+  const input = buildOpenAIInput(messages, supportsNativeAudio("openai", model));
   if (usesOpenAIResponsesLite(model)) {
     prependResponsesLiteContext(input, requestInstructions(model, options), options.tools);
   }

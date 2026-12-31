@@ -1221,7 +1221,7 @@ async function orchestrateAdmittedAssistantTurn(
         const text = ownerChatPrompt(convId, liveConv, entry.text, entry.automation, entry.id, {
           id: entry.replyTo, messages: () => transcriptSoFar(), older: olderTargets.get(entry.replyTo ?? ""),
         }).text;
-        pending.push({ id: entry.id, timing: inputTiming(entry), text, ...(entry.images ? { images: entry.images } : {}) });
+        pending.push({ id: entry.id, timing: inputTiming(entry), text, ...(entry.automation ? { automation: entry.automation } : {}), ...(entry.images ? { images: entry.images } : {}) });
       }
       return pending;
     },

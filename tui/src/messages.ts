@@ -12,8 +12,13 @@ export * from "@exocortex/shared/model-display";
 
 // ── TUI helpers ─────────────────────────────────────────────────────
 
-import { createMessageMetadata, trackToolCalls, type ToolCallState, type Message, type AIMessage, type Block, type ModelId, type ConversationSummary } from "@exocortex/shared/messages";
+import { VOICE_MARKER, createMessageMetadata, trackToolCalls, type ToolCallState, type Message, type AIMessage, type Block, type ModelId, type ConversationSummary } from "@exocortex/shared/messages";
 import { sanitizeUntrustedLabel } from "./terminaltext";
+
+/** Live and cached echoes retain stable recording IDs for delivery receipts. */
+export function voiceText(text: string, transcript?: (id: string) => string | undefined, pending = "Transcribing…"): string {
+  return text.includes("[voice:") ? text.replace(VOICE_MARKER, (_, id) => transcript?.(id) ?? pending) : text;
+}
 
 /** A notice can split a call and its result across assistant fragments. */
 export function historyToolCalls(messages: readonly Message[], start: number): ToolCallState {

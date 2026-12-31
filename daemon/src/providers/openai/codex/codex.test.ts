@@ -3,7 +3,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultExocortexConfig, writeExocortexConfig, type SafetyConfig } from "@exocortex/shared/config";
-import { runsOwnAgentLoop } from "@exocortex/shared/messages";
+import { saveVoiceClips } from "../../../voice-clips";
+import { runsOwnAgentLoop, voiceMarker } from "@exocortex/shared/messages";
 import { estimateApiKeyRequestCostUsd, resetApiKeyUsageForTest, apiKeyUsage } from "../api-key-usage";
 import { setOpenAIUsageFetchForTest } from "../usage";
 import { getToolDefs } from "../../../tools/registry";
@@ -1088,6 +1089,55 @@ describe("Codex turns on the app-server", () => {
       { tools: toolDefs, workingDirectory: cwd }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null },
     )).rejects.toBeInstanceOf(ContextWindowProviderError);
     expect(requests().filter(r => r.method.startsWith("thread/")).map(r => r.method)).toEqual(["thread/resume"]);
+  });
+
+  test("voice recordings reach history, turn input and steering, then replay as text on a model switch", async () => {
+    const id = crypto.randomUUID();
+    const marker = voiceMarker(id);
+    const base64 = Buffer.from("RIFF0000WAVEtest").toString("base64");
+    const url = "data:audio/wav;base64," + base64;
+    saveVoiceClips(marker, [{ id, base64, transcript: "spoken words" }]);
+    const messages: ApiMessage[] = [
+      { role: "user", content: marker },
+      { role: "assistant", content: "noted" },
+      { role: "user", content: [{ type: "text", text: marker }] },
+    ];
+    const done: Notifications = [
+      ["item/completed", { item: { type: "agentMessage", id: "m", text: "Done." } }],
+      ["turn/completed", { turn: { id: "turn-1", status: "completed" } }],
+    ];
+    const sent = useScriptedServer(async listener => {
+      const notify = (method: string, params: Record<string, unknown>) => listener.onNotification(method, { threadId: "t1", turnId: "turn-1", ...params });
+      notify("turn/started", { turn: { id: "turn-1" } });
+      notify("item/started", { item: { type: "userMessage", id: "u1" } });
+      const content = sent.find(r => r.method === "turn/start")?.params.input;
+      notify("item/started", { item: { type: "userMessage", id: "u2", content } });
+      for (const [method, params] of done) notify(method, params);
+    }, done);
+    const queue: QueuedInput[] = [
+      { id: "q1", timing: "steer", text: marker },
+      { id: "q2", timing: "steer", text: marker, automation: { kind: "exo_send" } },
+    ];
+    const taken: QueuedInput[] = [];
+    const auth = { auth: { type: "apiKey" as const, apiKey: "sk-test" }, accountKey: null };
+    const result = await runCodexTurn("conv-voice", messages, "gpt-6.3-astra", turnCallbacks([], {
+      onQueuedInput: async inputs => { taken.push(...inputs); return []; },
+    }), { workingDirectory: cwd, queuedInput: { pending: () => queue, subscribe: () => () => {} } }, auth);
+    const input = sent.find(r => r.method === "turn/start")?.params.input;
+    expect(input).toEqual([{ type: "text", text: expect.stringContaining(id + ".wav"), text_elements: [] }, { type: "audio", url }]);
+    expect(sent.filter(r => r.method === "turn/steer").map(r => r.params.input)).toEqual([
+      input, [{ type: "text", text: marker, text_elements: [] }],
+    ]);
+    expect(taken).toEqual([queue[0]]);
+    expect(sent.find(r => r.method === "thread/inject_items")?.params.items).toMatchObject([
+      { role: "user", content: [{ type: "input_text" }, { type: "input_audio", audio_url: url }] }, { role: "assistant" },
+    ]);
+    const beforeSwitch = sent.length;
+    await runCodexTurn("conv-voice", [...messages, ...result.transcriptMessages!, { role: "user", content: marker }],
+      "gpt-6.2-astra", turnCallbacks([]), { workingDirectory: cwd }, auth);
+    expect(sent.slice(beforeSwitch).map(r => r.method)).toEqual(["thread/start", "thread/inject_items", "turn/start"]);
+    expect(JSON.stringify(sent.slice(beforeSwitch))).not.toContain(base64);
+    expect(sent.at(-1)?.params.input).toEqual([{ type: "text", text: "spoken words", text_elements: [] }]);
   });
 
   test("a new thread gets earlier history injected, and a failed resume falls back to a new thread", async () => {

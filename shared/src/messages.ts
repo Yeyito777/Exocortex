@@ -185,6 +185,28 @@ export const MAX_CONTEXT: Record<string, number> = {
 
 export type ImageMediaType = "image/png" | "image/jpeg" | "image/gif" | "image/webp";
 
+/** Only on the upload. The transcript and replay keep a small, stable reference. */
+export interface VoiceClip {
+  id: string;
+  base64: string;
+  transcript?: string;
+}
+
+export function supportsNativeAudio(provider: string, model: string): boolean {
+  return provider === "openai" && model === "gpt-6.3-astra";
+}
+
+export function voiceMarker(id: string): string {
+  return `[voice:${id}]`;
+}
+
+/** A random attachment id, never a client-supplied filename. */
+export const VOICE_MARKER = /\[voice:([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\]/g;
+
+export function voiceIds(text: string): string[] {
+  return text.includes("[voice:") ? Array.from(text.matchAll(VOICE_MARKER), match => match[1]) : [];
+}
+
 export interface ImageAttachment {
   mediaType: ImageMediaType;
   base64: string;       // base64-encoded image data
@@ -887,6 +909,8 @@ export interface GenerationThroughput {
 
 /** Metadata attached to a message, persisted by the daemon and rendered by clients. */
 export interface MessageMetadata {
+  /** This user message was submitted as native audio. */
+  audio?: true;
   /** Only in live assistant snapshots, for targeting Stop across daemon restarts. */
   streamTurnId?: string;
   /** When the client sent this message. Client-originated. */

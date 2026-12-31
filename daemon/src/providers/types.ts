@@ -169,6 +169,7 @@ export interface ProviderCompaction {
 
 /** Input offered to a provider during the active response. */
 export interface QueuedInput {
+  automation?: import("../messages").UserMessageAutomation;
   /** Only an explicit OpenAI steer may be submitted before a tool call. */
   timing?: "steer" | "next-turn";
   /** The queue entry it is. */

@@ -48,7 +48,9 @@ import { getExternalToolStyles, manageExternalToolDaemon } from "./external-tool
 import { EFFORT_LEVELS, SUBAGENTS_FOLDER_NAME, isProviderId, isQueuedObligation, type Block, type ConversationSummary, type SidebarItemRef, type StoredMessage, type UserMessageAutomation } from "./messages";
 import { describeSubagentPendingWork, subagentAwaitsWake } from "./subagent-pending-work";
 import { getDefaultProvider, getDefaultModel, getProvider, getProviders, isKnownModel, allowsCustomModels, refreshProviders, refreshProvidersAfterRouteChange, normalizeEffort, supportsEffort, getSupportedEfforts, supportsFastMode, supportsImageInputs } from "./providers/registry";
-import { createTranscriptionHandler } from "./transcription";
+import { transcribeRequest, voiceTranscript } from "./voice-transcription";
+import { saveVoiceClips, voiceHistory } from "./voice-clips";
+import { supportsNativeAudio, voiceIds, type VoiceClip } from "@exocortex/shared/messages";
 import { generateImage } from "./providers/openai/image-generation";
 import { startTitleGeneration, isPendingTitle, PENDING_TITLE } from "./titlegen";
 import * as convStore from "./conversations";
@@ -280,7 +282,25 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   const startup = new StartupGate();
   if (!options.holdQueueDeliveryUntilReady) startup.open();
   const stopAppApi = configureAppApi(server);
-  const transcribeRequest = createTranscriptionHandler();
+  const acceptVoice = (client: ConnectedClient, reqId: string | undefined, convId: string,
+    target: { provider: string; model: string } | null | undefined,
+    prompt: { text: string; voiceClips?: VoiceClip[] }): boolean => {
+    if (!prompt.voiceClips && !voiceIds(prompt.text).length) return true;
+    try {
+      // Text pasted from a log must never reattach an old recording.
+      if (!prompt.voiceClips) throw new Error("Missing voice attachment. Send the transcript as text.");
+      if (!target || !supportsNativeAudio(target.provider, target.model)) throw new Error("The destination model does not support native audio.");
+      saveVoiceClips(prompt.text, prompt.voiceClips);
+      for (const { id } of prompt.voiceClips) {
+        void voiceTranscript(id).then(text => server.sendTo(client, { type: "voice_transcript", id, text }))
+          .catch(() => log("warn", "Voice transcript unavailable"));
+      }
+      return true;
+    } catch (error) {
+      server.sendTo(client, { type: "error", reqId, convId, message: error instanceof Error ? error.message : String(error) });
+      return false;
+    }
+  };
   let videoPlayback: VideoPlayback | null = null;
   const videos = () => videoPlayback ??= new VideoPlayback({
     sendTo: (client, event) => server.sendTo(client, event),
@@ -1590,7 +1610,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           model: summary?.model ?? page.model,
           effort: summary?.effort ?? page.effort,
           fastMode: summary?.fastMode ?? page.fastMode,
-          entries: responseEntries,
+          entries: voiceHistory(responseEntries),
           historyStartIndex: page.startIndex,
           ...(page.startBlockIndex > 0 ? { historyStartBlockIndex: page.startBlockIndex } : {}),
           historyStartUserIndex: page.startUserIndex,
@@ -1658,7 +1678,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       model: compactData.model,
       effort: compactData.effort,
       fastMode: compactData.fastMode,
-      entries: responseEntries,
+      entries: voiceHistory(responseEntries),
       ...(page ? {
         historyStartIndex: page.startIndex,
         ...(page.startBlockIndex > 0 ? { historyStartBlockIndex: page.startBlockIndex } : {}),
@@ -1720,7 +1740,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           reqId,
           convId,
           requestSource,
-          entries: page.entries,
+          entries: voiceHistory(page.entries),
           historyStartIndex: page.startIndex,
           ...(page.startBlockIndex > 0 ? { historyStartBlockIndex: page.startBlockIndex } : {}),
           historyStartUserIndex: page.startUserIndex,
@@ -1759,7 +1779,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       reqId,
       convId,
       requestSource,
-      entries: page.entries,
+      entries: voiceHistory(page.entries),
       historyStartIndex: page.startIndex,
       ...(page.startBlockIndex > 0 ? { historyStartBlockIndex: page.startBlockIndex } : {}),
       historyStartUserIndex: page.startUserIndex,
@@ -2663,7 +2683,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           server.sendTo(client, { type: "pong", reqId: cmd.reqId, updateStatus: await getDaemonUpdateStatus() });
           break;
         }
-        server.sendTo(client, { type: "pong", reqId: cmd.reqId, directSendIds: true, deliveryEpoch, sidebarUndoAck: true });
+        server.sendTo(client, { type: "pong", reqId: cmd.reqId, nativeAudio: true, directSendIds: true, deliveryEpoch, sidebarUndoAck: true });
         // A client that opens its chat ahead of this shows it first, and has it before the megabytes below.
         await Promise.all(pagesUnderWay.get(client) ?? []);
         // Read before taking the sidebar snapshot so no changes can interleave
@@ -3006,6 +3026,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           }
         }
 
+        if (initialMessage && !acceptVoice(client, cmd.reqId, id, { provider, model }, initialMessage)) break;
         const stillCurrent = appSpec && appClientGuard(client);
         if (appSpec) {
           try { await registerAppCreate(id, appSpec); } catch (error) {
@@ -3763,6 +3784,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           if (awaited && !outcome?.suspended) dropTurnAwait(client, awaited.reqId, awaited.convId, awaited.turnId);
         };
         const target = convStore.getPolicyMetadata(cmd.convId);
+        if (!acceptVoice(client, cmd.reqId, cmd.convId, target, cmd)) {
+          dropAwait();
+          break;
+        }
         if (target && (cmd.delegation || target.subagentPolicy)) {
           try { assertDelegationModel(target.provider, target.model, cmd.legacy); }
           catch (error) {
@@ -4518,6 +4543,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           break;
         }
 
+        if (!acceptVoice(client, cmd.reqId, cmd.convId, queuedDraftSettings ?? delegationTarget, cmd)) {
+          server.sendTo(client, { type: "queue_updated", messages: queuedMessagesFor(client), ...(queueId ? { settledQueueIds: [queueId] } : {}) });
+          break;
+        }
         if (cmd.source === "global-idle") {
           await convStore.pushGlobalIdleQueuedMessage(cmd.convId, cmd.text, cmd.images, {
             id: queueId,
@@ -5418,12 +5447,17 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         break;
       }
 
+      case "get_voice_transcript": {
+        void voiceTranscript(cmd.id).then(text => server.sendTo(client, { type: "voice_transcript", id: cmd.id, text }))
+          .catch(() => server.sendTo(client, { type: "voice_transcript", id: cmd.id, text: "[Recording unavailable]" }));
+        break;
+      }
       case "transcribe_audio": {
         const audioBytes = Buffer.from(cmd.audioBase64, "base64");
         log("info", `handler: transcribe_audio (${audioBytes.length} bytes)`);
         server.sendTo(client, { type: "ack", reqId: cmd.reqId });
 
-        transcribeRequest(audioBytes, cmd)
+        transcribeRequest(audioBytes, cmd.voiceId ? { ...cmd, reqId: "voice:" + cmd.voiceId } : cmd)
           .then((text) => {
             server.sendTo(client, { type: "transcription_result", reqId: cmd.reqId, text });
           })

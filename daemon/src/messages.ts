@@ -13,7 +13,7 @@ export * from "@exocortex/shared/messages";
 
 // ── API-level types (for stored conversations / API replay) ─────────
 
-import { CONTEXT_COMPACTION_FINISHED_KIND, DEFAULT_EFFORT, LEGACY_CALL_STATUS_KIND, createMessageMetadata, type ProviderId, type ModelId, type EffortLevel, type MessageMetadata, type ConversationSummary, type FolderSummary, type ImageAttachment, type ImageRef, type ConversationGoal, type ToolCallPresentation, type UserMessageAutomation } from "@exocortex/shared/messages";
+import { voiceIds, CONTEXT_COMPACTION_FINISHED_KIND, DEFAULT_EFFORT, LEGACY_CALL_STATUS_KIND, createMessageMetadata, type ProviderId, type ModelId, type EffortLevel, type MessageMetadata, type ConversationSummary, type FolderSummary, type ImageAttachment, type ImageRef, type ConversationGoal, type ToolCallPresentation, type UserMessageAutomation } from "@exocortex/shared/messages";
 import type { AssistantProviderData } from "./providers/provider-data";
 import { createHash } from "crypto";
 import { updateCheckpointTailHash } from "./checkpoint-tail-integrity";
@@ -1077,6 +1077,7 @@ export function createStoredUserMessage(
   } = {},
 ): StoredMessage {
   const metadata = createMessageMetadata(startedAt, model, { endedAt: startedAt });
+  if (!options.automation && voiceIds(text).length) metadata.audio = true;
   if (options.messageId) metadata.messageId = options.messageId;
   if (options.replyTo) metadata.replyTo = { ...options.replyTo };
   if (options.subagentNotificationId) metadata.subagentNotificationId = options.subagentNotificationId;

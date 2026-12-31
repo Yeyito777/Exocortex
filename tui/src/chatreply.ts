@@ -8,7 +8,7 @@
 
 import { waitingEntryOf } from "./chatorder";
 import { activeHistorySurface } from "./historysurface";
-import { chatMessageId, isSentMessageEntry, type Message, type MessageQuote } from "./messages";
+import { voiceText, chatMessageId, isSentMessageEntry, type Message, type MessageQuote } from "./messages";
 import { focusPrompt, pushSystemMessage, type RenderState } from "./state";
 import { theme } from "./theme";
 import { termWidth, truncateToWidth } from "./textwidth";
@@ -35,7 +35,7 @@ function excerptOf(text: string): string {
  * message the daemon doesn't have yet (no chat id), or null for anything else.
  * One waiting in the queue is a message like any other.
  */
-export function chatMessageQuote(state: Pick<RenderState, "unconfirmedSends" | "queuedMessages">, owner: object | undefined): MessageQuote | "pending" | null {
+export function chatMessageQuote(state: Pick<RenderState, "unconfirmedSends" | "queuedMessages" | "voiceTranscript">, owner: object | undefined): MessageQuote | "pending" | null {
   if (!owner) return null;
   const waiting = waitingEntryOf(owner) ?? state.queuedMessages.find(entry => entry === owner);
   if (waiting) {
@@ -43,7 +43,7 @@ export function chatMessageQuote(state: Pick<RenderState, "unconfirmedSends" | "
     // Voice still being written out is not sent yet.
     if (!waiting.id) return "pending";
     // The daemon gives a queued message its chat id from its queue entry (ownerChatPrompt).
-    return { id: chatMessageId(waiting.id), author: "owner", excerpt: excerptOf(waiting.text) || (waiting.images?.length ? "(image)" : ""), at: waiting.createdAt ?? 0 };
+    return { id: chatMessageId(waiting.id), author: "owner", excerpt: excerptOf(voiceText(waiting.text, state.voiceTranscript, "[audio]")) || (waiting.images?.length ? "(image)" : ""), at: waiting.createdAt ?? 0 };
   }
   const msg = owner as Message;
   if (msg.role === "system" && isSentMessageEntry(msg)) {
@@ -54,7 +54,7 @@ export function chatMessageQuote(state: Pick<RenderState, "unconfirmedSends" | "
   if (msg.role !== "user" || msg.metadata?.automation) return null;
   const id = msg.metadata?.messageId;
   if (!id) return state.unconfirmedSends.some(send => send.message === msg) ? "pending" : null;
-  return { id, author: "owner", excerpt: excerptOf(msg.text) || (msg.images?.length ? "(image)" : ""), at: msg.metadata?.startedAt ?? 0 };
+  return { id, author: "owner", excerpt: excerptOf(voiceText(msg.text, state.voiceTranscript, "[audio]")) || (msg.images?.length ? "(image)" : ""), at: msg.metadata?.startedAt ?? 0 };
 }
 
 /** The quote of the chat message with id `id`, waiting in the queue or in the loaded history (a queued reply's), newest first. */

@@ -1,3 +1,4 @@
+import type { VoiceClip } from "@exocortex/shared/messages";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,6 +18,7 @@ export interface VoicePromptState extends VoiceSpinnerState {
   prefixText?: string;
   suffixText?: string;
   completedText?: string;
+  clip?: VoiceClip;
 }
 
 export interface VoiceChatMessageState extends VoiceSpinnerState {

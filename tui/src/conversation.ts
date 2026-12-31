@@ -25,6 +25,7 @@ import {
 } from "./inlineimages";
 import { chatViewActive, focusedConversation, isActiveConversationLoading, isStreaming, type RenderState } from "./state";
 import { conversationById } from "./sidebar/state";
+import { voiceText } from "./messages";
 import { formatChatTime, formatDividerDate, formatDuration, formatFinishTime, localDayKey, renderChatMetadata, renderMetadata } from "./metadata";
 import { activeDurableSleepAssistant, inlineSleepMetadataEndedAt } from "./durable-sleep-metadata";
 import { liveChronoCalls, liveChronoProgressTexts } from "./chronocalls";
@@ -1694,7 +1695,7 @@ export function buildMessageLines(
       // Only the owner's words get that background; a parent conversation's prompt and a
       // notification are automated, with why they are there below.
       const relay = ownerRelay(msg);
-      const text = relay ? relayBubbleText(relay.text) : (messagePlan?.kind === "from" || messagePlan?.kind === "notification") && messagePlan.text !== undefined ? messagePlan.text : msg.text;
+      const text = relay ? relayBubbleText(relay.text) : (messagePlan?.kind === "from" || messagePlan?.kind === "notification") && messagePlan.text !== undefined ? messagePlan.text : voiceText(msg.text, state.voiceTranscript);
       const from = messagePlan?.kind === "from" ? messagePlan.label
         : messagePlan?.kind === "notification" ? messagePlan.provenance ?? notificationProvenance(messagePlan.label, null) : null;
       // Untagged history's notifications have no automation metadata, but are not the owner's words either.
@@ -1725,6 +1726,7 @@ export function buildMessageLines(
       // Sent while the link was down (sendecho.ts): pending until it is back.
       else if (isOfflineSend(state, msg) || heldByLink(state, msg)) pushLine(edgeProvenanceLabel("sending…", availableWidth, bubbleSide), msg, "automation_label");
       else if (isPendingAuthEcho(state, msg)) pushLine(edgeProvenanceLabel("waiting for sign-in", availableWidth, bubbleSide), msg, "automation_label");
+      else if (msg.metadata?.audio || (!relay && !from && text !== msg.text)) pushLine(edgeProvenanceLabel("audio", availableWidth, bubbleSide), msg, "automation_label");
       pushImages(pastedImages(msg, msg.images, state.convId), "user_image");
       onHisSide(sideStart);
       // In a group the next bubble stacks right under this one.
@@ -2032,10 +2034,11 @@ export function buildMessageLines(
     // One the daemon delivers at once (its turn sleeps in Chrono) reads as sent:
     // a plain bubble without a timing label.
     const delivering = isDeliveringQueuedMessage(state, qm);
-    const timingLabel = [provenance, delivering ? null : queueTimingLabel(qm)].filter((label): label is string => Boolean(label)).join(" · ");
+    const shown = voiceText(qm.text, state.voiceTranscript);
+    const timingLabel = [provenance, shown !== qm.text ? "audio" : null, delivering ? null : queueTimingLabel(qm)].filter((label): label is string => Boolean(label)).join(" · ");
     if (!followsBubble()) pushLine("", qm, "queued_margin_top");
     // Render a dimmed user bubble
-    const queuedText = relayed === null ? qm.text : relayBubbleText(relayed);
+    const queuedText = relayed === null ? shown : relayBubbleText(relayed);
     const background = ownerWords(qm.text, qm.automation) ? theme.userBg : theme.automatedUserBg;
     const titles = titlesFor(qm, queuedText);
     const qr = renderUserMessageCached(qm, queuedText, availableWidth, qm.images, background, bubbleSide, titles);

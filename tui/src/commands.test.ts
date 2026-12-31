@@ -218,6 +218,20 @@ beforeEach(() => {
   writeExocortexConfig(defaultExocortexConfig());
 });
 
+test("/audio is opt-in, persists across sessions and rejects invalid settings", () => {
+  const state = createInitialState();
+  expect(state.nativeAudio).toBe(false);
+  expect(tryCommand("/audio on", state)).toEqual({ type: "handled" });
+  expect(createInitialState().nativeAudio).toBe(true);
+  tryCommand("/audio off extra", state);
+  expect(state.nativeAudio).toBe(true);
+  tryCommand("/audio", state);
+  expect(createInitialState().nativeAudio).toBe(false);
+  tryCommand("/audio on", state);
+  tryCommand("/audio off", state);
+  expect(state.nativeAudio).toBe(false);
+});
+
 describe("/diagnostics", () => {
   test("toggles locally, clears the prompt, and persists across TUI sessions", () => {
     const state = createInitialState();

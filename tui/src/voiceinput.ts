@@ -1,4 +1,4 @@
-import type { FastMode } from "@exocortex/shared/messages";
+import { voiceMarker, type FastMode, type VoiceClip } from "@exocortex/shared/messages";
 /**
  * Hold-to-talk prompt controller.
  *
@@ -16,9 +16,11 @@ import { log } from "./log";
 import {
   VoiceRecorder,
   VOICE_SPINNER_FRAMES,
+  includeVoicePromptSuffix,
   insertVoiceTranscriptPreservingCursor,
   renderSubmittedVoicePrompt,
   sortVoicePromptJobs,
+  voicePromptSubmittedText,
   type RecordedVoiceClip,
   type VoicePromptState,
 } from "./voice";
@@ -36,6 +38,7 @@ const VOICE_RECORDING_REPEAT_INITIAL_GRACE_MS = 1000;
 const VOICE_RECORDING_REPEAT_IDLE_TIMEOUT_MS = 250;
 const VOICE_SPINNER_INTERVAL_MS = 80;
 const VOICE_MIN_RECORDING_MS = 500;
+const UNTRANSCRIBED_VOICE = "[voice]";
 
 interface VoiceRecorderLike {
   stop(): Promise<RecordedVoiceClip>;
@@ -48,6 +51,7 @@ interface VoiceTranscribeClient {
     mimeType: string,
     onSuccess: (text: string) => void,
     onError?: (message: string) => void,
+    clipId?: string,
   ): void;
 }
 
@@ -56,6 +60,7 @@ export interface SubmittedVoiceTranscription {
   queuedMessage?: QueuedMessage;
   startedAt: number;
   images?: ImageAttachment[];
+  voiceClips?: VoiceClip[];
   convId: string | null;
   provider: ProviderId;
   model: ModelId;
@@ -72,7 +77,15 @@ export interface SubmitVoiceTranscriptionOptions {
   queueTiming?: QueueTiming;
 }
 
+interface DictationSpan {
+  start: number;
+  end: number;
+  clip: VoiceClip;
+}
+
 interface SubmittedVoiceSession {
+  nativeAudio: boolean;
+  spans: DictationSpan[];
   submission: SubmittedVoiceTranscription;
   failure?: string;
   buffer: string;
@@ -102,6 +115,7 @@ export interface VoiceInputController {
 }
 
 interface VoiceInputDeps {
+  nativeAudioEnabled?: (buffer: string) => boolean;
   startRecorder?: () => VoiceRecorderLike;
   now?: () => number;
   submitPendingTranscription?: (placeholderText: string, options?: SubmitVoiceTranscriptionOptions) => SubmittedVoiceTranscription | null;
@@ -135,6 +149,33 @@ export function createVoiceInputController(
     prefixText: "",
     suffixText: "",
   };
+
+  // Track the exact text inserted by ASR. An edit inside it retires that
+  // clip, while edits to the surrounding prompt just move its boundaries.
+  let spans: DictationSpan[] = [];
+  let spanBuffer = "";
+  let spanConvId = state.convId;
+
+  function currentSpans(buffer: string): DictationSpan[] {
+    if (spanBuffer !== buffer || spanConvId !== state.convId) {
+      spans = [];
+      spanBuffer = "";
+    }
+    return spans;
+  }
+
+  function moveSpans(before: string, start: number, end: number, after: string): void {
+    const delta = after.length - before.length;
+    spans = currentSpans(before).filter(span => {
+      if (span.end <= start) return true;
+      if (span.start < end) return false;
+      span.start += delta;
+      span.end += delta;
+      return true;
+    });
+    spanBuffer = after;
+    spanConvId = state.convId;
+  }
 
   function isVoicePromptContext(): boolean {
     return state.panelFocus === "chat"
@@ -241,9 +282,44 @@ export function createVoiceInputController(
     deps.invalidateHistory?.();
   }
 
+  function completeNativeSubmission(submitted: SubmittedVoiceSession): void {
+    const { submission, buffer, jobs } = submitted;
+    const ordered = sortVoicePromptJobs(jobs);
+    // A new recording inside an earlier transcript splits that text, so
+    // keep the split phrase as text just as if the user had typed there.
+    const parts = submitted.spans
+      .filter(span => !ordered.some(job => span.start < job.insertionPos && job.insertionPos < span.end))
+      .map(span => ({ ...span, text: voiceMarker(span.clip.id) }));
+    for (const [index, job] of ordered.entries()) {
+      const clip = job.clip!;
+      const text = voicePromptSubmittedText(
+        { ...job, completedText: voiceMarker(clip.id) }, includeVoicePromptSuffix(ordered, index),
+      );
+      parts.push({ start: job.insertionPos, end: job.insertionPos, clip, text });
+    }
+    // At a shared boundary pending insertions precede the existing text.
+    parts.sort((a, b) => a.start - b.start || a.end - b.end);
+    let cursor = 0;
+    let text = "";
+    for (const part of parts) {
+      text += buffer.slice(cursor, part.start) + part.text;
+      cursor = part.end;
+    }
+    submission.voiceClips = parts.map(part => part.clip);
+    deps.completePendingTranscription?.(submission, (text + buffer.slice(cursor)).trim());
+  }
+
   function maybeCompleteSubmittedTranscription(): void {
     const submitted = session.submitted;
-    if (!submitted || submitted.jobs.some(job => job.completedText === undefined)) return;
+    if (!submitted) return;
+    if (submitted.nativeAudio && !submitted.failure) {
+      if (submitted.jobs.some(job => !job.clip)) return;
+      resetVoiceOverlay();
+      completeNativeSubmission(submitted);
+      scheduleRender();
+      return;
+    }
+    if (submitted.jobs.some(job => job.completedText === undefined)) return;
     // A missing clip can reverse the meaning of the remaining words. Wait
     // for every other clip and return the whole draft for review.
     const finalText = renderSubmittedVoicePrompt(submitted.buffer, submitted.jobs, !submitted.failure);
@@ -290,18 +366,33 @@ export function createVoiceInputController(
   function applyTranscriptionResult(jobId: number | null, text: string): void {
     if (jobId === null) return;
     const submitted = session.submitted;
-    if (submitted?.jobs.some(item => item.id === jobId)) {
+    const job = (submitted?.jobs ?? state.voicePromptJobs).find(item => item.id === jobId);
+    if (!job) return;
+    if (job.clip && text.trim()) job.clip.transcript = text.trim();
+    if (submitted) {
       if (text.trim()) applySubmittedJobTranscript(jobId, text);
       else failSubmittedJob(jobId, "No speech detected.");
       return;
     }
-    if (!text.trim() && state.queuePrompt) failPromptJob(jobId, "No speech detected.");
-    else applyPromptTranscript(jobId, text);
+    if (!text.trim() && (state.queuePrompt || (job.clip && deps.nativeAudioEnabled?.(state.inputBuffer)))) {
+      failPromptJob(jobId, "No speech detected.");
+    } else {
+      applyPromptTranscript(jobId, text);
+    }
   }
 
   function failSubmittedJob(jobId: number | null, message: string): void {
     const submitted = session.submitted;
     if (!submitted || jobId === null) return;
+    // A failed transcript cannot invalidate captured WAV audio. A failed
+    // capture still returns the entire draft for review.
+    const job = submitted.jobs.find(item => item.id === jobId);
+    if (!job) return;
+    if (submitted.nativeAudio && job.clip) {
+      applySubmittedJobTranscript(jobId, UNTRANSCRIBED_VOICE);
+      return;
+    }
+    delete job.clip;
     submitted.failure ??= message || "Voice transcription failed.";
     applySubmittedJobTranscript(jobId, "[dictation failed]");
   }
@@ -316,11 +407,8 @@ export function createVoiceInputController(
     failPromptJob(jobId, message);
   }
 
-  function removePromptJob(jobId: number): VoicePromptState | null {
-    const job = state.voicePromptJobs.find(item => item.id === jobId) ?? null;
-    if (!job) return null;
+  function removePromptJob(jobId: number): void {
     state.voicePromptJobs = state.voicePromptJobs.filter(item => item.id !== jobId);
-    return job;
   }
 
   function sortedPromptJobs(): VoicePromptState[] {
@@ -367,6 +455,11 @@ export function createVoiceInputController(
       const sharedSuffix = suffixText && promptSpacingJobs().some(other => other.insertionPos === job.insertionPos)
         ? suffixText.length : 0;
       const next = insertVoiceTranscriptPreservingCursor(prevBuffer, prevCursor, job.insertionPos, normalized, job.prefixText ?? "", suffixText);
+      moveSpans(prevBuffer, job.insertionPos, job.insertionPos, next.buffer);
+      if (job.clip) {
+        const start = job.insertionPos + (job.prefixText?.length ?? 0);
+        spans.push({ start, end: start + normalized.length, clip: job.clip });
+      }
       state.inputBuffer = next.buffer;
       state.cursorPos = next.cursorPos - (prevCursor === job.insertionPos ? sharedSuffix : 0);
       shiftPromptJobsAfter(job.insertionPos, next.buffer.length - prevBuffer.length, sharedSuffix);
@@ -388,19 +481,25 @@ export function createVoiceInputController(
   }
 
   function failPromptJob(jobId: number, message: string): void {
+    // A deleted clip's upload can finish during an unrelated submission.
+    const job = state.voicePromptJobs.find(item => item.id === jobId);
+    if (!job) return;
+    if (job.clip && deps.nativeAudioEnabled?.(state.inputBuffer)) {
+      applyPromptTranscript(jobId, UNTRANSCRIBED_VOICE);
+      return;
+    }
     // The user has already pressed Enter. An open timing picker must not
     // turn the remaining typed words into a send without this clip.
-    if (state.voicePromptJobs.some(job => job.id === jobId) && deps.cancelPendingTranscriptionQueuePrompt?.()) {
+    if (deps.cancelPendingTranscriptionQueuePrompt?.()) {
+      delete job.clip;
       applyPromptTranscript(jobId, "[dictation failed]");
       pushSystemMessage(state, `✗ Message not sent. Draft kept. ${message}`, theme.error);
       scheduleRender();
       return;
     }
-    const removed = removePromptJob(jobId);
-    // A deleted clip's upload can finish during an unrelated submission.
-    if (!removed) return;
+    removePromptJob(jobId);
     // A later transcript may already be waiting for this slot to clear.
-    refreshVoiceSpacingAt(removed.insertionPos);
+    refreshVoiceSpacingAt(job.insertionPos);
     flushCompletedPromptJobs();
     pushSystemMessage(state, `✗ ${message}`, theme.error);
     scheduleRender();
@@ -496,7 +595,24 @@ export function createVoiceInputController(
 
   function submitActiveTranscription(options: SubmitVoiceTranscriptionOptions = {}): boolean {
     if (session.submitted || !deps.submitPendingTranscription) return false;
-    if (!state.voicePrompt && state.voicePromptJobs.length === 0) return false;
+    const nativeAudio = deps.nativeAudioEnabled?.(state.inputBuffer) ?? false;
+    const completed = currentSpans(state.inputBuffer);
+    if (!nativeAudio && (
+      completed.some(span => !span.clip.transcript)
+      || state.voicePromptJobs.some(job => job.completedText === UNTRANSCRIBED_VOICE && job.clip && !job.clip.transcript)
+    )) {
+      pushSystemMessage(state, "Message not sent. Enable native audio on a supported model or replace [voice] with text.", theme.warning);
+      scheduleRender();
+      return true;
+    }
+    if (!state.voicePrompt && state.voicePromptJobs.length === 0 && !(nativeAudio && completed.length)) return false;
+    // A recalled failed capture can still be waiting behind an earlier
+    // recording. It will never produce WAV bytes.
+    if (nativeAudio && state.voicePromptJobs.some(job => job.completedText !== undefined && !job.clip)) {
+      pushSystemMessage(state, "Message not sent. Review the failed recording in your draft.", theme.warning);
+      scheduleRender();
+      return true;
+    }
 
     const buffer = state.inputBuffer;
     const insertionPos = session.insertionPos;
@@ -514,7 +630,9 @@ export function createVoiceInputController(
     const submission = deps.submitPendingTranscription(pendingText, options);
     if (!submission) return false;
 
-    session.submitted = { submission, buffer, jobs };
+    session.submitted = { submission, buffer, jobs, nativeAudio, spans: completed };
+    spans = [];
+    spanBuffer = "";
     state.autocomplete = null;
     state.voicePrompt = null;
     state.voicePromptJobs = [];
@@ -526,6 +644,7 @@ export function createVoiceInputController(
     }
     updateSubmittedPlaceholderText();
     startVoiceAnimation();
+    maybeCompleteSubmittedTranscription();
     scheduleRender();
     return true;
   }
@@ -541,6 +660,9 @@ export function createVoiceInputController(
 
     const quote = submitted.submission.message.metadata?.replyTo;
     if (quote && state.convId) state.replyTarget = { convId: state.convId, quote };
+    spans = submitted.spans;
+    spanBuffer = submitted.buffer;
+    spanConvId = state.convId;
     state.inputBuffer = submitted.buffer;
     state.cursorPos = submitted.buffer.length;
     state.pendingImages = submitted.submission.images ? [...submitted.submission.images] : [];
@@ -600,12 +722,23 @@ export function createVoiceInputController(
     let clip: RecordedVoiceClip | undefined;
     try {
       clip = await recorder.stop();
-      if (!inSubmission() && !inPrompt()) return;
+      const job = (session.submitted?.jobs ?? state.voicePromptJobs).find(item => item.id === jobId);
+      if (!job) return;
+      const base64 = clip.bytes.toString("base64");
+      if (deps.nativeAudioEnabled) job.clip = { id: crypto.randomUUID(), base64 };
+      const nativeAudio = session.submitted?.nativeAudio ?? deps.nativeAudioEnabled?.(state.inputBuffer);
+      // Enter before capture closed: dispatch just one upload, especially over
+      // SSH. The receiving daemon starts ASR alongside the model request.
+      if (session.submitted?.nativeAudio && !session.submitted.failure && session.submitted.jobs.every(item => item.clip)) {
+        maybeCompleteSubmittedTranscription();
+        return;
+      }
       daemon.transcribeAudio(
-        clip.bytes.toString("base64"),
+        base64,
         clip.mimeType,
         text => applyTranscriptionResult(jobId, text),
         message => failTranscriptionJob(jobId, message),
+        nativeAudio ? job.clip?.id : undefined,
       );
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
@@ -613,6 +746,7 @@ export function createVoiceInputController(
       if (inSubmission()) failSubmittedJob(jobId, message);
       else if (jobId !== null && inPrompt()) failPromptJob(jobId, message);
     }
+    if (inSubmission()) maybeCompleteSubmittedTranscription();
   }
 
   function cleanup(keepSubmitted?: (submission: SubmittedVoiceTranscription, text: string) => void): void {
@@ -628,12 +762,14 @@ export function createVoiceInputController(
       session.recorder.abort();
       session.recorder = null;
     }
+    spans = [];
+    spanBuffer = "";
     resetVoiceOverlay();
   }
 
   function syncPromptEdit(previousBuffer: string): void {
     const voices = [...state.voicePromptJobs, ...(state.voicePrompt?.phase === "transcribing" ? [state.voicePrompt] : [])];
-    if (voices.length === 0) return;
+    if (!voices.length && !spans.length) return;
     const nextBuffer = state.inputBuffer;
     if (previousBuffer === nextBuffer) return;
 
@@ -655,6 +791,7 @@ export function createVoiceInputController(
     const oldEditLength = oldEditEnd - oldEditStart;
     const newEditLength = nextBuffer.length - prefix - suffix;
 
+    if (spans.length) moveSpans(previousBuffer, oldEditStart, oldEditEnd, nextBuffer);
     for (const voice of voices) {
       if (oldEditStart > voice.insertionPos) continue;
       if (oldEditStart === voice.insertionPos) {
@@ -712,7 +849,13 @@ export function createVoiceInputController(
       return true;
     }
 
-    if (key.type === "enter" && state.voicePromptJobs.length > 0 && isVoicePromptContext()) {
+    if (key.type === "enter" && isVoicePromptContext()) {
+      if (!state.voicePromptJobs.length) {
+        const completed = currentSpans(state.inputBuffer);
+        if (!completed.length || (!deps.nativeAudioEnabled?.(state.inputBuffer) && completed.every(span => span.clip.transcript))) {
+          return false;
+        }
+      }
       if (deps.shouldQueuePendingTranscription?.() && deps.openPendingTranscriptionQueuePrompt) {
         state.autocomplete = null;
         deps.openPendingTranscriptionQueuePrompt(activeTranscriptionPreviewText());

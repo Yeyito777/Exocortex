@@ -1,3 +1,4 @@
+import { voiceHistory } from "./voice-clips";
 import { fitImageBox, historyImageLimits } from "@exocortex/shared/history-images";
 import type { DisplayEntry } from "./display";
 import type { ConversationRenderSnapshot, StoredDisplayHistoryPage } from "./conversations";
@@ -805,7 +806,8 @@ export function buildHistoryUpdatedEvents(
   paginated: HistoryUpdatedEvent;
 } {
   const compactData = compactHistoryImages(data);
-  const page = pageDisplayHistory(compactData.entries, BUFFERED_HISTORY_TURNS);
+  const entries = voiceHistory(compactData.entries);
+  const page = pageDisplayHistory(entries, BUFFERED_HISTORY_TURNS);
   const base = {
     type: "history_updated" as const,
     convId: compactData.convId,
@@ -815,7 +817,7 @@ export function buildHistoryUpdatedEvents(
     ...(options.resetHistoryWindow ? { resetHistoryWindow: true } : {}),
   };
   return {
-    legacy: { ...base, entries: compactData.entries },
+    legacy: { ...base, entries },
     paginated: {
       ...base,
       entries: [...page.pinnedEntries, ...page.entries],
@@ -835,7 +837,7 @@ export function buildStoredHistoryUpdatedEvent(
   return {
     type: "history_updated",
     convId: page.convId,
-    entries: [...page.pinnedEntries, ...page.entries],
+    entries: voiceHistory([...page.pinnedEntries, ...page.entries]),
     historyStartIndex: page.startIndex,
     historyStartUserIndex: page.startUserIndex,
     historyTotalEntries: page.totalEntries,

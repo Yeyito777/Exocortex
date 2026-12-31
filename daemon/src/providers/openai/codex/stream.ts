@@ -41,6 +41,7 @@ export interface CodexStreamState {
   fingerprint: string;
   shape?: string;
   toolShape?: string;
+  hasNativeAudio?: boolean;
   model: string;
   /** API-key ledger account (api-key-usage.ts); null counts nothing. */
   accountKey: string | null;
@@ -283,7 +284,12 @@ function resumePoint(state: CodexStreamState): CodexAssistantProviderData {
   const mark = randomUUID();
   state.lastMark = mark;
   setThreadHead(state.threadId, mark);
-  return { codex: { threadId: state.threadId, mark, cwd: state.cwd, fingerprint: state.fingerprint, ...(state.shape ? { shape: state.shape } : {}), ...(state.toolShape ? { toolShape: state.toolShape } : {}) } };
+  return { codex: {
+    threadId: state.threadId, mark, cwd: state.cwd, fingerprint: state.fingerprint,
+    ...(state.shape ? { shape: state.shape } : {}),
+    ...(state.toolShape ? { toolShape: state.toolShape } : {}),
+    ...(state.hasNativeAudio ? { hasNativeAudio: true } : {}),
+  } };
 }
 
 /** Hand the finished tool round to the agent loop. */

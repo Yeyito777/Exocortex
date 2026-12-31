@@ -1,4 +1,4 @@
-import { outstandingToolCallIds, type AIMessage, type Block, type FastMode } from "@exocortex/shared/messages";
+import { voiceIds, type VoiceClip, outstandingToolCallIds, type AIMessage, type Block, type FastMode } from "@exocortex/shared/messages";
 /**
  * Client for connecting to exocortexd through a local socket or an SSH proxy.
  *
@@ -151,6 +151,19 @@ export class DaemonClient {
   private socket: ClientTransport | null = null;
   // Negotiate per transport. A send first written to an older daemon must
   // still match its timestamp-only record if replayed after an upgrade.
+  private readonly audioPeers = new WeakSet<ClientTransport>();
+  // Until the first actual dispatch (possibly after sign-in or reconnect).
+  // Thereafter the ordinary send receipt owns the bytes for retries.
+  private readonly voiceUploads = new Map<string, VoiceClip>();
+
+  get supportsNativeAudio(): boolean {
+    return !!this.socket && this.audioPeers.has(this.socket);
+  }
+
+  stageVoiceClips(clips: VoiceClip[]): void {
+    for (const clip of clips) this.voiceUploads.set(clip.id, clip);
+  }
+
   /** Only IDs created on this connection can take its epoch. Retries keep the original command. */
   private readonly directSendPeers = new WeakMap<ClientTransport, string | undefined>();
   private activeSshConnection: ActiveSshConnection | null = null;
@@ -683,6 +696,19 @@ export class DaemonClient {
   }
 
   send(command: Command): void {
+    if (this.voiceUploads.size) {
+      const prompt = command.type === "new_conversation" ? command.initialMessage
+        : command.type === "send_message" || command.type === "queue_message" ? command : null;
+      if (prompt) {
+        for (const id of voiceIds(prompt.text)) {
+          const clip = this.voiceUploads.get(id);
+          if (clip) {
+            (prompt.voiceClips ??= []).push(clip);
+            this.voiceUploads.delete(id);
+          }
+        }
+      }
+    }
     const sequence = ++this.nextCommandSequence;
     this.commandSequences.set(command, sequence);
     const queueCommandKey = replayableQueueCommandKey(command);
@@ -1104,6 +1130,7 @@ export class DaemonClient {
     this.unresolvedStops.clear();
     this.unresolvedUnwindCommands.clear();
     this.unresolvedSendCommands.clear();
+    this.voiceUploads.clear();
     for (const { convId, query } of this.unconfirmedBtwQuestions()) this.returnedBtw?.(convId, query, "switch");
     this.btwMutationReplay.clear();
     if (dropped > 0) log("info", `ssh transport: dropped ${dropped} unsent/unresolved command(s) for the previous route`);
@@ -1584,9 +1611,11 @@ export class DaemonClient {
     mimeType: string,
     onSuccess: TranscriptionCallback,
     onError?: TranscriptionErrorCallback,
+    voiceId?: string,
   ): void {
     const reqId = `${this.transcriptionRequestPrefix}${++this.nextReqId}_${Date.now()}`;
-    if (this.sshAlias) {
+    // A native clip shares ASR with the daemon that will retain the recording.
+    if (this.sshAlias && !voiceId) {
       // Only ASR is local: the voice controller still owns its optimistic prompt
       // jobs, submitted placeholders, recall, and final-text queue/send behavior.
       const controller = new AbortController();
@@ -1619,7 +1648,7 @@ export class DaemonClient {
       return;
     }
     this.transcriptionCallbacks.set(reqId, { onSuccess, onError });
-    this.send({ type: "transcribe_audio", reqId, audioBase64, mimeType });
+    this.send({ type: "transcribe_audio", reqId, audioBase64, mimeType, ...(voiceId ? { voiceId } : {}) });
   }
 
   // ── Internal ────────────────────────────────────────────────────
@@ -1951,6 +1980,7 @@ export class DaemonClient {
           this.handleClientExec(parsed);
           continue;
         }
+        if (parsed.type === "pong" && parsed.nativeAudio && this.socket) this.audioPeers.add(this.socket);
         if (parsed.type === "pong" && parsed.directSendIds && this.socket) this.directSendPeers.set(this.socket, parsed.deliveryEpoch);
         if (parsed.type === "pong" && parsed.reqId?.startsWith("update_")) {
           const status = parsed.updateStatus;

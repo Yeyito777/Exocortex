@@ -9,6 +9,7 @@
  */
 
 import { join } from "node:path";
+import { supportsNativeAudio } from "@exocortex/shared/messages";
 import { runtimeDir } from "@exocortex/shared/paths";
 import { ScratchpadStore } from "./scratchpadstore";
 import { randomUUID } from "node:crypto";
@@ -69,7 +70,7 @@ import {
 } from "./smoothscroll";
 import { enter_alt, leave_alt, hide_cursor, show_cursor, enable_bracketed_paste, disable_bracketed_paste, query_clipboard_paste_events, enable_clipboard_paste_events, disable_clipboard_paste_events, enable_kitty_kbd, disable_kitty_kbd, enable_mouse, disable_mouse, enable_focus_events, disable_focus_events, set_cursor_color, reset_cursor_color } from "./terminal";
 import { cancelPendingHistoryNavigation, chatViewActive, createInitialState, isStreaming, canInterrupt, clearPendingAI, clearStreamingTailMessages, markStoppedLocally, isActiveConversationLoading, isProvisionalStale, modelSupportsImages, newConversationSelection, noConversationOpen, noteConversationOpenRequest, settleConversationRead, pushSystemMessage, resetDraftConversationState, resetHistoryPagination, resetNewConversationDefaults, resetToolOutputState } from "./state";
-import { workingRowVisible } from "./conversation";
+import { invalidateCommittedHistoryCache, workingRowVisible } from "./conversation";
 import { createMessageMetadata, createPendingAI, type ImageAttachment, type MessageQuote, type UserMessage } from "./messages";
 import { takeReplyTarget } from "./chatreply";
 import { bindWaitingDraft, keepRefusedDraft, showLoginRequired, takePendingAuthSend, takeSignedInBackgroundDraft, waitForSignIn } from "./pendingauth";
@@ -865,10 +866,17 @@ function resetForDaemonRouteSwitch(newRouteKey: string): void {
   pendingStartingState = { focusedConversationId: state.convId, sidebarCursorRestored: state.sidebar.open && view.sidebarCursor !== null };
 }
 
+// Live echoes, queues and cached pages can all predate transcription.
+// Resolve a missing transcript once per connection, even after a restart.
+const voiceTranscripts = new Map<string, string>();
+const requestedVoice = new Set<string>();
+
 function onDaemonEvent(event: Event): void {
   const eventStartedAt = PERFORMANCE_PROFILING_ENABLED ? performance.now() : 0;
   let interruptedDictation = false;
   if (event.type === "ssh_status" && event.state === "connected" && event.switched) {
+    voiceTranscripts.clear();
+    requestedVoice.clear();
     interruptedDictation = pendingVoiceSubmissions.size > 0;
     remoteFileLinks?.cancel();
     daemonRouteSwitchPending = true;
@@ -878,7 +886,18 @@ function onDaemonEvent(event: Event): void {
   // already-in-flight old-route events until a fresh local socket reconnects.
   if (daemonRouteSwitchPending && event.type !== "ssh_status") return;
   if (PERFORMANCE_PROFILING_ENABLED && switchPaint && event.type === "error") switchPaint = switchReply(switchPaint, event);
+  if (event.type === "voice_transcript") {
+    requestedVoice.delete(event.id);
+    voiceTranscripts.set(event.id, event.text);
+    invalidateCommittedHistoryCache(state);
+    invalidateHistoryRenderCache(state);
+    scheduleRender();
+    return;
+  }
   if (event.type === "pong" && state.daemonLinkDown) {
+    requestedVoice.clear();
+    invalidateCommittedHistoryCache(state);
+    invalidateHistoryRenderCache(state);
     state.daemonLinkDown = false;
     // Only now do we know whether this socket supports direct send ids.
     // Previously written sends were already replayed with their original id.
@@ -1908,8 +1927,7 @@ function confirmPendingVoiceQueuePrompt(): boolean {
   state.queuePrompt = null;
   pendingVoiceQueuePrompt = false;
 
-  if (state.voicePrompt || state.voicePromptJobs.length) {
-    voiceInput?.submitActiveTranscription({ queueTiming: timing });
+  if (voiceInput?.submitActiveTranscription({ queueTiming: timing }) || state.voicePrompt || state.voicePromptJobs.length) {
     scheduleRender();
     return true;
   }
@@ -2218,6 +2236,13 @@ function sendVoiceTranscript(submission: SubmittedVoiceTranscription, finalText:
     return;
   }
 
+  if (submission.voiceClips) {
+    daemon.stageVoiceClips(submission.voiceClips);
+    for (const clip of submission.voiceClips) {
+      if (clip.transcript) voiceTranscripts.set(clip.id, clip.transcript);
+      else requestedVoice.add(clip.id);
+    }
+  }
   submission.message.text = messageText;
   submission.message.images = submission.images;
   submission.message.metadata = createMessageMetadata(submission.startedAt, submission.model, { endedAt: submission.startedAt });
@@ -2484,9 +2509,6 @@ function handleKey(key: KeyEvent, next?: InputEvent): void {
     }
     return;
   }
-  const voicePromptBufferBefore = state.voicePromptJobs.length > 0 || state.voicePrompt?.phase === "transcribing"
-    ? state.inputBuffer
-    : null;
   // The image viewer owns the keyboard until it closes; Ctrl-C still quits.
   if (state.imageModal && key.type !== "ctrl-c") {
     if (key.event === "release") return;
@@ -2548,9 +2570,9 @@ function handleKey(key: KeyEvent, next?: InputEvent): void {
     renderAfterLocalUiMutation,
     state.sshRemote ? remotePathCompletion ?? undefined : undefined,
   );
-  if (state.inputBuffer !== promptBefore) notePromptEdit();
-  if (voicePromptBufferBefore !== null) {
-    voiceInput?.syncPromptEdit(voicePromptBufferBefore);
+  if (state.inputBuffer !== promptBefore) {
+    notePromptEdit();
+    voiceInput?.syncPromptEdit(promptBefore);
   }
   if (result.type === "handled" && state.sshRemote) remotePathCompletion?.observePrompt(state);
   maybePrewarmOpenAI();
@@ -3164,7 +3186,21 @@ async function main(): Promise<void> {
   });
   daemon.onConnectionLost(handleDaemonConnectionLost);
   prepareVoiceRecorder();
+  state.voiceTranscript = id => {
+    const text = voiceTranscripts.get(id);
+    if (!text && !requestedVoice.has(id) && daemon.supportsNativeAudio) {
+      requestedVoice.add(id);
+      daemon.send({ type: "get_voice_transcript", id });
+    }
+    return text;
+  };
   voiceInput = createVoiceInputController(state, daemon, scheduleRender, {
+    nativeAudioEnabled: buffer => {
+      if (!state.nativeAudio || !daemon.supportsNativeAudio) return false;
+      const inline = previewInlineCommands(buffer.trim(), state);
+      const target = inline.modelSelection ?? state;
+      return !inline.error && supportsNativeAudio(target.provider, target.model);
+    },
     submitPendingTranscription: submitPendingVoiceTranscription,
     completePendingTranscription: completePendingVoiceTranscription,
     failPendingTranscription: failPendingVoiceTranscription,

@@ -9,6 +9,7 @@
  * message to his phone when he is not.
  */
 
+import { voiceWords } from "./voice-clips";
 import { runCommand } from "./commands";
 import { readExocortexConfig, type OwnerMessagesConfig } from "@exocortex/shared/config";
 import { SENT_MESSAGE_KIND, chatMessageId, ensureOwnerMessageId, withOwnerReply, ownerAwaitsReply, ownerReplyMarkOf, splitOwnerMessageId, type MessageQuote, type OwnerReplyMark } from "@exocortex/shared/messages";
@@ -146,7 +147,7 @@ export function findChatTarget(messages: readonly StoredMessage[], id: string, o
     }
     if (message.role === "user" && message.metadata?.messageId === id) {
       const words = splitOwnerMessageId(storedText(message)).text;
-      return { id, author: "owner", excerpt: quoteExcerpt(words) || (hasImages(message) ? "(image)" : ""), at };
+      return { id, author: "owner", excerpt: quoteExcerpt(voiceWords(words)) || (hasImages(message) ? "(image)" : ""), at };
     }
   }
   return null;
@@ -159,7 +160,7 @@ export function findChatTarget(messages: readonly StoredMessage[], id: string, o
 function findWaitingTarget(convId: string, id: string): ChatTarget | null {
   for (const entry of listInternalQueuedMessages()) {
     if (entry.convId !== convId || entry.automation || entry.command || chatMessageId(entry.id) !== id) continue;
-    return { id, author: "owner", excerpt: quoteExcerpt(entry.text) || (entry.images?.length ? "(image)" : ""), at: entry.createdAt ?? 0 };
+    return { id, author: "owner", excerpt: quoteExcerpt(voiceWords(entry.text)) || (entry.images?.length ? "(image)" : ""), at: entry.createdAt ?? 0 };
   }
   return null;
 }

@@ -15,6 +15,7 @@ import { supportsImageInputsForModel } from "./messages";
 import type { Message, AIMessage, SystemMessage, Block, ConversationSummary, ToolResultBlock } from "./messages";
 import { conversationById, createSidebarState, replaceConversationAt } from "./sidebar/state";
 import { loadHideSensitiveInfoPreference } from "./privacy";
+import { readConfig } from "./configfile";
 import { loadClockPreference, type ClockFormat } from "./clock";
 import { loadBubbleSidePreference, type BubbleSide } from "./chatbubbles";
 import { loadAllMessagesPreference, loadDiagnosticsPreference, loadTurnWorkPreference } from "./diagnostics";
@@ -508,6 +509,8 @@ export interface RenderState {
   voicePrompt: VoicePromptState | null;
   /** Completed recordings still being transcribed inline in the prompt. */
   voicePromptJobs: VoicePromptState[];
+  nativeAudio: boolean;
+  voiceTranscript?: (id: string) => string | undefined;
   /** Submitted voice transcription placeholder rendered as a local user message. */
   voiceMessage: VoiceChatMessageState | null;
   /** The /instructions picker and editor, drawn over everything while open. */
@@ -1105,6 +1108,7 @@ export function createInitialState(): RenderState {
     replyTarget: null,
     voicePrompt: null,
     voicePromptJobs: [],
+    nativeAudio: readConfig().tui?.nativeAudio === true,
     voiceMessage: null,
     instructionsModal: null,
     instructionsStore: createInstructionsStore(),

@@ -17,13 +17,14 @@ import { createHash } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { dataDir } from "@exocortex/shared/paths";
-import type { ApiContentBlock, ApiMessage } from "../../../messages";
+import type { QueuedInput } from "../../types";
+import type { ApiMessage } from "../../../messages";
 import { flushDiskSync, writeFileSoon } from "../../../disk-queue";
 import { log } from "../../../log";
 import { isValidImagePayload } from "../../../image-validation";
 import { trailingUserMessages } from "../../anthropic/prompt";
 import type { ToolDef } from "../../anthropic/host-tools";
-import { buildOpenAIInput, type OpenAIInputItem } from "../request";
+import { buildOpenAIInput, userPromptParts, type OpenAIInputItem } from "../request";
 import { codexHome } from "./binary";
 import type { CodexAssistantProviderData } from "./types";
 
@@ -42,7 +43,8 @@ export interface CodexPromptPlan {
 /** Codex turn input (UserInput). */
 export type CodexUserInput =
   | { type: "text"; text: string; text_elements: [] }
-  | { type: "image"; url: string };
+  | { type: "image"; url: string }
+  | { type: "audio"; url: string };
 
 const HEADS_FILE = "codex-thread-heads.json";
 const MAX_HEADS = 2000;
@@ -301,13 +303,10 @@ export function codexInstructionsItem(instructions: string): Record<string, unkn
  * OpenAI-native compaction checkpoints stay, since the thread runs on the
  * same API key that wrote them.
  */
-export function codexHistoryItems(history: ApiMessage[], options: { keepCompaction?: boolean } = {}): OpenAIInputItem[] {
+export function codexHistoryItems(history: ApiMessage[], nativeAudio = false): OpenAIInputItem[] {
   if (history.length === 0) return [];
-  const keepCompaction = options.keepCompaction ?? true;
-  return buildOpenAIInput(history).flatMap((item): OpenAIInputItem[] => {
+  return buildOpenAIInput(history, nativeAudio).flatMap((item): OpenAIInputItem[] => {
     if (item.type === "reasoning" || item.type === "compaction_trigger" || item.type === "additional_tools") return [];
-    // The checkpoint as it came (its id and lineage are part of what the API verifies).
-    if (item.type === "compaction") return keepCompaction ? [item] : [];
     if (item.type === "message" && item.role === "assistant") {
       const { id: _id, ...rest } = item;
       return [rest];
@@ -322,11 +321,18 @@ export function codexHistoryItems(history: ApiMessage[], options: { keepCompacti
 
 const INTERRUPTED_TURN_PROMPT = "Your previous turn was interrupted before it finished, and anything it still had running was stopped. Continue where you left off.";
 
-function toInput(content: ApiMessage["content"]): CodexUserInput[] {
-  if (typeof content === "string") return content ? [{ type: "text", text: content, text_elements: [] }] : [];
+function codexTextParts(text: string, metadata: ApiMessage["metadata"] | QueuedInput, nativeAudio: boolean): CodexUserInput[] {
+  if (!text) return [];
+  return userPromptParts(text, metadata, nativeAudio).map(part => part.type === "audio"
+    ? part
+    : { type: "text", text: part.text, text_elements: [] });
+}
+
+function toInput({ content, metadata }: ApiMessage, nativeAudio: boolean): CodexUserInput[] {
+  if (typeof content === "string") return codexTextParts(content, metadata, nativeAudio);
   const out: CodexUserInput[] = [];
-  for (const block of content as ApiContentBlock[]) {
-    if (block.type === "text" && block.text) out.push({ type: "text", text: block.text, text_elements: [] });
+  for (const block of content) {
+    if (block.type === "text") out.push(...codexTextParts(block.text, metadata, nativeAudio));
     else if (block.type === "image" && block.source?.type === "base64" && isValidImagePayload(block.source.media_type, block.source.data)) {
       out.push({ type: "image", url: `data:${block.source.media_type};base64,${block.source.data}` });
     }
@@ -335,18 +341,17 @@ function toInput(content: ApiMessage["content"]): CodexUserInput[] {
 }
 
 /** The pending history split into what goes in as history and the turn's own input. */
-export function splitCodexPending(pending: ApiMessage[]): { history: ApiMessage[]; input: CodexUserInput[] } {
+export function splitCodexPending(pending: ApiMessage[], nativeAudio = false): { history: ApiMessage[]; input: CodexUserInput[] } {
   const tail = trailingUserMessages(pending);
   const history = pending.slice(0, pending.length - tail.length);
-  const input = tail.flatMap(message => toInput(message.content));
+  const input = tail.flatMap(message => toInput(message, nativeAudio));
   if (input.length === 0) input.push({ type: "text", text: INTERRUPTED_TURN_PROMPT, text_elements: [] });
   return { history, input };
 }
 
-/** A queued message's text and images as turn input. */
-export function queuedCodexInput(text: string, images: { mediaType: string; base64: string }[] = []): CodexUserInput[] {
-  const out: CodexUserInput[] = [];
-  if (text) out.push({ type: "text", text, text_elements: [] });
-  for (const image of images) out.push({ type: "image", url: `data:${image.mediaType};base64,${image.base64}` });
+/** A queued message as turn input. */
+export function queuedCodexInput(queued: QueuedInput, nativeAudio: boolean): CodexUserInput[] {
+  const out = codexTextParts(queued.text, queued, nativeAudio);
+  for (const image of queued.images ?? []) out.push({ type: "image", url: `data:${image.mediaType};base64,${image.base64}` });
   return out;
 }

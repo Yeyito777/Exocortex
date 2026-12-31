@@ -7,6 +7,8 @@
  * request-scoped client callback.
  */
 
+import { VOICE_MARKER, voiceIds } from "@exocortex/shared/messages";
+import { voiceTranscript } from "./voice-transcription";
 import { log } from "./log";
 import { complete } from "./llm";
 import * as convStore from "./conversations";
@@ -14,7 +16,7 @@ import type { DaemonServer } from "./server";
 import type { ProviderId } from "./messages";
 import { getTokenStatsSnapshot } from "./token-stats";
 import { broadcastConversationUpdated } from "./conversation-events";
-import { titleContext } from "./conversation-title-context";
+import { MAX_TITLE_CONTEXT_CHARS, titleContext } from "./conversation-title-context";
 
 const INSTRUCTION = `You generate short conversation titles. Output ONLY the title — 3 to 4 lowercase words, no quotes, no punctuation, no explanation. Match this naming style:
 exo bash truncate, exo code qa, berlin airbnb, tokens bug, context tool, unbricking convo, merging img pasting, netherlands trains, exo vim linewrapping, exo msg queuing, fixing message queuing, airpods pro autoconnect, discord streaming, context management`;
@@ -115,7 +117,15 @@ export function startTitleGeneration(server: DaemonServer, convId: string, optio
 
   const existingTitle = conv.title ?? "";
   const { pendingTitle, previousStableTitle, markPrefix } = pendingTitleFor(existingTitle);
-  const prompt = `${INSTRUCTION}\n\nHere is the conversation to generate a title for:\n<prompt>\n${context}\n</prompt>`;
+  // Only the background title job waits for words. The conversation itself
+  // starts from the WAV immediately.
+  const titlePrompt = async () => {
+    const ids = voiceIds(context);
+    const words = new Map(await Promise.all(ids.map(async id =>
+      [id, await voiceTranscript(id).catch(() => "[audio]")] as const)));
+    const text = context.replace(VOICE_MARKER, (_, id) => words.get(id) ?? "[audio]").slice(0, MAX_TITLE_CONTEXT_CHARS);
+    return `${INSTRUCTION}\n\nHere is the conversation to generate a title for:\n<prompt>\n${text}\n</prompt>`;
+  };
 
   activeTitleJobs.add(convId);
   const releaseCache = convStore.pinConversationCache(convId);
@@ -123,12 +133,12 @@ export function startTitleGeneration(server: DaemonServer, convId: string, optio
     broadcastTitle(server, convId, pendingTitle, "pending title");
   }
 
-  void complete("", prompt, {
+  void titlePrompt().then(prompt => complete("", prompt, {
     provider: conv.provider,
     model: titleModelForProvider(conv.provider),
     maxTokens: MAX_TOKENS,
     tracking: { source: "title_generation", conversationId: convId },
-  })
+  }))
     .then((result) => {
       let title = result.refused ? "" : sanitizeGeneratedTitle(result.text);
       if (!title) title = previousStableTitle || pendingTitle;
