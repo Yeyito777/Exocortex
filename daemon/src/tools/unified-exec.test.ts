@@ -219,6 +219,27 @@ describe.skipIf(process.platform === "win32")("Codex unified exec", () => {
     expect(internals.sessions.size).toBe(count);
   });
 
+  test("restart interrupts a write_stdin wait without terminating its detached task", async () => {
+    const initial = JSON.parse((await run("read -r value && echo $value", { yield_time_ms: 0 })).output);
+    const session = internals.sessions.get(initial.session_id)!;
+    const controller = new AbortController();
+    try {
+      const waiting = writeStdin.execute({ session_id: session.id, yield_time_ms: 300_000 }, context, controller.signal);
+      expect(session.busy).toBe(true);
+      beginDaemonShutdown("restart");
+      controller.abort("daemon-restart");
+      expect((await waiting).isError).toBe(true);
+      // The command should still be available to complete on its own during handoff.
+      session.runner?.stdin.write(JSON.stringify({ type: "input", chars: "survived\n" }) + "\n");
+      await session.done;
+      expect(readBackgroundTaskRecord(session.recordPath!)?.completion).toMatchObject({ exitCode: 0, signal: null });
+      expect(await readFile(session.outputPath, "utf8")).toContain("survived");
+    } finally {
+      resetDaemonShutdownModeForTest();
+      removeBackgroundTaskRecord(session.recordPath!);
+    }
+  });
+
   test("preserves completed task records for restart handoff", async () => {
     const completions: BackgroundTaskCompletion[] = [];
     const ctx = { ...context, onBackgroundTaskComplete: (value: BackgroundTaskCompletion) => { completions.push(value); } };

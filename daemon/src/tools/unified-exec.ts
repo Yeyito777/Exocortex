@@ -137,7 +137,13 @@ function failRunner(session: Session, message: string): void {
 }
 
 async function waitFor(session: Session, promise: Promise<void>, ms: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) { stop(session); throw new DOMException("Aborted", "AbortError"); }
+  const interrupt = () => {
+    // Restart cancels a write_stdin wait, but the detached command belongs
+    // to the replacement daemon. Ordinary cancellation still stops it.
+    if (signal?.reason !== "daemon-restart" || !session.backgrounded || !session.recordPath) stop(session);
+    return new DOMException("Aborted", "AbortError");
+  };
+  if (signal?.aborted) throw interrupt();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
   try {
@@ -145,7 +151,7 @@ async function waitFor(session: Session, promise: Promise<void>, ms: number, sig
       promise,
       new Promise<void>(r => { timer = setTimeout(r, ms); }),
       new Promise<void>((_, reject) => {
-        onAbort = () => { stop(session); reject(new DOMException("Aborted", "AbortError")); };
+        onAbort = () => reject(interrupt());
         signal?.addEventListener("abort", onAbort, { once: true });
       }),
     ]);
