@@ -392,6 +392,10 @@ export class ProviderProxyLink {
         clearTimeout(headTimer);
         signal?.removeEventListener("abort", onAbort);
         this.streams.delete(streamId);
+        // On an established socket the open has already gone through.
+        // Drop all untouched messages (including response.create) before
+        // queuing a cancel. pump strips the id once a line has started.
+        if (opened && this.outbox.length) this.outbox = this.outbox.filter(frame => frame.unsentId !== streamId);
       };
       const fail = (error: Error) => {
         if (finished) return;
@@ -895,7 +899,7 @@ export class ProviderProxyLink {
     if (!this.process) throw this.unavailable();
     if (command.type === "provider_proxy_cancel" && this.withdrawUnsent(command.streamId)) return;
     if (command.type === "provider_proxy_exec_cancel" && this.withdrawUnsent(command.execId)) return;
-    const unsentId = command.type === "provider_proxy_open" ? command.streamId
+    const unsentId = command.type === "provider_proxy_open" || command.type === "provider_proxy_ws_send" ? command.streamId
       : command.type === "provider_proxy_exec" ? command.execId
       : "reqId" in command ? command.reqId : undefined;
     if (!this.writing && this.outbox.length === 0) this.backlog = this.mark();

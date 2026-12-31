@@ -141,6 +141,40 @@ describe("provider proxy link + remote endpoint", () => {
     expect(link.hasActiveWork).toBe(false);
   });
 
+  test.each(["local", "remote", "partial"])("closing a websocket withdraws queued requests behind a slow SSH write (%s)", async how => {
+    const ssh = fakeSsh({ deps: { auth: stubAuth() }, ignoredCommands: ["provider_proxy_open"] });
+    const link = makeLink(ssh.spawn, ["openai"]);
+    await link.waitReady(2_000);
+    const remote = ssh.spawned[0]!;
+    const opening = link.openWebSocket({ provider: "openai", target: "/backend-api/codex/responses", headers: {} },
+      { onMessage() {}, onClose() {} });
+    await link.status("openai");
+    const streamId = remote.commands.find(c => c.type === "provider_proxy_open")!.streamId;
+    const reply = (event: object) => remote.process.stdout.emit("data", JSON.stringify({ streamId, ...event }) + "\n");
+    reply({ type: "provider_proxy_response", status: 101 });
+    const socket = await opening;
+    if (!("send" in socket)) throw new Error("not open");
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const writer = remote.process.stdin;
+    writer.cork();
+    // A partially sent JSON line must finish. Entirely queued requests
+    // on this socket must never reach the remote after the client leaves.
+    const partial = "x".repeat(300_000);
+    if (how === "partial") socket.send(partial);
+    const other = link.status("openai");
+    socket.send("cancelled request");
+    socket.send("another cancelled request");
+    if (how === "remote") reply({ type: "provider_proxy_end" });
+    else socket.close();
+    writer.uncork();
+    await other;
+    await link.status("openai");
+    expect(remote.commands.filter(c => c.type === "provider_proxy_ws_send").map(c => c.text === partial ? "partial" : c.text))
+      .toEqual(how === "partial" ? ["partial"] : []);
+    expect(remote.commands.filter(c => c.type === "provider_proxy_cancel")).toHaveLength(how === "remote" ? 0 : 1);
+    expect(link.activeStreams).toBe(0);
+  });
+
   test("a timed-out queued reset cannot spend a reset when the SSH writer unblocks", async () => {
     let spent = 0;
     const ssh = fakeSsh({ deps: { auth: stubAuth({ async consumeReset() {
