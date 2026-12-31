@@ -1100,10 +1100,14 @@ describe("Codex turns on the app-server", () => {
       { role: "user", content: "what number?" },
     ];
     setCodexServerFactoryForTest(() => new CodexAppServer({ binary: wrapper, home: join(dir, "home"), env: { FAKE_CODEX_LOG: requestLog, FAKE_CODEX_SCENARIO: "tools", FAKE_CODEX_RESUME_FAIL: "1" } }));
-    await runCodexTurn("conv-2", messages, "gpt-6.2-astra", turnCallbacks([]), { tools: toolDefs, workingDirectory: cwd, toolExecutor: executor }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+    await runCodexTurn("conv-2", messages, "gpt-6.2-astra", turnCallbacks([]), {
+      tools: toolDefs, workingDirectory: cwd, toolExecutor: executor,
+      wholeHistory: async input => [{ role: "user", content: "restored 7319" }, ...input.slice(1)],
+    }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
     const sent = requests();
     expect(sent.map(r => r.method)).toContain("thread/resume");
     const inject = sent.find(r => r.method === "thread/inject_items")!.params;
+    expect(JSON.stringify(inject.items)).toContain("restored 7319");
     expect((inject.items as { type: string; role?: string }[]).map(item => `${item.type}:${item.role}`)).toEqual(["message:user", "message:assistant"]);
     expect(sent.find(r => r.method === "turn/start")?.params.input).toEqual([{ type: "text", text: "what number?", text_elements: [] }]);
   }, 10_000);

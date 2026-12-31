@@ -30,11 +30,23 @@ describe("Claude Code context compaction", () => {
     expect(result.transcriptNotices.join()).not.toContain("shortened history");
   }, 30_000);
 
+  test("switching from a huge Codex thread sends a local handoff without overwriting the checkpoint", async () => {
+    const result = await runCheck("switched");
+    expect(result.outcome).toEqual({ ok: true, error: null });
+    expect(result.conversationCalls).toBe(1);
+    expect(result.compactionCalls).toBe(0);
+    expect(result.activeContextKind).toBeNull();
+    expect(result.largestRequest).toBeLessThan(17_000);
+    expect(result.handoff).toEqual(["earlier request", "early finding", "earlier answer", "new request"]);
+    expect(result.notices.join()).toContain("selected history");
+    expect(result.transcriptNotices.join()).toContain("selected history");
+    expect(JSON.stringify(result.lastAssistant)).toContain("answered");
+  }, 30_000);
+
   // Before, all ended in "Refusing oversized context replay": the chat could not go on at all.
   for (const [scenario, what, calls, holder] of [
     ["elsewhere", "no session for its folder", 1, "Claude Code session"],
     ["lost", "a session that is gone", 2, "Claude Code session"],
-    ["switched", "only a Codex thread, moved to Claude,", 1, "Codex thread"],
   ] as const) {
     test(`a chat of several windows with ${what} goes on from a shortened history, and says so`, async () => {
       const result = await runCheck(scenario);

@@ -19,6 +19,7 @@ export async function runCheck(scenario: Scenario) {
   let sentMessages = 0;
   let largestRequest = 0;
   let summarized = "";
+  let handoff: string[] = [];
   const subscriberEvents: Array<Record<string, unknown>> = [];
 
   create(convId, "anthropic", "claude-opus-5-5", "claude code compaction test");
@@ -57,6 +58,10 @@ export async function runCheck(scenario: Scenario) {
     if (scenario === "lost" && conversationCalls === 1) throw new ContextWindowProviderError("Claude Code session session-1 is gone, and the whole conversation exceeds the model's context window.");
     largestRequest = Math.max(largestRequest, estimateContextTokens(messages, "anthropic"));
     sentMessages = messages.length;
+    if (scenario === "switched") {
+      const sent = JSON.stringify(messages.map(m => m.content));
+      handoff = ["earlier request", "early finding", "old output", "earlier answer", "new request"].filter(text => sent.includes(text));
+    }
     if (scenario === "resumed") callbacks.onProviderNotice?.(SWITCH_NOTICE);
     callbacks.onProviderCompaction?.({ trigger: "auto", preTokens: 968_000, postTokens: 41_000 });
     return {
@@ -96,6 +101,7 @@ export async function runCheck(scenario: Scenario) {
       compactionCalls,
       conversationCalls,
       sentMessages,
+      handoff,
       largestRequest,
       summarized: ["earlier request", "early finding", "old output", "earlier answer", "new request", "Claude Code session could not supply", "Codex thread could not supply"].filter(text => summarized.includes(text)),
       stored: conversation.messages.length,

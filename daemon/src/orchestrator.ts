@@ -59,6 +59,7 @@ import {
   type CompactionReason,
 } from "./context-compaction";
 import { currentCodexThreadScope, getCurrentAccountScope as getCurrentOpenAIAccountScope } from "./providers/openai/auth";
+import { sessionHandoff } from "./session-handoff";
 import { buildCodexWindowId } from "./providers/openai/identity";
 import { resolveToolCallPresentation } from "./helper-tool-manifest";
 import { chronoCallPresentation } from "./tools/chrono";
@@ -1430,7 +1431,7 @@ async function orchestrateAdmittedAssistantTurn(
         assertToolRoute();
         return (ext.streamMessageFn ?? streamMessage)(provider, messages, model, callbacks, {
           ...streamOptions,
-          wholeHistory: withOlder,
+          wholeHistory: historyForNewSession,
           signal: attemptSignal,
         });
       });
@@ -1725,6 +1726,30 @@ async function orchestrateAdmittedAssistantTurn(
     tools: toolDefs, tracking: { source: "conversation", conversationId: convId },
     claudeCodeApp: requestSurface.claudeCodeApp,
   });
+  let handoffAnnounced = false;
+  const selectSessionHistory = async (pending: ApiMessage[], resumed: boolean) => {
+    const handoff = await sessionHandoff(pending, {
+      id: convId, provider: conv.provider, window: contextLimit ?? 160_000, overhead: requestOverheadTokens, resumed, signal: ac.signal,
+    });
+    ac.signal.throwIfAborted();
+    if (handoff !== pending) {
+      log("info", `orchestrator: local session handoff for ${convId} (resumed=${resumed}, pending=${pending.length}->${handoff.length}, estimated=${estimateContextTokens(handoff, conv.provider)})`);
+      if (!handoffAnnounced) pushProviderNotice(`${formatModelDisplayName(conv.model)} is starting from selected history. The full conversation is still available.`);
+      handoffAnnounced = true;
+    }
+    return handoff;
+  };
+
+  // Resume can fail after preflight. The new thread needs a selection from
+  // the entire conversation, including turns its predecessor had already seen.
+  let originalBeforeHandoff: ApiMessage[] | undefined;
+  const historyForNewSession = async (messages: ApiMessage[]) => {
+    const whole = await withOlder(originalBeforeHandoff && messages[0] === apiMessages[0]
+      ? [...originalBeforeHandoff, ...messages.slice(apiMessages.length)] : messages);
+    return !remoteOnly && (codexConversation || conv.provider === "anthropic" || conv.provider === "gemini")
+      ? selectSessionHistory(whole, false) : whole;
+  };
+
   const startingCompactionCount = conv.activeContext?.compactionCount ?? 0;
   let currentWindowNumber = conv.activeContext?.windowNumber ?? 0;
   let currentWindowId = conv.activeContext?.windowId ?? buildCodexWindowId(convId);
@@ -2590,12 +2615,23 @@ async function orchestrateAdmittedAssistantTurn(
     // they need to receive, including any history sent to a new session.
     const claudePlan = conv.provider === "anthropic" && !remoteOnly ? planClaudePrompt(apiMessages, workingDirectory) : null;
     const geminiPlan = conv.provider === "gemini" ? planGeminiPrompt(apiMessages, workingDirectory, geminiProxyAlias() ?? undefined, geminiProxyTrusted()) : null;
-    const pendingPrompt = manualCompaction ? null
+    let pendingPrompt = manualCompaction ? null
       : claudePlan ? claudePlan.pending
       : geminiPlan ? geminiPlan.pending
       : codexConversation
         ? planCodexThread(apiMessages, workingDirectory, systemPrompt, hostToolDefs(toolDefs), currentCodexThreadScope()).pending
       : null;
+    if (pendingPrompt) {
+      // The session plan already removed everything the destination has seen.
+      // Replace only its unseen suffix, leaving its resume/fork point intact.
+      const prefix = apiMessages.length - pendingPrompt.length;
+      const handoff = await selectSessionHistory(pendingPrompt, prefix > 0);
+      if (handoff !== pendingPrompt) {
+        if (prefix > 0) originalBeforeHandoff = apiMessages;
+        apiMessages = [...apiMessages.slice(0, prefix), ...handoff];
+        pendingPrompt = handoff;
+      }
+    }
     let projectedTokens = estimateContextTokens(pendingPrompt ?? apiMessages, conv.provider) + requestOverheadTokens;
     if (!pendingPrompt
         && (!conv.activeContext || isActiveContextCompatible(conv.activeContext, conv.provider, conv.model, accountScope))) {

@@ -1,0 +1,87 @@
+import { expect, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ApiMessage } from "./messages";
+import { sessionHandoff, selectHandoff } from "./session-handoff";
+import { readClaudeSummary } from "./providers/anthropic/session-summary";
+import { splitCodexPending } from "./providers/openai/codex/prompt";
+import { planClaudePrompt } from "./providers/anthropic/prompt";
+
+const point = { sessionId: crypto.randomUUID(), resumeAt: crypto.randomUUID(), cwd: "/example" };
+const claude: ApiMessage = { role: "assistant", content: "final answer", providerData: { anthropic: point } };
+const options = { id: "test-chat", provider: "openai", window: 272_000, overhead: 8000, resumed: false } as const;
+const current: ApiMessage = { role: "user", content: "next question" };
+
+test("a busy manager's handoff prioritizes human dialogue, uses a byte cap and preserves the exact new turn", async () => {
+  const history: ApiMessage[] = [
+    { role: "user", content: "original objective" },
+    { role: "user", content: "my latest decision" },
+    ...Array.from({ length: 2400 }, (_, i): ApiMessage => ({ role: "user", content: `[notification] Subagent completed: exo:${i} ${"猫".repeat(200)}` })),
+    claude,
+  ];
+  const upload: ApiMessage = { role: "user", content: [{ type: "text", text: "long ".repeat(16_000) }, { type: "image", source: { type: "base64", media_type: "image/png", data: "abc" } }] };
+  const messages = [...history, upload, current];
+  const result = await sessionHandoff(messages, options);
+  expect(result).toHaveLength(3);
+  expect(result[1]).toBe(upload);
+  expect(result[2]).toBe(current);
+  const text = String(result[0].content);
+  expect(Buffer.byteLength(JSON.stringify(text))).toBeLessThanOrEqual(64_000);
+  for (const line of ["original objective", "my latest decision", "exo:2399", "final answer"]) expect(text).toContain(line);
+  expect(text).toContain("exo history test-chat");
+  expect(text).not.toContain("next question");
+  expect(text).not.toContain("exo:123 ");
+  expect(result[0].providerData).toBeUndefined();
+  expect(planClaudePrompt(messages, point.cwd).resume).toBe(point);
+  expect(splitCodexPending(result).history).toEqual([result[0]]);
+});
+
+test("selection omits foreign reasoning and dynamic tool payloads, and keeps the command verdict", () => {
+  const selected = selectHandoff([
+    { role: "assistant", content: [
+      { type: "thinking", thinking: "private", signature: "x" },
+      { type: "tool_use", name: "search", id: "other", input: { query: "unneeded" } },
+      { type: "tool_use", name: "Bash", id: "cmd", input: {} },
+    ] },
+    { role: "user", content: [
+      { type: "tool_result", tool_use_id: "other", content: "discard this result" },
+      { type: "tool_result", tool_use_id: "cmd", content: "old stdout" + "x".repeat(5000) + "tests passed" },
+    ] },
+    { role: "assistant", content: [{ type: "tool_use", name: "send_user_message", id: "sent", input: { message: "visible reply" } }] },
+  ], 64000, "known earlier decision");
+  for (const kept of ["known earlier decision", "search", "tests passed", "visible reply"]) expect(selected).toContain(kept);
+  for (const absent of ["private", "unneeded", "discard this result", "old stdout"]) expect(selected).not.toContain(absent);
+});
+
+test("small transfers and same-provider sessions preserve native messages", async () => {
+  const small = [claude, current];
+  expect(await sessionHandoff(small, options)).toBe(small);
+  const large = [{ ...claude, content: "a".repeat(150_000) }, current];
+  expect(await sessionHandoff(large, { ...options, provider: "anthropic" })).toBe(large);
+  const resume = { ...options, provider: "gemini", window: 20_000, overhead: 4000, resumed: true } as const;
+  const reduced = await sessionHandoff(large, resume);
+  expect(Buffer.byteLength(String(reduced[0].content))).toBeLessThan(6000);
+  expect(reduced.at(-1)).toBe(current);
+  expect(await sessionHandoff(large, { ...resume, overhead: 12_000 })).toEqual([current]);
+});
+
+test("use only the Claude summary on the recorded branch, never a later summary or a sibling", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "exo-handoff-"));
+  try {
+    const path = join(dir, point.sessionId + ".jsonl");
+    const boundary = { type: "system", subtype: "compact_boundary", uuid: crypto.randomUUID() };
+    const summary = (content: string) => ({ type: "user", uuid: crypto.randomUUID(), parentUuid: boundary.uuid, isCompactSummary: true, message: { content } });
+    const valid = summary("the decision");
+    const turn = { type: "assistant", uuid: point.resumeAt, parentUuid: valid.uuid };
+    const rows = [boundary, valid, summary("other fork"), turn, summary("later")];
+    await writeFile(path, rows.map(row => JSON.stringify(row)).join("\n"));
+    expect(await readClaudeSummary(point, undefined, dir)).toBe("the decision");
+    expect(await readClaudeSummary({ ...point, resumeAt: boundary.uuid }, undefined, dir)).toBeUndefined();
+    expect(await readClaudeSummary({ ...point, resumeAt: crypto.randomUUID() }, undefined, dir)).toBeUndefined();
+    await writeFile(path, JSON.stringify({ ...turn, parentUuid: turn.uuid }));
+    expect(await readClaudeSummary(point, undefined, dir)).toBeUndefined();
+  } finally {
+    await rm(dir, { recursive: true });
+  }
+});

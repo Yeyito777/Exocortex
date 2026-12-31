@@ -205,7 +205,9 @@ function registerLoadedThread(server: CodexAppServer, threadId: string): void {
   scheduleUnload(server, threadId);
 }
 
-async function openThread(server: CodexAppServer, messages: ApiMessage[], model: ModelId, cwd: string, system: string, tools: ToolDef[], scope?: string | null, signal?: AbortSignal): Promise<ThreadChoice> {
+async function openThread(server: CodexAppServer, messages: ApiMessage[], model: ModelId, cwd: string, system: string, tools: ToolDef[],
+  scope: string | null | undefined, { signal, wholeHistory }: StreamOptions,
+): Promise<ThreadChoice> {
   const plan = planCodexThread(messages, cwd, system, tools, scope);
   const { shape, toolShape } = plan;
   const instructions = developerInstructions(system, tools);
@@ -271,6 +273,8 @@ async function openThread(server: CodexAppServer, messages: ApiMessage[], model:
   }
   // Preflight may have counted only pending input. A missing rollout or
   // account change can turn that into a full replay after preflight.
+  if ((plan.resume || plan.fork) && wholeHistory) messages = await wholeHistory(messages);
+  if (signal?.aborted) throw createAbortError();
   const projected = estimateContextTokens(messages, "openai") + Math.ceil((system.length + JSON.stringify(tools).length) / 4);
   if (projected >= (getMaxContext("openai", model) ?? 160_000)) {
     throw new ContextWindowProviderError("Codex needs a smaller checkpoint before starting a new thread.");
@@ -348,7 +352,7 @@ async function runTurn(
   const tools = hostToolDefs(options.tools);
   const server = await raceAbort(getCodexServer(auth.auth, auth.refresher), signal);
   if (signal?.aborted) throw createAbortError();
-  const choice = await raceAbort(openThread(server, messages, model, cwd, system, tools, auth.threadScope, signal), signal);
+  const choice = await raceAbort(openThread(server, messages, model, cwd, system, tools, auth.threadScope, options), signal);
   if (signal?.aborted) throw createAbortError();
   const { threadId, fingerprint, shape, toolShape } = choice;
   clearTimeout(idleTimers.get(threadId));

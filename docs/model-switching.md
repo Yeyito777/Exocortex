@@ -3,9 +3,9 @@
 `/model` (TUI), `set_model` (IPC) and the exo tool's model change can move a
 conversation between any two providers mid-conversation: Claude (Claude
 Code), GPT (OpenAI/Codex), Gemini (Antigravity CLI), DeepSeek, OpenRouter,
-OpenCode. The new model picks up the whole conversation: text, tool calls and
-their results (other models' included), images, and the system prompt and
-instructions, which Exocortex builds for every turn anyway.
+OpenCode. The transcript stays intact. The next turn uses the destination's
+session when available and a bounded handoff for long cross-provider histories.
+Exocortex rebuilds the system prompt and instructions every turn.
 
 ## Selecting effort and speed in the TUI
 
@@ -40,16 +40,15 @@ provider adapter maps the canonical history onto its own wire format:
   result and drops a result whose call is missing. OpenAI reasoning and
   native compaction items are replayed only to the same OpenAI account/model
   scope (`context-compaction.ts`).
-- **Agent CLIs with their own sessions** (Claude Code, the Antigravity CLI)
+- **Agent CLIs with their own sessions** (Codex, Claude Code, Antigravity CLI)
   resume their own latest point in the conversation (Claude Code forks its
   session there; the Antigravity CLI loads it if it is still that session's
-  newest point) and get everything after it that they have not seen, usually
-  other models' turns, as a transcript ahead of the new message:
+  newest point) and get the turns they missed. Codex injects the earlier items with
+  `thread/inject_items`. Claude and Gemini get a transcript ahead of the new message:
   `User:`/`Assistant:` sections with `[tool call NAME ID]` and
   `[tool result ID]` blocks, and the newest 8 images as real image blocks
   where they appeared (`handoffTranscript`). With no point of their own
-  (first time on that provider, a new workspace, a rewind) the whole history
-  goes as that transcript into a new session. A process that is still
+  (first time on that provider, a new workspace, a rewind) a new session gets the handoff described below. A process that is still
   running (Claude Code keeps one for background tasks and quick follow-ups,
   the Antigravity CLI for 30 minutes) is reused and gets the same transcript
   of the turns it missed (`ClaudeCodeSession.planInput`).
@@ -77,50 +76,34 @@ provider adapter maps the canonical history onto its own wire format:
   `read_file` (only for commands), so other models see that call with an
   empty result.
 
-## Why this design (and what T3 Code does)
+## Bounded handoffs between agent sessions
 
-Researched Nov 23 2026 in [pingdotgg/t3code](https://github.com/pingdotgg/t3code)
-(MIT; nothing copied). T3 Code drives agent CLIs (Claude Code, Codex
-app-server, ACP agents), so every provider change is a session transition
-(`ProviderSessionTransitionPolicy.ts`: reuse, switch model in session,
-restart and resume, or create with handoff). A cross-provider switch creates
-a new native thread with a *context handoff* (`ContextHandoffService.ts`,
-`provider-core/src/server/handoffBudget.ts`):
+Before automatic pre-turn compaction, `daemon/src/session-handoff.ts` selects
+history **locally** from the messages the destination session has missed.
+The design follows [T3 Code's handoff budget](https://github.com/pingdotgg/t3code/blob/61b7d48f6fa7720ddc9b5b3ce9716e90201f3719/packages/provider-core/src/server/handoffBudget.ts).
+The default ceiling is 64,000 UTF-8 bytes (roughly 16k tokens). It shrinks
+for the target window, system prompt, tools, current input and work reserve.
+Trailing prompts and uploads go to the agent separately, intact.
 
-- It is a budgeted *selection*, not a summary: user and assistant text,
-  command executions with exit codes and output, errors, file-change paths.
-  Picked in priority order (latest user message, latest assistant message,
-  first user message, then newest backwards) under a token cap (default 16k,
-  max 64k) and the target's window minus its current use, the new request
-  and a work reserve of max(16k, window/4). Bytes count as tokens
-  (pessimistic). Omitted items are listed by ID and readable through a
-  `t3_thread_read` tool.
-- Codex receives the history as native items (`thread/inject_items`);
-  others get it inline ahead of the user's text ("User message: ...").
-- Going back to a provider whose thread still exists sends only the
-  *delta since the target last saw* the conversation, plus images from the
-  missed user messages as attachments of the new prompt.
-- Reasoning, tool-call state and attachments are not carried. The user's
-  new request is never truncated.
+Small transfers keep native tool pairs and images. For a larger transfer or
+long tool output the agent gets a labeled selection of earlier exchanges.
+It favors the latest human request, latest answer, opening request, recent
+events and a checkpoint. A fresh session can use Claude's compact summary
+only on the recorded resume point's parent chain. Returning sessions only get
+the missed turns. Command output contributes at most the last 2,000 characters.
+Other tool activity is referenced by name and ID. The full transcript remains
+available through `exo history ID --full`.
 
-Exocortex differs because it is not only a CLI front end: half its providers
-are plain APIs it calls itself, with Exocortex's own tool loop. So the
-canonical history is the source of truth and is translated natively for
-those, which carries far more than a text handoff (real tool calls and
-results, images). For agent CLIs it does what T3 Code's delta handoff does,
-with real image blocks and tool calls kept in the transcript instead of
-dropped. Instead of a fixed budget it relies on the context bounds it
-already has: Claude Code and Gemini have 1M windows and compact their own
-sessions; for API providers the normal pre-turn compaction applies, and
-replay over twice the window refuses rather than truncating silently. Only a
-chat an agent held compacted in its own session (Codex, Claude Code, Gemini)
-goes on from a cut history then, and says so (`lostSessionInput`): when that
-session is lost, or when `/model` moves the chat to another agent. The
-one thing nothing else can read, an OpenAI-native checkpoint, is translated
-by the model that can.
+The selection exists for that request only. It leaves the saved checkpoint,
+resume points and rewind history alone. A failed resume can request a fresh
+selection from the whole conversation. Same-provider recovery, explicit
+`/compact`, stateless API replay and opaque checkpoint conversion still use
+their existing paths.
 
 ## Tests
 
+- `daemon/src/session-handoff.test.ts` and `claude-code-compaction.cases.ts`:
+  selection limits, prompt preservation, branch ancestry and provider switches.
 - `daemon/src/providers/handoff.test.ts`: provenance, transcripts with
   images, the image cap, Claude Code and Antigravity prompts, tool-call
   pairing for OpenAI and chat completions, and the checkpoint rewrite.

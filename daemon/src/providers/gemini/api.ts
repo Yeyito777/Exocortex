@@ -115,8 +115,8 @@ async function runAgentTurn(convId: string, messages: ApiMessage[], model: Model
       await live.initialize();
       const loaded = await live.openSession(plan.resume?.sessionId ?? null);
       if (loaded && plan.resume) live.head = plan.resume.mark;
-      // A session that could not be loaded saw nothing: send the whole history.
-      if (!loaded) pending = messages;
+      // The fallback session has seen nothing, even on a return to Gemini.
+      if (!loaded && plan.resume) pending = await options.wholeHistory?.(messages) ?? messages;
     } catch (error) {
       live.close("it failed to start");
       throw translateAcpError(error);
