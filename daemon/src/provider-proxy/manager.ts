@@ -487,8 +487,12 @@ export class ProviderProxyManager {
   async consumeReset(provider: ProxyableProviderId): Promise<{ outcome: string; windowsReset: number; remainingResets?: number }> {
     const link = this.linkFor(provider);
     if (!link) throw new Error(`${PROVIDER_LABELS[provider]} is not proxied.`);
+    const expected = link.remote[provider]?.accountScope;
     await this.checkRoute(provider, link, undefined, current => link.waitReady(READY_TIMEOUT_MS, current));
     this.requireCurrent(provider, link);
+    if (expected && link.remote[provider]?.accountScope !== expected) {
+      throw new Error(`The ${PROVIDER_LABELS[provider]} account changed on ${link.alias} while reconnecting. No reset was sent.`);
+    }
     return link.consumeReset(provider);
   }
 

@@ -205,11 +205,17 @@ describe("remote credentials for /proxy", () => {
     expect(calls).toEqual([{}, { forceRefresh: true }]);
   });
 
+  test("a proxy reset with an obsolete account scope is refused before verification", async () => {
+    const auth = createLocalUpstreamAuth();
+    await expect(auth.consumeReset("openai", "previous")).rejects.toThrow(/account changed/i);
+  });
+
   test("a daemon that proxies a provider itself does not relay it", async () => {
     setProviderProxyRoute("openai", { provider: "openai", alias: "elsewhere", baseUrl: "http://127.0.0.1:1/openai", token: "t".repeat(32) });
     const auth = createLocalUpstreamAuth({ openaiSession: async () => ({ accessToken: "x", accountId: null }) });
     await expect(auth.headers("openai", "u", { afterRejection: false, clientHeaders: {} })).rejects.toThrow("sends openai through /proxy itself");
     expect(await auth.status("openai")).toMatchObject({ loggedIn: false, error: expect.stringContaining("through /proxy itself") });
+    await expect(auth.consumeReset("openai")).rejects.toThrow("sends openai through /proxy itself");
   });
 
   test("upstream origins are the provider APIs; a mock origin is honored only in test processes", () => {

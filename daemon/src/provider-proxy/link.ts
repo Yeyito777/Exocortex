@@ -509,7 +509,10 @@ export class ProviderProxyLink {
   async consumeReset(provider: ProxyableProviderId): Promise<{ outcome: string; windowsReset: number; remainingResets?: number }> {
     this.pendingActions++;
     try {
-      const event = await this.request({ type: "provider_proxy_consume_reset", reqId: randomUUID(), provider }, "provider_proxy_consume_reset_result");
+      const event = await this.request({
+        type: "provider_proxy_consume_reset", reqId: randomUUID(), provider,
+        expectedAccountScope: this.remote[provider]?.accountScope ?? undefined,
+      }, "provider_proxy_consume_reset_result");
       if (typeof event.error === "string") throw new Error(event.error);
       return event.result as { outcome: string; windowsReset: number; remainingResets?: number };
     } finally {

@@ -49,7 +49,7 @@ export interface UpstreamAuth {
   observeResponse?(provider: ProxyableProviderId, url: string, headers: Headers): void;
   /** Whether a provider can be served at all right now (logged in), for the request gate. */
   status(provider: ProxyableProviderId, options?: { refreshUsage?: boolean }): Promise<ProviderProxyRemoteStatus>;
-  consumeReset(provider: ProxyableProviderId): Promise<{ outcome: string; windowsReset: number; remainingResets?: number }>;
+  consumeReset(provider: ProxyableProviderId, expectedAccountScope?: string): Promise<{ outcome: string; windowsReset: number; remainingResets?: number }>;
 }
 
 /** Test-only upstream override: honored only in test processes, never in a normal daemon. */
@@ -331,7 +331,11 @@ export function createLocalUpstreamAuth(overrides: Partial<UpstreamCredentialSou
       };
     },
 
-    async consumeReset(provider) {
+    async consumeReset(provider, expectedAccountScope) {
+      if (isProviderProxied(provider)) throw new UpstreamAuthError(CHAINED_PROXY_ERROR(provider));
+      if (provider === "openai" && expectedAccountScope !== undefined && expectedAccountScope !== getChatGPTAccountScope()) {
+        throw new Error("The remote OpenAI account changed. No reset was sent.");
+      }
       const consume = getProviderAdapter(provider).usage.consumeReset;
       if (!consume) throw new Error(`Usage resets are not supported for ${provider}.`);
       return consume();

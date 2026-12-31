@@ -222,6 +222,41 @@ describe("/proxy manager", () => {
     expect(await manager.ready("anthropic")).toEqual(loggedIn);
   });
 
+  test("a reset queued during SSH reconnect stays with the account the user saw", async () => {
+    let accountScope = "first";
+    const redeemed: string[] = [];
+    const ssh = fakeSsh({ deps: { auth: stubAuth({
+      async status() { return { ...loggedIn, accountScope }; },
+      async consumeReset() {
+        redeemed.push(accountScope);
+        return { outcome: "reset", windowsReset: 1 };
+      },
+    }) } });
+    const { manager } = makeManager(ssh.spawn);
+    await manager.set("openai", "box");
+    ssh.spawned[0].kill();
+    accountScope = "second";
+    const result = await manager.consumeReset("openai").then(() => null, error => error.message);
+    expect(redeemed).toEqual([]);
+    expect(result).toMatch(/account changed/i);
+    expect(await manager.consumeReset("openai")).toMatchObject({ outcome: "reset" });
+    expect(redeemed).toEqual(["second"]);
+  });
+
+  test("a proxy reset carries the displayed account through SSH to the remote", async () => {
+    const scopes: Array<string | undefined> = [];
+    const ssh = fakeSsh({ deps: { auth: stubAuth({
+      async consumeReset(_provider, expectedAccountScope) {
+        scopes.push(expectedAccountScope);
+        return { outcome: "reset", windowsReset: 1 };
+      },
+    }) } });
+    const { manager } = makeManager(ssh.spawn);
+    await manager.set("openai", "box");
+    await manager.consumeReset("openai");
+    expect(scopes).toEqual([loggedIn.accountScope!]);
+  });
+
   test("a confirmed reset does not wait for a stalled usage refresh after leaving a shared proxy", async () => {
     const checking = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();

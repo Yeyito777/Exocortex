@@ -239,6 +239,8 @@ export interface ProviderProxyConsumeResetCommand {
   type: "provider_proxy_consume_reset";
   reqId: string;
   provider: ProxyableProviderId;
+  /** Last observed account for this reset. Older daemons omit it. */
+  expectedAccountScope?: string;
 }
 
 /**

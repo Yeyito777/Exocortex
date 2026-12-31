@@ -165,7 +165,7 @@ export class ProviderProxyEndpoint {
         void this.status(command.reqId, command.provider, command.refreshUsage === true);
         return;
       case "provider_proxy_consume_reset":
-        void this.consumeReset(command.reqId, command.provider);
+        void this.consumeReset(command.reqId, command.provider, command.expectedAccountScope);
         return;
       case "provider_proxy_accounts":
         this.handleAccounts(command.reqId, command.provider, command.watch);
@@ -224,13 +224,13 @@ export class ProviderProxyEndpoint {
     }
   }
 
-  private async consumeReset(reqId: string, provider: unknown): Promise<void> {
+  private async consumeReset(reqId: string, provider: unknown, expectedAccountScope?: string): Promise<void> {
     if (!isProxyableProvider(provider)) {
       this.transport.send({ type: "provider_proxy_consume_reset_result", reqId, error: `Unknown /proxy provider: ${String(provider)}` });
       return;
     }
     try {
-      const result = await this.auth.consumeReset(provider);
+      const result = await this.auth.consumeReset(provider, expectedAccountScope);
       if (!this.closed) this.transport.send({ type: "provider_proxy_consume_reset_result", reqId, result });
     } catch (error) {
       if (!this.closed) this.transport.send({ type: "provider_proxy_consume_reset_result", reqId, error: errorMessage(error) });

@@ -308,6 +308,11 @@ passes, so the daemon reads exactly what was checked:
 
 ## Wire protocol
 
+OpenAI usage resets include the last observed `expectedAccountScope` when
+available. A reconnect that reports a different account cancels a pending
+reset. The receiving daemon also checks the account before spending a reset.
+Older daemons omit or ignore this field, so update both ends for both checks.
+
 Messages and the allowlist: `shared/src/provider-proxy.ts`. A link starts with
 `provider_proxy_hello`, which also stops the remote from sending that
 connection its broadcasts; then `provider_proxy_open` / `_ws_send` / `_cancel`
