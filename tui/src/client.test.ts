@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, jest, test } from "bun:test";
 import { createServer, type Server } from "net";
 import { unlinkSync } from "fs";
 import { DaemonClient } from "./client";
@@ -217,6 +217,31 @@ describe("DaemonClient request-scoped events", () => {
 });
 
 describe("DaemonClient commands", () => {
+  test("a late failure after an image timeout stays out of chat and leaves the retry alone", async () => {
+    const events: unknown[] = [];
+    const client = new DaemonClient(event => events.push(event));
+    const wire = client as any;
+    const writes: { reqId: string }[] = [];
+    wire.socket = { write: (line: string) => writes.push(JSON.parse(line)) };
+    wire._connected = true;
+    const request = { imageId: "a".repeat(64), format: "png" as const, width: 10, height: 10 };
+    jest.useFakeTimers();
+    try {
+      const first = client.getImage(request);
+      jest.advanceTimersByTime(30_000);
+      await expect(first).rejects.toThrow("timed out");
+      const retry = client.getImage(request);
+      for (const reqId of [writes[0]!.reqId, "image_another_client"]) {
+        wire.onData(JSON.stringify({ type: "error", reqId, message: "image not found" }) + "\n");
+      }
+      wire.onData(JSON.stringify({ type: "image_data", reqId: writes[1]!.reqId, ...request, base64: "AQID" }) + "\n");
+      await expect(retry).resolves.toMatchObject({ base64: "AQID" });
+      expect(events).toEqual([{ type: "error", reqId: "image_another_client", message: "image not found" }]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   test("failed reconnects don't replay abandoned image previews alongside their retry", async () => {
     const client = new DaemonClient(() => {});
     const internal = client as any;

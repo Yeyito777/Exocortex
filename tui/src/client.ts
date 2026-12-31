@@ -203,6 +203,8 @@ export class DaemonClient {
   private llmCallbacks = new Map<string, { onSuccess: LlmCompleteCallback; onError?: LlmErrorCallback }>();
   // A switch retires the old transport before its asynchronous close event.
   private readonly switchedAway = new WeakSet<ClientTransport>();
+  // A preview can time out before its error arrives. Only suppress our own late replies.
+  private readonly imageRequestPrefix = `image_${randomUUID()}_`;
   private imageCallbacks = new Map<string, { resolve: (event: ImageDataEvent) => void; reject: (error: Error) => void }>();
   private transcriptionCallbacks = new Map<string, { onSuccess: TranscriptionCallback; onError?: TranscriptionErrorCallback }>();
   // Upload/ack is not completion. Recover ambiguous ASR requests after an
@@ -1541,7 +1543,7 @@ export class DaemonClient {
 
   /** Fetch an image preview (see GetImageCommand). Rejects on error, disconnect, or after 30 s. */
   getImage(request: Omit<GetImageCommand, "type" | "reqId">): Promise<ImageDataEvent> {
-    const reqId = `image_${++this.nextReqId}_${Date.now()}`;
+    const reqId = `${this.imageRequestPrefix}${++this.nextReqId}`;
     return new Promise<ImageDataEvent>((resolve, reject) => {
       const fail = (error: Error) => {
         clearTimeout(timer);
@@ -2052,9 +2054,8 @@ export class DaemonClient {
           this.imageCallbacks.get(event.reqId)?.resolve(event);
           this.imageCallbacks.delete(event.reqId);
           handledByCallback = true;
-        } else if (event.type === "error" && event.reqId && this.imageCallbacks.has(event.reqId)) {
-          this.imageCallbacks.get(event.reqId)!.reject(new Error(event.message));
-          this.imageCallbacks.delete(event.reqId);
+        } else if (event.type === "error" && event.reqId?.startsWith(this.imageRequestPrefix)) {
+          this.imageCallbacks.get(event.reqId)?.reject(new Error(event.message));
           handledByCallback = true;
         } else if (event.type === "llm_complete_result" && event.reqId) {
           const cbs = this.llmCallbacks.get(event.reqId);
