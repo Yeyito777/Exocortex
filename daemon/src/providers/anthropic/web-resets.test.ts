@@ -4,6 +4,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { writeExocortexConfig } from "@exocortex/shared/config";
 import { runtimeDir } from "@exocortex/shared/paths";
+import { connectivity } from "../../connectivity";
 import { log } from "../../log";
 import { clearProviderAuth, saveProviderAuth } from "../../store";
 import { addClaudeAccount, setClaudeAccountsFileForTests } from "./accounts";
@@ -159,6 +160,20 @@ describe("polling", () => {
     await refreshWebResets([main], NOW + 2 * WEB_RESETS_POLL_MS);
     await refreshWebResets([main], NOW + 2 * WEB_RESETS_POLL_MS + 60_000);
     expect(requests).toHaveLength(3);
+  });
+
+  test("a known outage does not consume the first poll interval after boot", async () => {
+    enable();
+    const online = spyOn(connectivity, "isOnline").mockReturnValue(false);
+    try {
+      expect(await refreshWebResets([main], NOW)).toBe(false);
+      expect(requests).toHaveLength(0);
+      online.mockReturnValue(true);
+      expect(await refreshWebResets([main], NOW + 35_000)).toBe(true);
+      expect(requests).toHaveLength(1);
+    } finally {
+      online.mockRestore();
+    }
   });
 
   test("concurrent refreshes share one request", async () => {

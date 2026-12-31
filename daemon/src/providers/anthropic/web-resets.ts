@@ -30,6 +30,7 @@
  * quietly on the Accounts screen.
  */
 
+import { connectivity } from "../../connectivity";
 import { runCommand } from "../../commands";
 import { existsSync } from "fs";
 import { readExocortexConfig } from "@exocortex/shared/config";
@@ -284,7 +285,9 @@ export async function refreshWebResets(accounts: WebResetsAccount[], now = Date.
     if (typeof account.org !== "string" || !ORG_RE.test(account.org)) continue;
     const running = polls.get(account.id);
     if (running) { runs.push(running); continue; }
-    if (!webResetsDue(account.id, now)) continue;
+    // A known outage at boot should leave the first poll due. A request
+    // actually attempted still waits the full interval on any failure.
+    if (!webResetsDue(account.id, now) || !connectivity.isOnline()) continue;
     const run = poll(account, account.org.toLowerCase(), now).catch(() => false).finally(() => polls.delete(account.id));
     polls.set(account.id, run);
     runs.push(run);

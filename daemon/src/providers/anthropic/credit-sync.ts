@@ -22,6 +22,7 @@
  * again is reported (`signInNeeded`), never signed in here.
  */
 
+import { connectivity, type ConnectivityMonitor } from "../../connectivity";
 import { runCommand } from "../../commands";
 import { existsSync, readFileSync } from "fs";
 import { join } from "path";
@@ -529,11 +530,19 @@ export function syncConsoleCredits(keys: readonly SyncKey[], options: { event?: 
 
 let timer: ReturnType<typeof setInterval> | null = null;
 let firstSync: ReturnType<typeof setTimeout> | null = null;
+let unsubscribe: (() => void) | null = null;
 
 /** Sync shortly after start, then whenever an organization is an hour past its last try. */
-export function startCreditSync(keys: () => readonly SyncKey[]): void {
+export function startCreditSync(keys: () => readonly SyncKey[], monitor: ConnectivityMonitor = connectivity): void {
   stopCreditSync();
-  const tick = () => { void syncConsoleCredits(keys()).catch(() => undefined); };
+  // A known outage at boot would otherwise spend an organization's hourly
+  // attempt before the Console can load. Keep just one deferred timer tick.
+  let deferred = false;
+  const tick = () => {
+    deferred = !monitor.isOnline();
+    if (!deferred) void syncConsoleCredits(keys()).catch(() => undefined);
+  };
+  unsubscribe = monitor.subscribe(({ online }) => { if (online && deferred) tick(); });
   firstSync = setTimeout(tick, FIRST_SYNC_DELAY_MS);
   timer = setInterval(tick, TICK_MS);
   (firstSync as { unref?: () => void }).unref?.();
@@ -541,6 +550,8 @@ export function startCreditSync(keys: () => readonly SyncKey[]): void {
 }
 
 export function stopCreditSync(): void {
+  unsubscribe?.();
+  unsubscribe = null;
   if (timer) clearInterval(timer);
   if (firstSync) clearTimeout(firstSync);
   timer = firstSync = null;

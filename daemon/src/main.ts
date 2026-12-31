@@ -48,6 +48,7 @@ import { startWatchdog, stopWatchdog } from "./watchdog";
 import { keepFilesInMemory } from "@exocortex/shared/kept-files";
 import { startCommandWorker, stopCommandWorker } from "./commands";
 import { job, mark, startFreezeMonitor, stopFreezeMonitor } from "./freeze-monitor";
+import { stopCreditSync } from "./providers/anthropic/credit-sync";
 import { startApiCreditSync } from "./providers/anthropic/api-credits";
 import { onDaemonUpdateStatusChange, startDaemonUpdateStatus, stopDaemonUpdateStatus } from "./update-status";
 import { connectivity } from "./connectivity";
@@ -213,6 +214,7 @@ async function startDaemon(): Promise<void> {
       stopFreezeMonitor();
       stopDaemonUpdateStatus();
       stopProviderRecovery();
+      stopCreditSync();
       connectivity.stop();
       stopExternalNotificationSoftWakeService();
       stopChronoService();

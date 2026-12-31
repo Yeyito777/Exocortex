@@ -1,9 +1,11 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { writeExocortexConfig } from "@exocortex/shared/config";
 import { runtimeDir } from "@exocortex/shared/paths";
+import { ConnectivityMonitor } from "../../connectivity";
+import { FakeClock, flush, scriptedProbe } from "../../connectivity-test-helpers";
 import { log } from "../../log";
 import { API_CREDIT_ACCOUNT_KEY_PREFIX, apiCreditAccountCredits, apiCreditConfig, apiCreditsUsage, refreshApiCreditSecrets, setApiCreditSecretsForTests } from "./api-credits";
 import {
@@ -15,6 +17,8 @@ import {
   drawDown,
   parseConsoleCredits,
   setCreditSyncForTests,
+  startCreditSync,
+  stopCreditSync,
   syncConsoleCredits,
   syncedBalance,
   vimbrowserConsoleFetcher,
@@ -263,6 +267,29 @@ describe("balances from the last sync", () => {
     expect(pool).toMatchObject({ balanceUsd: 699.99, grantedUsd: 700, approximate: false });
     expect(pool.grants).toHaveLength(2);
   });
+});
+
+test.each(["reconnect", "stop"])("the first scheduled balance read during an outage waits for the network (%s)", async mode => {
+  const monitor = new ConnectivityMonitor({ clock: new FakeClock(), probe: scriptedProbe(false) });
+  await monitor.check();
+  const timers = spyOn(globalThis, "setTimeout");
+  try {
+    startCreditSync(keys, monitor);
+    const tick = timers.mock.calls[0][0] as () => void;
+    tick();
+    tick();
+    await flush();
+    expect(requests).toHaveLength(0);
+    expect(creditSyncDue(MAIN_ORG, false)).toBe(true);
+    if (mode === "stop") stopCreditSync();
+    monitor.reportSuccess();
+    await flush();
+    expect(requests).toHaveLength(mode === "stop" ? 0 : 2);
+  } finally {
+    timers.mockRestore();
+    stopCreditSync();
+    monitor.stop();
+  }
 });
 
 describe("failed syncs", () => {
