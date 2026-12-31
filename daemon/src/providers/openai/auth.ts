@@ -738,10 +738,10 @@ function cachedVerifiedSessionFor(stored: StoredOpenAIAuth): VerifiedOpenAISessi
  * forwarder's secret, which the remote replaces with its own token, and the
  * remote's account scopes replayed reasoning.
  */
-async function proxiedSession(): Promise<VerifiedOpenAISession | null> {
+async function proxiedSession(signal?: AbortSignal): Promise<VerifiedOpenAISession | null> {
   const route = providerProxyRoute("openai");
   if (!route) return null;
-  const remote = await providerProxyReady("openai");
+  const remote = await providerProxyReady("openai", signal);
   return { kind: "chatgpt", accessToken: route.token, accountId: null, accountKey: proxiedAccountKey(remote.accountScope, route.alias) };
 }
 
@@ -754,8 +754,8 @@ function proxiedAccountKey(remoteScope: string | null | undefined, alias: string
  * login is current. `chatgptOnly` is for ChatGPT-backend features (usage
  * windows, transcription, image generation, /proxy) that an API key cannot use.
  */
-export async function getVerifiedSession(opts: { forceRefresh?: boolean; chatgptOnly?: boolean } = {}): Promise<VerifiedOpenAISession> {
-  const proxied = await proxiedSession();
+export async function getVerifiedSession(opts: { forceRefresh?: boolean; chatgptOnly?: boolean; proxySignal?: AbortSignal } = {}): Promise<VerifiedOpenAISession> {
+  const proxied = await proxiedSession(opts.proxySignal);
   if (proxied) return proxied;
   if (opts.chatgptOnly) return getVerifiedChatGPTSession(opts);
   const apiKey = loadOpenAIApiKey();

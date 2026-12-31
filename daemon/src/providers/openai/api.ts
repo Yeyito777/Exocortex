@@ -1355,7 +1355,7 @@ async function getVerifiedSessionWithRetries(
 
   while (true) {
     try {
-      return await getVerifiedSession(opts);
+      return await getVerifiedSession({ ...opts, proxySignal: signal });
     } catch (err) {
       if (signal?.aborted || isAbortLikeError(err) || isNonRetryableProviderError(err) || isOpenAIAuthFailure(err)) throw err;
       if (retryAttempt < MAX_RETRIES) {

@@ -13,6 +13,7 @@ import { appendMessages, create } from "../conversations";
 import { claudeProcessOptions } from "../providers/anthropic/cli";
 import { requireSubscriptionAuth } from "../providers/anthropic/auth";
 import { claudeSessionKey } from "../providers/anthropic/session";
+import { createOpenAITurnSession } from "../providers/openai/api";
 import { getCurrentAccountKey, getVerifiedSession } from "../providers/openai/auth";
 import { CHATGPT_BASE_URL, OPENAI_CODEX_RESPONSES_URL, OPENAI_CODEX_RESPONSES_WS_URL } from "../providers/openai/constants";
 import { hostToolDefs } from "../providers/anthropic/host-tools";
@@ -286,7 +287,7 @@ describe("/proxy manager", () => {
     expect(link.hasActiveWork).toBe(false);
   });
 
-  test("a drop while rechecking a remote login lets the turn resume on the next connection", async () => {
+  async function stallOpenAILoginCheck() {
     const checking = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     let hold = false;
@@ -302,13 +303,38 @@ describe("/proxy manager", () => {
     const link = manager.linkFor("openai")!;
     link.remote.openai = { ...loggedIn, loggedIn: false };
     hold = true;
+    return { manager, link, ssh, checking, release, allowNewChecks() { hold = false; } };
+  }
+
+  test("Stop interrupts OpenAI session verification on a stalled proxy without disrupting other turns", async () => {
+    const { manager, ssh, checking, release, allowNewChecks } = await stallOpenAILoginCheck();
+    const controller = new AbortController();
+    const turn = createOpenAITurnSession();
+    const result = turn.getVerifiedRequestSession({ onText() {}, onThinking() {} }, controller.signal)
+      .then(() => "accepted", error => error.name);
+    try {
+      await checking.promise;
+      controller.abort();
+      expect(await Promise.race([result, new Promise(resolve => setImmediate(() => resolve("waiting")))])).toBe("AbortError");
+      allowNewChecks();
+      expect(await manager.ready("openai")).toEqual(loggedIn);
+      expect(ssh.spawned).toHaveLength(1);
+    } finally {
+      release.resolve();
+      await result;
+      turn.destroy();
+    }
+  });
+
+  test("a drop while rechecking a remote login lets the turn resume on the next connection", async () => {
+    const { link, ssh, checking, release, allowNewChecks } = await stallOpenAILoginCheck();
     const waits: string[] = [];
     const session = runWithProxyLinkWait(new RetryableStreamAbortController(), () => getVerifiedSession(), {
       alias: () => link.alias, connect: signal => link.waitReady(2_000, signal),
     }, { start: alias => waits.push(alias), end: () => waits.push("end") }, { delaysMs: [1], budgetMs: 2_000 });
     try {
       await checking.promise;
-      hold = false;
+      allowNewChecks();
       ssh.spawned[0].kill();
       expect((await session).accountKey).toBe("proxy:" + loggedIn.accountScope);
       expect(waits).toEqual(["box", "end"]);
