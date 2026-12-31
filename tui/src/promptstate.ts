@@ -11,6 +11,7 @@ import { commitInsertSession, markInsertEntry, pushUndo } from "./undo";
 
 /** Clear the prompt buffer and reset cursor. */
 export function clearPrompt(state: RenderState): void {
+  state.voiceDraft = undefined;
   state.inputBuffer = "";
   state.cursorPos = 0;
   state.promptCurswant = null;

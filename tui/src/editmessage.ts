@@ -12,6 +12,7 @@
 import { isPendingAuthEcho, recallWaitingMessage } from "./pendingauth";
 import { isClientOnlyHistoryRow, isOfflineSend, reviewedPrompt } from "./sendecho";
 import { samePendingVoiceEcho } from "./pendingvoice";
+import { restoreVoiceDraft } from "./voicedraft";
 import { waitingQuote } from "./chatreply";
 import type { KeyEvent } from "./input";
 import { voiceText, voiceIds, isQueuedObligation, type UserMessage } from "./messages";
@@ -342,6 +343,7 @@ export function confirmEditMessage(state: RenderState): EditConfirmResult {
   commitInsertSession(state.undo, state.inputBuffer);
   if (state.inputBuffer !== text) pushUndo(state.undo, state.inputBuffer, state.cursorPos);
   state.inputBuffer = text;
+  restoreVoiceDraft(state, target);
   state.cursorPos = text.length;
   focusPrompt(state);
   markInsertEntry(state.undo, state.inputBuffer, state.cursorPos);

@@ -509,6 +509,8 @@ export interface RenderState {
   voicePrompt: VoicePromptState | null;
   /** Completed recordings still being transcribed inline in the prompt. */
   voicePromptJobs: VoicePromptState[];
+  /** Unedited dictation in this exact prompt, including a recalled refusal. */
+  voiceDraft?: { buffer: string; convId: string | null; spans: import("./voicedraft").DictationSpan[] };
   nativeAudio: boolean;
   voiceTranscript?: (id: string) => string | undefined;
   /** Submitted voice transcription placeholder rendered as a local user message. */

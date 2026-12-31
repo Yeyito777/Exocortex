@@ -5,6 +5,7 @@ import { voiceIds, type VoiceClip, outstandingToolCallIds, type AIMessage, type 
  * Both transports carry the same JSON-lines protocol.
  */
 
+import { refusedVoiceClips } from "./voicedraft";
 import { admitsPrompt } from "./send-receipt";
 import { stallSpan } from "./stallprofile";
 import { connect } from "net";
@@ -1336,6 +1337,7 @@ export class DaemonClient {
       folderId?: string | null;
       waitTarget?: QueueWaitTarget;
       replyTo?: string;
+      voiceClips?: VoiceClip[];
     } = {},
   ): void {
     const deliveryEpoch = this.socket && options.queueId && options.createdAt === undefined && this.directSendPeers.get(this.socket);
@@ -1866,8 +1868,10 @@ export class DaemonClient {
       // can settle the same id after delivery, without a successful removal.
       for (const [key, { command, sequence }] of this.unresolvedQueueCommands) {
         if (command.reqId !== event.reqId) continue;
-        if (event.type === "error") this.unresolvedQueueCommands.delete(key);
-        else if (command.type === "unqueue_message" && command.requirePresent) {
+        if (event.type === "error") {
+          if (command.type === "queue_message" && command.voiceClips) refusedVoiceClips.set(event, command.voiceClips);
+          this.unresolvedQueueCommands.delete(key);
+        } else if (command.type === "unqueue_message" && command.requirePresent) {
           this.unresolvedQueueCommands.delete(key);
           // Do not resurrect the prompt on a disconnect between this ack
           // and the targeted queue snapshot.
@@ -1932,6 +1936,10 @@ export class DaemonClient {
         }
         if (event.type === "ack") return false;
       } else if (event.type !== "ack" && event.type !== "error") return false;
+      if (event.type === "error") {
+        const prompt = pending.command.type === "new_conversation" ? pending.command.initialMessage : pending.command;
+        if (prompt?.voiceClips) refusedVoiceClips.set(event, prompt.voiceClips);
+      }
       this.unresolvedSendCommands.delete(event.reqId);
       return event.type === "conversation_info";
     }

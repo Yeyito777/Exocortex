@@ -111,6 +111,7 @@ import { activeDurableSleepMetadataStartedAt, focusedInlineSleepStartedAt, inlin
 import { msUntilLiveChronoChange } from "./chronocalls";
 import type { DaemonShutdownMode, Event, MachineResources, QueueTiming } from "./protocol";
 import { createVoiceInputController, type SubmittedVoiceTranscription, type VoiceInputController } from "./voiceinput";
+import { keepVoiceDraft, restoreVoiceDraft } from "./voicedraft";
 import { prepareVoiceRecorder } from "./voice";
 import { editItemLooksLikePendingVoiceSubmission, pendingVoicePreviewTextsMatch, pendingVoiceSubmissionsMatch, removePendingVoiceEchoes } from "./pendingvoice";
 import { startReplayConversation } from "./replay";
@@ -279,8 +280,8 @@ const currentEdit = () => state.convId ? pendingEdits.get(state.convId) : undefi
 // Ctrl-W puts the queue entry in the prompt immediately. An Enter typed
 // before the reply must not race the delivery it is trying to replace.
 function promptSnapshot() {
-  const { inputBuffer, cursorPos, pendingImages, replyTarget } = state;
-  return { inputBuffer, cursorPos, pendingImages: pendingImages.slice(), replyTarget };
+  const { inputBuffer, cursorPos, pendingImages, replyTarget, voiceDraft } = state;
+  return { inputBuffer, cursorPos, pendingImages: pendingImages.slice(), replyTarget, voiceDraft };
 }
 type PromptSnapshot = ReturnType<typeof promptSnapshot>;
 function stillInPrompt(prompt: PromptSnapshot): boolean {
@@ -2343,10 +2344,12 @@ function failPendingVoiceTranscription(
   submission: SubmittedVoiceTranscription, reason: string, recovery: string, alreadyReported = false,
 ): void {
   const visible = isPendingVoiceVisible(submission);
-  const occupied = state.inputBuffer || state.pendingImages.length || state.replyTarget || state.queuePrompt;
+  const occupied = state.inputBuffer || state.pendingImages.length || state.replyTarget || state.queuePrompt
+    || state.voicePrompt || state.voicePromptJobs.length;
   pendingVoiceSubmissions.delete(submission);
   removePendingVoiceEcho(submission);
   const message = { ...submission.message, text: recovery };
+  keepVoiceDraft(message, submission.voiceClips);
   if (voiceChatGone(submission)) {
     state.keptDrafts.set(message, null);
   } else if (visible ? occupied : !submission.convId) {
@@ -2357,8 +2360,9 @@ function failPendingVoiceTranscription(
   } else if (submission.convId) {
     restoreRefusedPrompt(state, { convId: submission.convId, startedAt: submission.startedAt, message }, reason);
   } else {
-    state.inputBuffer = recovery;
-    state.cursorPos = recovery.length;
+    state.inputBuffer = message.text;
+    state.cursorPos = message.text.length;
+    restoreVoiceDraft(state, message);
     state.pendingImages.push(...(submission.images ?? []));
   }
   if (!alreadyReported) {
