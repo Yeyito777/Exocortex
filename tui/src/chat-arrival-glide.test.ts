@@ -72,8 +72,11 @@ describe("a message landing in the chat while he reads the last one", () => {
       for (let i = 0; i < 3; i++) screen.feed(captureRender(state));
       const { out, drawn } = arrive(state, para("New", n));
       const moves = glides(out);
-      expect(moves).toHaveLength(1);
-      expect(Number(/;(\d+)\x1b/.exec(moves[0]![0]!)![1])).toBeGreaterThanOrEqual(200);
+      // One move of two parts (addTerm): slow, and starting at rest.
+      expect(moves).toHaveLength(2);
+      expect(Number(/;(\d+)\x1b/.exec(moves[0]![0]!)![1])).toBeGreaterThanOrEqual(340);
+      const way = drawn.get("Cpu line 7")!;
+      expect(way[1]! - way[7]!).toBeLessThan(0.1 * (n === 30 ? 36 : 2 * n) + 0.1);
       // The line he was on starts where it was and never jumps.
       for (const name of ["Cpu line 0", "Cpu line 7", "New line 0"]) {
         const move = steps(drawn.get(name)!);

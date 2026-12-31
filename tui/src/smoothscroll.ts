@@ -21,10 +21,10 @@ export const SMOOTH_SCROLL_DURATION_MS = 100;
 /**
  * A message landing in the chat moves what he may be reading: slow enough
  * for the eye to follow the line, longer for a longer way (a 100 ms scroll
- * glide over half a pane reads as a jump).
+ * glide over half a pane reads as a jump). It also starts softly (addTerm).
  */
 export function arrivalDurationMs(rows: number): number {
-  return Math.min(450, 200 + 10 * Math.abs(rows));
+  return Math.min(450, 330 + 10 * Math.abs(rows));
 }
 /** Longest wait between checks while a glide moves (the next row is scheduled for when it is due). */
 export const SMOOTH_SCROLL_FRAME_MS = 16;
@@ -86,7 +86,7 @@ export function movePayload(deltaRows: number, easeRows = 0, ms = SMOOTH_SCROLL_
   const ease = Math.round(easeRows * 1000);
   return ease === 0
     ? `${ESC}]2032;m;${delta}${ST}`
-    : `${ESC}]2032;m;${delta};${ease};${ms}${ST}`;
+    : `${ESC}]2032;m;${delta};${ease};${Math.round(ms)}${ST}`;
 }
 
 /**
@@ -168,9 +168,20 @@ export class SmoothScroller {
 
   private addTerm(rows: number, time: number): void {
     if (rows === 0) return;
-    const term = { rows, start: time, ms: this.glideMs };
-    this.terms.push(term);
-    this.unsent.push(term);
+    const add = (part: number, ms: number) => {
+      const term = { rows: part, start: time, ms };
+      this.terms.push(term);
+      this.unsent.push(term);
+    };
+    // A scroll answers a key at full speed. A message landing answers nothing:
+    // at full speed from the first frame it reads as a jump. The terminal only
+    // eases out, but 1.5 of the way minus 0.5 of it over a third of the time
+    // starts at rest, speeds up, then slows down, and never turns back.
+    if (this.glideMs === this.durationMs) add(rows, this.glideMs);
+    else {
+      add(rows * 1.5, this.glideMs);
+      add(rows * -0.5, this.glideMs / 3);
+    }
   }
 
   /** Terms not sent yet: they start when st receives them. */

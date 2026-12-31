@@ -72,8 +72,8 @@ different conversation or size, also ends any glide still in flight: the new
 rows never slide on with it.
 A message landing in Chat while he is at the bottom is the one exception with
 its own pace (`SmoothScroller.arrive`, `arrivalDurationMs`): the view starts on
-the rows he was reading and moves to where the message puts it in 220-450 ms,
-longer for a longer way, so his eye can follow the line (the 100 ms of a
+the rows he was reading and moves to where the message puts it in 340-450 ms,
+longer for a longer way and starting softly, so his eye can follow the line (the 100 ms of a
 scroll reads as a jump over half a pane). A message taller than the pane
 glides too, until its first row is on top. Scrolled up, nothing moves.
 `tui/src/chat-arrival-glide.test.ts`.
