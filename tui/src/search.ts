@@ -4,17 +4,17 @@
  * Implements vim-style / and ? search over the rendered chat history, plus a
  * small ":" command bar used for :noh.
  *
- * Search highlighting is line-based for rendering, while navigation uses a
- * flattened virtual buffer so matches map back to the history cursor cleanly.
+ * Both highlighting and navigation use the rendered lines. The bar accepts
+ * one line of input, so a hit always lies within one row.
  */
 
 import type { KeyEvent } from "./input";
 import { graphemeBoundaryAtOrAfter, nextGraphemeEnd, previousGraphemeStart } from "./graphemes";
 import type { RenderState, SearchState } from "./state";
 import { focusBtw, focusHistory } from "./state";
-import { ensureCursorVisible, stripAnsi } from "./historycursor";
+import { ensureCursorVisible, stripAnsi, type HistoryCursor } from "./historycursor";
 import { theme } from "./theme";
-import { findAllCaseInsensitiveMatchStarts, findCaseInsensitiveMatches, findNextSortedMatch } from "./searchutil";
+import { countCaseInsensitiveMatches, findCaseInsensitiveMatches } from "./searchutil";
 import { getViewportByWidth, padRightToWidth } from "./textwidth";
 import { resetPending } from "./vim/types";
 import { completeHistoryForNavigation } from "./historylayout";
@@ -30,80 +30,52 @@ export type SearchKeyResult =
   | { type: "handled" }
   | { type: "abort" };
 
-interface SearchIndex {
-  lines: string[];
-  buffer: string;
-  lowerBuffer?: string;
-  lineStarts: number[];
+interface SearchRow {
+  rendered: string;
+  lower: string;
+  /** Only needed to map offsets when lowercasing changes the length. */
+  expandedSource?: string;
 }
 
-// History renders may reuse and mutate a row array. Retain a shallow
-// snapshot only while typing, so streaming and reflow still invalidate it.
-const liveIndexes = new WeakMap<SearchState, { rows: string[]; index: SearchIndex }>();
+// Retain just the rows visited while typing. Check each row as we reach it:
+// a streaming render can replace rows in place.
+const liveRows = new WeakMap<SearchState, SearchRow[]>();
 
-function buildSearchIndex(state: RenderState): SearchIndex {
-  const { lines } = activeHistorySurface(state);
-  const search = state.search;
-  if (!search?.barOpen) return indexOf(lines);
-  const cached = liveIndexes.get(search);
-  if (cached && lines.length === cached.rows.length && lines.every((line, i) => line === cached.rows[i])) return cached.index;
-  const index = indexOf(lines);
-  liveIndexes.set(search, { rows: lines.slice(), index });
-  return index;
+function searchRow(rendered: string, row: number, cache?: SearchRow[]): SearchRow {
+  const cached = cache?.[row];
+  if (cached && cached.rendered === rendered) return cached;
+  const plain = stripAnsi(rendered);
+  const lower = plain.toLowerCase();
+  const result = { rendered, lower, expandedSource: lower.length !== plain.length ? plain : undefined };
+  if (cache) cache[row] = result;
+  return result;
 }
 
-function indexOf(rendered: readonly string[]): SearchIndex {
-  const lines = rendered.map((line) => stripAnsi(line));
-  const lineStarts: number[] = [];
-  let offset = 0;
-
-  for (let i = 0; i < lines.length; i++) {
-    lineStarts.push(offset);
-    offset += lines[i].length + 1; // joined newline
-  }
-
-  return { lines, buffer: lines.join("\n"), lineStarts };
-}
-
-function rowColToPos(index: SearchIndex, row: number, col: number): number {
-  if (index.lines.length === 0) return 0;
-  const safeRow = Math.max(0, Math.min(row, index.lines.length - 1));
-  const safeCol = Math.max(0, Math.min(col, index.lines[safeRow].length));
-  return index.lineStarts[safeRow] + safeCol;
-}
-
-function posToRowCol(index: SearchIndex, pos: number): { row: number; col: number } {
-  if (index.lines.length === 0) return { row: 0, col: 0 };
-
-  const clamped = Math.max(0, Math.min(pos, Math.max(0, index.buffer.length - 1)));
-  let row = 0;
-  for (let i = 1; i < index.lineStarts.length; i++) {
-    if (index.lineStarts[i] > clamped) break;
-    row = i;
-  }
-
-  const col = Math.max(0, Math.min(clamped - index.lineStarts[row], index.lines[row].length));
-  return { row, col };
-}
-
+/** Stop at the first hit in reading order. Wrap once, including the starting hit last. */
 function findNextMatch(
-  index: SearchIndex,
-  query: string,
-  fromPos: number,
-  direction: SearchDirection,
-): number | null {
-  const text = index.lowerBuffer ??= index.buffer.toLowerCase();
-  // When lowercasing changes the offsets, use the shared source mapping.
-  if (text.length !== index.buffer.length) {
-    return findNextSortedMatch(findAllCaseInsensitiveMatchStarts(index.buffer, query), fromPos, direction);
-  }
-  // A live preview needs only one hit, even if the first letter occurs
-  // hundreds of thousands of times.
+  lines: readonly string[], query: string, cursor: HistoryCursor | null, direction: SearchDirection, cache?: SearchRow[],
+): HistoryCursor | null {
+  if (!lines.length || !query) return null;
   const needle = query.toLowerCase();
   const forward = direction === "forward";
-  let match = forward ? text.indexOf(needle, fromPos + 1) : fromPos > 0 ? text.lastIndexOf(needle, fromPos - 1) : -1;
-  if (match === -1) match = forward ? text.indexOf(needle) : text.lastIndexOf(needle);
-  return match === -1 ? null : match;
+  let row = cursor ? Math.max(0, Math.min(cursor.row, lines.length - 1)) : forward ? 0 : lines.length - 1;
+  for (let step = 0; step < lines.length + (cursor ? 1 : 0); step++) {
+    const { lower, expandedSource } = searchRow(lines[row]!, row, cache);
+    const start = step === 0 && cursor ? Math.max(0, cursor.col) : forward ? -1 : Infinity;
+    let col: number;
+    // Reject misses with the fast forward scan before a more costly reverse or Unicode search.
+    if ((!forward || expandedSource !== undefined) && !lower.includes(needle)) col = -1;
+    else if (expandedSource !== undefined) {
+      const hits = findCaseInsensitiveMatches(expandedSource, query);
+      const hit = forward ? hits.find(m => m.from > start) : hits.findLast(m => m.from < start);
+      col = hit?.from ?? -1;
+    } else {
+      col = forward ? lower.indexOf(needle, start + 1) : start > 0 ? lower.lastIndexOf(needle, start - 1) : -1;
+    }
+    if (col !== -1) return { row, col };
+    row = (row + (forward ? 1 : lines.length - 1)) % lines.length;
+  }
+  return null;
 }
 
 /**
@@ -113,24 +85,31 @@ function findNextMatch(
  * whether it switched.
  */
 function showFoldedMatch(
-  state: RenderState, query: string, cursor: { row: number; col: number } | null, direction: SearchDirection, shownMatches: number,
+  state: RenderState, query: string, cursor: HistoryCursor | null, direction: SearchDirection, visible: HistoryCursor | null,
 ): boolean {
   if (state.chatFocus === "btw" || state.showTurnWork || state.showToolOutput) return false;
   const folded = { lines: state.historyLines, lineAnchors: state.historyLineAnchors };
   const full = historyWithTurnWork(state);
-  const fullIndex = indexOf(full.lines);
-  const matches = findAllCaseInsensitiveMatchStarts(fullIndex.buffer, query);
-  if (matches.length <= shownMatches) return false;
-  // A page of just tools or notices has no visible row to map from.
-  if (folded.lines.length) {
-    // The prompt follows the full history, including any trailing hidden work.
-    let from = fullIndex.buffer.length;
-    if (cursor) {
-      const row = mapHistoryRow(folded, full, Math.max(0, Math.min(cursor.row, folded.lines.length - 1))).row;
-      from = rowColToPos(fullIndex, row, cursor.col);
+  let from: HistoryCursor | null = null;
+  if (cursor && folded.lines.length) {
+    const row = Math.max(0, Math.min(cursor.row, folded.lines.length - 1));
+    from = { row: mapHistoryRow(folded, full, row).row, col: cursor.col };
+  }
+  const match = findNextMatch(full.lines, query, from, direction);
+  if (!match) return false;
+  if (visible) {
+    const mapped = mapHistoryRow(full, folded, match.row);
+    // A clipped notification can have an "exact" anchor on the same logical
+    // line even though the match is past its last visible wrap.
+    const hits = (line: string) => countCaseInsensitiveMatches(stripAnsi(line), query);
+    if (mapped.exact && full.lineAnchors[match.row]?.subIndex === folded.lineAnchors[mapped.row]?.subIndex) {
+      if (mapped.row === visible.row && match.col === visible.col) return false;
+      if (hits(full.lines[match.row]!) <= hits(folded.lines[mapped.row]!)) return false;
     }
-    const match = findNextSortedMatch(matches, from, direction);
-    if (match == null || mapHistoryRow(full, folded, posToRowCol(fullIndex, match).row).exact) return false;
+    // Different views can lay out the same text under different anchors.
+    // Only count hits in this ambiguous case, without collecting them all.
+    const count = (lines: string[]) => lines.reduce((n, line) => n + hits(line), 0);
+    if (count(full.lines) <= count(folded.lines)) return false;
   }
   preserveViewportAcrossViewChange(state, () => {
     state.showTurnWork = true;
@@ -139,8 +118,8 @@ function showFoldedMatch(
   return true;
 }
 
-function moveHistoryCursorToMatch(state: RenderState, pos: number, index: SearchIndex): void {
-  activeHistorySurface(state).setCursor(posToRowCol(index, pos));
+function moveHistoryCursorToMatch(state: RenderState, match: HistoryCursor): void {
+  activeHistorySurface(state).setCursor(match);
   ensureCursorVisible(state);
 }
 
@@ -169,13 +148,6 @@ function buildBarState(
     savedHistoryCursor: { ...surface.cursor },
     originChatFocus: state.chatFocus,
   };
-}
-
-function getSearchStartPos(search: SearchState, index: SearchIndex): number {
-  if (search.originChatFocus === "history" || search.originChatFocus === "btw") {
-    return rowColToPos(index, search.savedHistoryCursor.row, search.savedHistoryCursor.col);
-  }
-  return index.buffer.length;
 }
 
 function replaceBarInput(state: RenderState, nextInput: string, nextCursorPos: number): void {
@@ -222,13 +194,12 @@ function liveSearchToNearestMatch(state: RenderState): void {
     return;
   }
 
-  const index = buildSearchIndex(state);
-  if (!index.buffer.length) return;
-
-  const matchPos = findNextMatch(index, search.barInput, getSearchStartPos(search, index), search.direction);
-  if (matchPos == null) return;
-
-  moveHistoryCursorToMatch(state, matchPos, index);
+  const { lines } = activeHistorySurface(state);
+  let cache = liveRows.get(search);
+  if (!cache) liveRows.set(search, cache = new Array(lines.length));
+  const from = search.originChatFocus === "prompt" ? null : search.savedHistoryCursor;
+  const match = findNextMatch(lines, search.barInput, from, search.direction, cache);
+  if (match) moveHistoryCursorToMatch(state, match);
 }
 
 export function openSearchBar(state: RenderState, direction: SearchDirection): void {
@@ -255,7 +226,7 @@ export function closeSearchBar(state: RenderState, cancel: boolean): void {
     state.vim.mode = "normal";
   }
 
-  liveIndexes.delete(search);
+  liveRows.delete(search);
   search.barOpen = false;
   search.barInput = "";
   search.barCursorPos = 0;
@@ -281,22 +252,17 @@ export function jumpToSearchMatch(state: RenderState, direction: SearchDirection
   }
 
   if (state.chatFocus !== "btw") completeHistoryForNavigation(state);
-  let index = buildSearchIndex(state);
-  let matches = findAllCaseInsensitiveMatchStarts(index.buffer, search.query);
-
   const cursor = () => fromPrompt ? null : activeHistorySurface(state).cursor;
-  if (showFoldedMatch(state, search.query, cursor(), direction, matches.length)) {
-    index = buildSearchIndex(state);
-    matches = findAllCaseInsensitiveMatchStarts(index.buffer, search.query);
+  let match = findNextMatch(activeHistorySurface(state).lines, search.query, cursor(), direction, liveRows.get(search));
+  if (showFoldedMatch(state, search.query, cursor(), direction, match)) {
+    // Unfolding can remap the history cursor to a different row.
+    match = findNextMatch(activeHistorySurface(state).lines, search.query, cursor(), direction);
   }
-  // Unfolding can remap the history cursor to a different row.
-  const start = cursor();
-  const matchPos = findNextSortedMatch(matches, start ? rowColToPos(index, start.row, start.col) : index.buffer.length, direction);
-  if (matchPos == null) return false;
+  if (!match) return false;
 
   search.highlightsVisible = true;
   focusSearchSurface(state);
-  moveHistoryCursorToMatch(state, matchPos, index);
+  moveHistoryCursorToMatch(state, match);
   return true;
 }
 

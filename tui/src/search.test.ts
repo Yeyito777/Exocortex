@@ -115,6 +115,62 @@ describe("chat history search", () => {
     }
   });
 
+  test("search finds text past the cutoff of a folded notification", () => {
+    const previous = loadTurnWorkPreference();
+    const state = setupSearchState([{
+      role: "user", text: "[notification] Gmail · message\n" + "body ".repeat(500) + "last-needle",
+      metadata: { startedAt: 500, endedAt: 500, model: "gpt-6-astra", tokens: 0, automation: { kind: "external_notification" } },
+    }]);
+    expect(state.historyLines.join("")).not.toContain("last-needle");
+    state.chatFocus = "prompt";
+    try {
+      openSearchBar(state, "backward");
+      handleSearchBarKey(state, { type: "paste", text: "last-needle" });
+      handleSearchBarKey(state, { type: "enter" });
+      expect(stripAnsi(state.historyLines[state.historyCursor.row])).toContain("last-needle");
+    } finally {
+      saveTurnWorkPreference(previous);
+    }
+  });
+
+  test.each(["forward", "backward"] as const)("%s repeats stop reading history at a nearby hit", direction => {
+    const state = setupSearchState();
+    state.showTurnWork = true;
+    const lines = Array<string>(10_000).fill("a long line");
+    lines[4999] = lines[5001] = "İneedle";
+    state.historyLines = lines;
+    state.historyCursor = { row: 5000, col: 0 };
+    openSearchBar(state, direction);
+    handleSearchBarKey(state, { type: "paste", text: "needle" });
+    handleSearchBarKey(state, { type: "enter" });
+    let reads = 0;
+    state.historyLines = new Proxy(lines, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && /^\d+$/.test(prop)) reads++;
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    state.historyCursor = { row: 5000, col: 0 };
+    expect(jumpToSearchMatch(state, direction)).toBe(true);
+    expect(state.historyCursor).toEqual({ row: direction === "forward" ? 5001 : 4999, col: 1 });
+    expect(reads).toBeLessThan(10);
+  });
+
+  test.each(["forward", "backward"] as const)("%s wraps last to hits on the starting row, including overlaps", direction => {
+    const state = setupSearchState();
+    state.showTurnWork = true;
+    state.historyLines = ["before", "İaaa", "after"];
+    state.historyCursor = { row: 1, col: direction === "forward" ? 2 : 1 };
+    openSearchBar(state, direction);
+    handleSearchBarKey(state, { type: "paste", text: "aa" });
+    handleSearchBarKey(state, { type: "enter" });
+    expect(state.historyCursor).toEqual({ row: 1, col: direction === "forward" ? 1 : 2 });
+    state.historyLines[direction === "forward" ? 2 : 0] = "Aaa";
+    state.historyCursor = { row: 1, col: direction === "forward" ? 2 : 1 };
+    expect(jumpToSearchMatch(state, direction)).toBe(true);
+    expect(state.historyCursor).toEqual(direction === "forward" ? { row: 2, col: 0 } : { row: 0, col: 1 });
+  });
+
   test("a backward search from the prompt includes the last character", () => {
     const state = setupSearchState();
     state.historyLines = ["x x"];

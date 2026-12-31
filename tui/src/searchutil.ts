@@ -5,8 +5,6 @@
  * chat-history search and sidebar conversation search.
  */
 
-export type MatchDirection = "forward" | "backward";
-
 /** Unicode default lowercasing expands İ to i + combining dot. Map increasing
  * match positions back to the source without a table the size of the history.
  * Starts and ends need separate cursors because matches can overlap. */
@@ -40,34 +38,14 @@ function eachMatch(text: string, query: string, visit: (from: number, to: number
   }
 }
 
-export function findAllCaseInsensitiveMatchStarts(text: string, query: string): number[] {
-  const matches: number[] = [];
-  eachMatch(text, query, from => matches.push(from));
-  return matches;
+export function countCaseInsensitiveMatches(text: string, query: string): number {
+  let count = 0;
+  eachMatch(text, query, () => count++);
+  return count;
 }
 
 export function findCaseInsensitiveMatches(text: string, query: string): { from: number; to: number }[] {
   const matches: { from: number; to: number }[] = [];
   eachMatch(text, query, (from, to) => matches.push({ from, to }));
   return matches;
-}
-
-export function findNextSortedMatch(
-  matches: number[],
-  fromPos: number,
-  direction: MatchDirection,
-): number | null {
-  if (matches.length === 0) return null;
-
-  if (direction === "forward") {
-    for (const matchPos of matches) {
-      if (matchPos > fromPos) return matchPos;
-    }
-    return matches[0];
-  }
-
-  for (let i = matches.length - 1; i >= 0; i--) {
-    if (matches[i] < fromPos) return matches[i];
-  }
-  return matches[matches.length - 1];
 }
