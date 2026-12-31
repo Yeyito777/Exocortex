@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { createStartingBtw } from "../btw/state";
 import { handleFocusedKey } from "../focus";
 import { handleEvent } from "../events";
 import { handleSearchBarKey, jumpToSearchMatch, openCommandBar, openSearchBar } from "../search";
@@ -321,6 +322,20 @@ describe("elided history blocks", () => {
     requestElidedBlocksIfNeeded(state, daemon);
     answer(state, daemon, "blocks-1", requests[0]!);
     expect(state.showToolOutput || state.showToolOutputAfterLoad).toBe(true);
+  });
+
+  test.each(["command", "BTW search", "history search"])("only a history search fetches folded work while typing (%s)", bar => {
+    const state = foldedState();
+    const { daemon, requests } = fakeDaemon();
+    if (bar === "BTW search") {
+      state.btw = createStartingBtw("conv-1", "aside", "why?", state.provider, state.model, 100);
+      state.chatFocus = "btw";
+    }
+    if (bar === "command") openCommandBar(state);
+    else openSearchBar(state, "forward");
+    handleSearchBarKey(state, { type: "paste", text: "noh" });
+    requestElidedBlocksIfNeeded(state, daemon);
+    expect(requests).toHaveLength(bar === "history search" ? 1 : 0);
   });
 
   test("a folded search that may land in elided work runs once it is in", () => {

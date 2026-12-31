@@ -83,7 +83,7 @@ function lastMessageInView(state: RenderState): number {
 function needsElidedBlocks(state: RenderState): boolean {
   return state.showTurnWork || state.showToolOutput
     || state.unfoldAfterElidedLoad !== null || state.searchAfterElidedLoad !== null
-    || state.search?.barOpen === true;
+    || (state.search?.barOpen === true && state.search.barMode === "search" && state.search.originChatFocus !== "btw");
 }
 
 /**
