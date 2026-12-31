@@ -143,12 +143,17 @@ export function hasConfiguredCredentials(): boolean {
 export async function getVerifiedApiKey(): Promise<string> {
   const stored = loadStoredAuth();
   if (stored?.tokens?.accessToken && !isTokenExpired(stored.tokens) && await verifyAuth(stored.tokens.accessToken)) {
+    if (loadStoredAuth()?.tokens.accessToken !== stored.tokens.accessToken) throw new AuthError("OpenRouter login changed during verification.");
     return stored.tokens.accessToken;
   }
 
   const fromEnv = envApiKey();
   if (fromEnv && await verifyAuth(fromEnv)) {
-    saveStoredAuth(buildStoredAuth(fromEnv, "env"));
+    const current = loadStoredAuth()?.tokens.accessToken;
+    if (envApiKey() !== fromEnv || (current !== stored?.tokens.accessToken && current !== fromEnv)) {
+      throw new AuthError("OpenRouter login changed during verification.");
+    }
+    if (current !== fromEnv) saveStoredAuth(buildStoredAuth(fromEnv, "env"));
     return fromEnv;
   }
 

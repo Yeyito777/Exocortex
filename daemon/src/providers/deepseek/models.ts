@@ -1,7 +1,7 @@
 import { DEFAULT_MODEL_BY_PROVIDER, type EffortLevel, type ModelInfo, type ReasoningEffortInfo } from "@exocortex/shared/messages";
 import { formatModelDisplayName } from "@exocortex/shared/model-display";
 import { log } from "../../log";
-import { getVerifiedKeyAndModels } from "./auth";
+import { getVerifiedModels } from "./auth";
 
 const DEEPSEEK_CONTEXT_TOKENS = 1_000_000;
 
@@ -45,7 +45,7 @@ function sortDeepSeekModels(models: ModelInfo[]): ModelInfo[] {
 }
 
 export async function fetchDeepSeekModels(): Promise<ModelInfo[]> {
-  const { models: data } = await getVerifiedKeyAndModels();
+  const data = await getVerifiedModels();
   const remoteIds = (data.data ?? [])
     .map((model) => model.id)
     .filter((id): id is string => typeof id === "string" && id.length > 0);

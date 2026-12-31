@@ -66,4 +66,35 @@ test("listing models uses the same response that verified the DeepSeek key", asy
   globalThis.fetch = request as unknown as typeof fetch;
   expect((await fetchDeepSeekModels()).map(model => model.id)).toContain("additional-model");
   expect(request).toHaveBeenCalledTimes(1);
+  expect(loadProviderAuth("deepseek")).toBeNull();
+});
+
+test.each(["logout", "login"])("a slow model refresh cannot undo a later %s", async action => {
+  clearAuth();
+  process.env.DEEPSEEK_API_KEY = "sk-test-env";
+  const response = Promise.withResolvers<Response>();
+  globalThis.fetch = mock(() => response.promise) as unknown as typeof fetch;
+  const models = fetchDeepSeekModels();
+  if (action === "logout") clearAuth();
+  else {
+    globalThis.fetch = mock(async () => Response.json({ data: [] })) as unknown as typeof fetch;
+    await ensureAuthenticated(undefined, { apiKey: "sk-current" });
+  }
+  response.resolve(Response.json({ data: [] }));
+  await expect(models).rejects.toThrow(/changed/);
+  expect(loadProviderAuth<StoredDeepSeekAuth>("deepseek")?.tokens.accessToken).toBe(
+    action === "logout" ? undefined : "sk-current",
+  );
+});
+
+test("an interrupted environment key check does not revive a logged-out account", async () => {
+  clearAuth();
+  process.env.DEEPSEEK_API_KEY = "sk-test-env";
+  const response = Promise.withResolvers<Response>();
+  globalThis.fetch = mock(() => response.promise) as unknown as typeof fetch;
+  const check = getVerifiedApiKey();
+  clearAuth();
+  response.resolve(Response.json({ data: [] }));
+  await expect(check).rejects.toThrow(/changed/);
+  expect(loadProviderAuth("deepseek")).toBeNull();
 });

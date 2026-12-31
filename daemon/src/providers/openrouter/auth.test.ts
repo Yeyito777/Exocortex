@@ -70,3 +70,15 @@ test("OpenRouter keeps a DNS outage distinct from a rejected key", async () => {
   globalThis.fetch = mock(async () => new Response(null, { status: 401 })) as unknown as typeof fetch;
   await expect(getVerifiedApiKey()).rejects.toThrow("/login openrouter");
 });
+
+test("an interrupted environment key check does not revive a logged-out account", async () => {
+  clearAuth();
+  process.env.OPENROUTER_API_KEY = "sk-test-env";
+  const response = Promise.withResolvers<Response>();
+  globalThis.fetch = mock(() => response.promise) as unknown as typeof fetch;
+  const check = getVerifiedApiKey();
+  clearAuth();
+  response.resolve(Response.json({ data: {} }));
+  await expect(check).rejects.toThrow(/changed/);
+  expect(loadProviderAuth("openrouter")).toBeNull();
+});

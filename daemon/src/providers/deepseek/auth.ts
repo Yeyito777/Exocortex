@@ -143,21 +143,33 @@ export function hasConfiguredCredentials(): boolean {
 }
 
 export async function getVerifiedApiKey(): Promise<string> {
-  return (await getVerifiedKeyAndModels()).apiKey;
+  return (await getVerifiedKeyAndModels("turn")).apiKey;
 }
 
-export async function getVerifiedKeyAndModels(): Promise<{ apiKey: string; models: DeepSeekModelsResponse }> {
+/** Background catalog discovery must never write a login. */
+export async function getVerifiedModels(): Promise<DeepSeekModelsResponse> {
+  return (await getVerifiedKeyAndModels("catalog")).models;
+}
+
+async function getVerifiedKeyAndModels(purpose: "turn" | "catalog"): Promise<{ apiKey: string; models: DeepSeekModelsResponse }> {
   const stored = loadStoredAuth();
   if (stored?.tokens?.accessToken && !isTokenExpired(stored.tokens)) {
     const models = await verifiedModels(stored.tokens.accessToken);
-    if (models) return { apiKey: stored.tokens.accessToken, models };
+    if (models) {
+      if (loadStoredAuth()?.tokens.accessToken !== stored.tokens.accessToken) throw new AuthError("DeepSeek login changed during verification.");
+      return { apiKey: stored.tokens.accessToken, models };
+    }
   }
 
   const fromEnv = envApiKey();
   if (fromEnv) {
     const models = await verifiedModels(fromEnv);
     if (models) {
-      saveStoredAuth(buildStoredAuth(fromEnv, "env"));
+      const current = loadStoredAuth()?.tokens.accessToken;
+      if (envApiKey() !== fromEnv || (current !== stored?.tokens.accessToken && current !== fromEnv)) {
+        throw new AuthError("DeepSeek login changed during verification.");
+      }
+      if (purpose === "turn" && current !== fromEnv) saveStoredAuth(buildStoredAuth(fromEnv, "env"));
       return { apiKey: fromEnv, models };
     }
   }
