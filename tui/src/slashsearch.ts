@@ -10,6 +10,7 @@
 
 import type { RenderState } from "./state";
 import { commandList, getCommandArgs, type CompletionItem } from "./commands";
+import { modelOptionItems, parseModelCommand } from "./commands/model";
 import { macroList, getMacroArgs, isBuiltInMacroName, macroEnvironmentForState } from "./macros";
 import { INLINE_COMMANDS, getInlineCommandArgs } from "./inlineeffort";
 import { slashWordFrom, wordFrom, type WordPosition } from "./commandwords";
@@ -446,12 +447,30 @@ function slashArgRegistry(
 
 // ── Popup completions ───────────────────────────────────────────────
 
+/** Complete only the next option, without adding effort and speed leaves to
+ * every catalog entry (which would also make prose match fuzzy options). */
+function modelOptionCompletions(state: RenderState, raw: string): SlashCompletion[] | null {
+  const root = /^\/mod(?:el?)?(?=\s)/i.exec(raw);
+  if (!root) return null;
+  let start = raw.length;
+  while (start && !/\s/.test(raw[start - 1])) start--;
+  const prefix = raw.slice(0, start);
+  const parsed = parseModelCommand(state, prefix, root[0].length);
+  if (!("selection" in parsed) || /\S/.test(prefix.slice(parsed.end))) return null;
+  const partial = raw.slice(start).toLowerCase();
+  const insertPrefix = "/model" + prefix.slice(root[0].length);
+  return modelOptionItems(state, parsed.selection)
+    .filter(item => item.name.startsWith(partial))
+    .map(item => pathCompletion([item], insertPrefix, partial ? [{ start: 0, end: partial.length }] : []));
+}
+
 /**
  * Completions for a single-line input starting with "/".
  * Commands and macros are shown in a unified list.
  */
 export function commandCompletions(state: RenderState, input: string): SlashCompletion[] {
-  return searchSlashCompletions(input.trimStart(), [...commandList(), ...macroList()], slashArgRegistry(state, getCommandArgs));
+  return modelOptionCompletions(state, input.trimStart())
+    ?? searchSlashCompletions(input.trimStart(), [...commandList(), ...macroList()], slashArgRegistry(state, getCommandArgs));
 }
 
 /**
@@ -459,7 +478,8 @@ export function commandCompletions(state: RenderState, input: string): SlashComp
  * registered inline commands are valid here.
  */
 export function inlineSlashCompletions(state: RenderState, token: string): SlashCompletion[] {
-  return searchSlashCompletions(token.trimStart(), [...macroList(), ...INLINE_COMMANDS], slashArgRegistry(state, getInlineCommandArgs));
+  return modelOptionCompletions(state, token.trimStart())
+    ?? searchSlashCompletions(token.trimStart(), [...macroList(), ...INLINE_COMMANDS], slashArgRegistry(state, getInlineCommandArgs));
 }
 
 // ── Shorthand resolution ────────────────────────────────────────────
@@ -503,6 +523,10 @@ function promptCommandShorthand(state: RenderState, text: string, first: WordPos
   if (!first.word.startsWith("/")) return null;
   const line = text.slice(first.start).trimEnd();
   if (line.includes("\n")) return null;
+  // Keep abbreviated /model with options from matching /default-model.
+  if (first.word !== "/model" && modelOptionCompletions(state, line)) {
+    return { start: first.start, end: first.end, replacement: "/model" };
+  }
   // Exact /queue arguments are always literal. Building the popup here
   // would search the entire sidebar again just to discard the result.
   if (first.word === "/queue" && line.length > first.word.length) return null;

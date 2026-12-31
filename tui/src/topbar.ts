@@ -52,12 +52,13 @@ export function topbarModelLabel(
   model: ModelId = state.model,
   effort: EffortLevel = state.effort,
   provider: ProviderId = state.provider,
+  fastMode = state.fastMode,
 ): string {
   if (state.sshConnecting || !(state.hasChosenProvider || state.convId)) return "";
   const providerId = typeof provider === "string" && provider.length > 0 ? provider : "unknown";
   const providerLabel = state.providerRegistry.find((provider) => provider.id === providerId)?.label
     ?? (providerId === "openai" ? "OpenAI" : providerId.charAt(0).toUpperCase() + providerId.slice(1));
-  return `${providerLabel}/${formatModelDisplayName(model)} — ${effort}${state.fastMode === "ultrafast" ? " — ultrafast" : state.fastMode ? " — fast" : ""}${proxyLabel(state)}`;
+  return `${providerLabel}/${formatModelDisplayName(model)} — ${effort}${fastMode === "ultrafast" ? " — ultrafast" : fastMode ? " — fast" : ""}${proxyLabel(state)}`;
 }
 
 const WHITE: Rgb = [255, 255, 255];

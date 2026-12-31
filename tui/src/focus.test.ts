@@ -706,7 +706,7 @@ describe("slash autocomplete search", () => {
     expect(state.autocomplete?.matches.map(match => match.name)).toEqual(["Build the Thing"]);
   });
 
-  test("mid-message inline commands search nested subcommands and close after a finished argument", () => {
+  test("mid-message model completion offers effort and closes after the last option", () => {
     const state = stateWithAnthropic();
 
     typePromptText(state, "please /model opus");
@@ -717,6 +717,8 @@ describe("slash autocomplete search", () => {
     expect(state.inputBuffer).toBe("please /model anthropic claude-opus-5-5");
 
     typePromptText(state, " ");
+    expect(state.autocomplete?.matches.map(match => match.name)).toEqual(["high"]);
+    typePromptText(state, "high ");
     expect(state.autocomplete).toBeNull();
   });
 });

@@ -1,8 +1,9 @@
 import type { FastMode } from "@exocortex/shared/messages";
 import type { ConversationDefaults } from "@exocortex/shared/config";
+import type { ModelSelection } from "./model";
 import type { RenderState } from "../state";
 import type { GoalAction, OpenAILoginMethod, QueuedCommandInvocation, QueueWaitTarget, TrimMode } from "../protocol";
-import type { ProviderId, ModelId, EffortLevel } from "../messages";
+import type { ProviderId, EffortLevel } from "../messages";
 import type { ChronoRequest } from "../chronoschedule";
 import type { TokenStatsView } from "./tokens";
 import type { InstructionsView } from "./instructions";
@@ -40,7 +41,7 @@ type CommandAction =
   | { type: "compact_requested" }
   | { type: "btw_requested"; query: string }
   | { type: "btw_close_requested" }
-  | { type: "model_changed"; provider: ProviderId; model: ModelId }
+  | ({ type: "model_changed" } & ModelSelection)
   | { type: "conversation_defaults_changed"; defaults: ConversationDefaults }
   | { type: "conversation_defaults_reset" }
   | { type: "trim_requested"; mode: TrimMode; count: number }

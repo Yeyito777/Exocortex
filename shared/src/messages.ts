@@ -1278,6 +1278,8 @@ export interface PendingModelSelection {
   provider: ProviderId;
   model: ModelId;
   effort: EffortLevel;
+  /** Absent when the switch should inherit speed at the end of the turn. */
+  fastMode?: FastMode;
 }
 
 export interface FolderSummary {

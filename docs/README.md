@@ -212,7 +212,7 @@ table in step with it.
 | `/btw <query>` / `/btw close` | Ask a read-only aside in a side panel, or close it |
 | `/compact` | Compact the context now; `/queue [target] /compact` defers it. For Claude Code this starts a fresh session from the checkpoint |
 | `/rename [title]` | Rename the conversation, or generate a title |
-| `/model [<provider> [<model>]]` | Show or switch provider/model, e.g. `/model openai gpt-6-sol-daybreak` when the account advertises it |
+| `/model [<provider>] <model> [<effort>] [<speed>]` | Show the catalog with `/model` or switch with e.g. `/model astra xhigh fast` or `/model opus max`. Speed can be `fast`, `ultrafast`, or `off` |
 | `/default-model [current \| reset \| <provider> <model> <effort> <fast>]` | Show or set the defaults for new conversations |
 | `/trim [messages\|thinking\|toolresults <n>]` | Trim old context; a resumed Claude Code session keeps it, so use `/compact` there |
 | `/effort [level]` | Show or set reasoning effort. Also works inline. [Persistent](codex-models.md) is available on supported OpenAI models using the Codex harness. |

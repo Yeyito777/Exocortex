@@ -1,16 +1,15 @@
 import type { FastMode } from "@exocortex/shared/messages";
-import { DAYBREAK_MODEL_ID, DAYBREAK_RETIRED_MODEL, DAYBREAK_UNAVAILABLE, isDaybreakModelId } from "@exocortex/shared/daybreak";
 import type { RenderState } from "./state";
 import type { SubmittedPrompt } from "./slashsearch";
 import { slashWordFrom, wordFrom, type WordPosition } from "./commandwords";
-import { normalizeEffortForModel, type EffortLevel, type ProviderId, type ModelId } from "./messages";
+import { normalizeEffortForModel, type EffortLevel } from "./messages";
 import { getModelInfo, isStreaming, pushSystemMessage } from "./state";
-import { availableProviders, effortItems, providerAllowsCustomModels, providerModels, providerSupportsFastMode, supportedEfforts } from "./commands/shared";
+import { effortItems, providerSupportsFastMode, supportedEfforts } from "./commands/shared";
 import type { CompletionItem } from "./commands";
 import type { QueueWaitTarget } from "./state";
 import { queueTargetMatcher, queueTargetCompletionItems } from "./queuetargets";
 import { SPEED_COMMAND_ARGS, speedModeForArgument } from "./commands/speed";
-import { applyModelSelectionWithNotice, modelCommandArgs } from "./commands/model";
+import { applyModelSelectionWithNotice, modelCommandArgs, MODEL_USAGE, parseModelCommand, type ModelSelection } from "./commands/model";
 
 export const INLINE_MODEL_COMMAND: CompletionItem = {
   name: "/model",
@@ -54,7 +53,7 @@ export interface InlineCommandApplication {
 export type InlineEffortApplication = InlineCommandApplication;
 
 type InlineAction =
-  | { type: "model"; provider: ProviderId; model: ModelId }
+  | { type: "model"; selection: ModelSelection }
   | { type: "effort"; effort: EffortLevel }
   | { type: "fast"; enabled: FastMode; label: "Fast" | "Ultrafast" };
 
@@ -113,7 +112,7 @@ function removeInlineSpans(text: string, spans: Array<{ start: number; end: numb
  * Execute supported inline slash commands anywhere in prompt text and return
  * the prompt with those command tokens removed.
  *
- * This is intentionally narrower than macro expansion: only `/model <provider> <model>`, `/effort <level>`,
+ * This is intentionally narrower than macro expansion: only `/model` with its options, `/effort <level>`,
  * `/fast [on|off]`, `/ultrafast [on|off]`, and `/queue` can run mid-prompt. Other slash commands
  * remain ordinary text unless they are submitted through the normal command
  * path at the start of a prompt.
@@ -142,33 +141,23 @@ function parseInlineCommands(prompt: string | SubmittedPrompt, state: RenderStat
     from = command.end;
 
     if (command.word === "/model") {
-      const arg = wordFrom(text, from);
-      const modelArg = arg && wordFrom(text, arg.end);
-      // Preserve standalone /model and /model <provider> informational views.
-      if (!modelArg && command.start === text.search(/\S/)) continue;
-      if (!arg || !modelArg || arg.word.startsWith("/") || modelArg.word.startsWith("/")) {
-        return reject("Usage: /model <provider> <model>");
+      const parsed = parseModelCommand(state, text, from);
+      if ("show" in parsed) {
+        if (command.start === text.search(/\S/)) continue;
+        return reject(MODEL_USAGE);
       }
-      const provider = arg.word as ProviderId;
-      const model = modelArg.word;
-      if (isDaybreakModelId(model)) {
-        if (provider !== "openai" || model !== DAYBREAK_MODEL_ID) return reject(DAYBREAK_RETIRED_MODEL);
-        if (!getModelInfo(state, provider, model)) return reject(DAYBREAK_UNAVAILABLE);
-      }
-      const providers = availableProviders(state);
-      if (!providers.includes(provider)) return reject(`Unknown provider: ${provider}. Available: ${providers.join(", ")}`);
-      if (!providerAllowsCustomModels(state, provider) && !providerModels(state, provider).includes(model)) {
-        return reject(`Unknown model for provider ${provider}: ${model}. Available: ${providerModels(state, provider).join(", ")}`);
-      }
+      if ("error" in parsed) return reject(parsed.error);
       if (state.convId && isStreaming(state)) return reject("Cannot switch provider/model while this conversation is streaming.");
+      const { provider, model, effort, fastMode } = parsed.selection;
       simulated.provider = provider;
       simulated.model = model;
-      simulated.effort = normalizeEffortForModel(getModelInfo(state, provider, model), simulated.effort);
+      simulated.effort = effort ?? normalizeEffortForModel(getModelInfo(state, provider, model), simulated.effort);
       if (!providerSupportsFastMode(state, provider, model, simulated.fastMode)) simulated.fastMode = false;
+      if (fastMode !== undefined) simulated.fastMode = fastMode;
       changedModel = true;
-      actions.push({ type: "model", provider, model });
-      spans.push({ start: command.start, end: modelArg.end });
-      from = modelArg.end;
+      actions.push({ type: "model", selection: parsed.selection });
+      spans.push({ start: command.start, end: parsed.end });
+      from = parsed.end;
       continue;
     }
 
@@ -240,7 +229,7 @@ export function applyInlineCommands(prompt: string | SubmittedPrompt, state: Ren
   }
   for (const action of parsed.actions) {
     if (action.type === "model") {
-      applyModelSelectionWithNotice(state, action.provider, action.model);
+      applyModelSelectionWithNotice(state, action.selection);
     } else if (action.type === "effort") {
       state.effort = action.effort;
       pushSystemMessage(state, `Effort set to ${action.effort}`);

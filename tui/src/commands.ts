@@ -23,7 +23,7 @@ import { createMacroCommand } from "./commands/macro";
 import { defaultMacroParseContext } from "./usermacros/controller";
 import type { MacroParseContext } from "./usermacros/parse";
 import { LOGOUT_COMMAND } from "./commands/logout";
-import { MODEL_COMMAND } from "./commands/model";
+import { MODEL_COMMAND, parseModelCommand } from "./commands/model";
 import { NEW_COMMAND } from "./commands/new";
 import { PING_COMMAND } from "./commands/ping";
 import { QUEUE_COMMAND } from "./commands/queue";
@@ -111,10 +111,8 @@ function allCommands(): SlashCommand[] {
 }
 
 /** The command `text` invokes on its own, or null when it is a prompt modifier inside a message. */
-function standaloneCommand(text: string): SlashCommand | null {
-  // The fourth word is enough to distinguish even /model from a
-  // modifier before a pasted message. Trailing whitespace yields "".
-  const [name, first, second, third] = text.split(/\s+/, 4);
+function standaloneCommand(text: string, state: RenderState): SlashCommand | null {
+  const [name, first, second] = text.split(/\s+/, 3);
   const cmd = allCommands().find((command) => command.name === name);
   if (!cmd) return null;
   // A speed command followed by prose is a prompt modifier, even for a
@@ -124,7 +122,7 @@ function standaloneCommand(text: string): SlashCommand | null {
     return null;
   }
   if (cmd === EFFORT_COMMAND && second) return null;
-  if (cmd === MODEL_COMMAND && third) return null;
+  if (cmd === MODEL_COMMAND && /\S/.test(text.slice(parseModelCommand(state, text, name.length).end))) return null;
   if (cmd === QUEUE_COMMAND && first) return null;
   return cmd;
 }
@@ -140,7 +138,7 @@ export function tryCommand(prompt: string | SubmittedPrompt, state: RenderState)
   if (preview.error) {
     // A command typed on its own reports the error and clears the prompt;
     // a rejected modifier keeps the message so it can be fixed and resent.
-    const standalone = preview.queue ? null : standaloneCommand(text);
+    const standalone = preview.queue ? null : standaloneCommand(text, state);
     if (standalone) return standalone.handler(text, state);
     applyInlineCommands(prompt, state);
     return { type: "handled" };
@@ -166,7 +164,7 @@ export function tryCommand(prompt: string | SubmittedPrompt, state: RenderState)
     }
   }
 
-  return standaloneCommand(text)?.handler(text, state) ?? null;
+  return standaloneCommand(text, state)?.handler(text, state) ?? null;
 }
 
 let completionList: CompletionItem[] | null = null;

@@ -1,4 +1,4 @@
-import type { FastMode } from "@exocortex/shared/messages";
+import { isFastMode, type FastMode } from "@exocortex/shared/messages";
 import { performanceProfilingEnabled, wholeChatLoads } from "@exocortex/shared/config";
 /**
  * In-memory conversation store with persistence.
@@ -1792,9 +1792,9 @@ function savePendingModelSelections(): void {
 
 function parsePendingModelSelection(value: unknown): PendingModelSelection | null {
   if (!value || typeof value !== "object") return null;
-  const { provider, model, effort } = value as Record<string, unknown>;
+  const { provider, model, effort, fastMode } = value as Record<string, unknown>;
   if (typeof provider !== "string" || typeof model !== "string" || typeof effort !== "string") return null;
-  return { provider: provider as ProviderId, model, effort: effort as EffortLevel };
+  return { provider: provider as ProviderId, model, effort: effort as EffortLevel, ...(isFastMode(fastMode) ? { fastMode } : {}) };
 }
 
 /** The model switch waiting for this conversation's turn to end, if any. */
@@ -1844,7 +1844,8 @@ export function applyPendingModel(id: string, atTurnStart = false): boolean {
     return false;
   }
   const effort = normalizeEffort(selection.provider, selection.model, selection.effort);
-  const fastMode = supportsFastMode(selection.provider, selection.model, conv.fastMode) ? conv.fastMode : false;
+  const requestedSpeed = selection.fastMode ?? conv.fastMode;
+  const fastMode = supportsFastMode(selection.provider, selection.model, requestedSpeed) ? requestedSpeed : false;
   setModel(id, selection.provider, selection.model, effort, fastMode);
   log("info", `conversations: queued model ${selection.provider}/${selection.model} (effort=${effort}) took effect for ${id}`);
   pendingModelAppliedListener?.(id);

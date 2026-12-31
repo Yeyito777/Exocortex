@@ -1492,9 +1492,7 @@ function syncInlineCommandChanges(result: InlineCommandApplication, convId = sta
   if (!convId) return;
   if (result.modelSelection) {
     const { provider, model, effort, fastMode } = result.modelSelection;
-    daemon.setModel(convId, provider, model);
-    daemon.setEffort(convId, effort);
-    daemon.setFastMode(convId, fastMode);
+    daemon.setModel(convId, provider, model, effort, fastMode);
     return;
   }
   for (const effort of result.efforts) {
@@ -1644,7 +1642,7 @@ function handleSubmit(): void {
           closeBtwSession(state, daemon);
           break;
         case "model_changed":
-          if (state.convId) daemon.setModel(state.convId, cmdResult.provider, cmdResult.model);
+          if (state.convId) daemon.setModel(state.convId, cmdResult.provider, cmdResult.model, cmdResult.effort, cmdResult.fastMode);
           break;
         case "conversation_defaults_changed":
           daemon.setConversationDefaults(cmdResult.defaults);

@@ -12,7 +12,7 @@
 
 import type { ConversationSummary, EffortLevel, ModelId, PendingModelSelection, ProviderId } from "./messages";
 import { focusedConversation, getModelInfo, getProviderInfo, isStreaming, type RenderState } from "./state";
-import { applyProviderModelSelection } from "./commands/shared";
+import { applyProviderModelSelection, providerSupportsFastMode } from "./commands/shared";
 import { EFFORT_LEVELS, normalizeEffortForModel, supportsEffort } from "./messages";
 import { terminalColorLevel } from "./theme";
 import { topbarLadderPalette, topbarModelLabel } from "./topbar";
@@ -129,16 +129,13 @@ export function ladderStep(rungs: PendingModelSelection[], from: PendingModelSel
 
 /** What a step sends to the daemon. */
 export interface LadderDaemon {
-  setModel(convId: string, provider: ProviderId, model: ModelId, effort?: EffortLevel): void;
+  setModel(convId: string, provider: ProviderId, model: ModelId, effort?: EffortLevel, fastMode?: RenderState["fastMode"]): void;
   setEffort(convId: string, effort: EffortLevel): void;
 }
 
 /** A step on its way to the daemon: what the conversation's summary will say once it lands. */
-interface LadderStepInFlight {
-  provider: ProviderId;
+interface LadderStepInFlight extends PendingModelSelection {
   convId: string;
-  model: ModelId;
-  effort: EffortLevel;
   /** The step waits for the turn to end (pendingModel), rather than taking effect. */
   queued: boolean;
   expiresAt: number;
@@ -170,14 +167,15 @@ export function setLadderAnimationsForTest(enabled: boolean | null): void {
 }
 
 function sameSelection(a: PendingModelSelection | null, b: PendingModelSelection | null): boolean {
-  return a === b || (!!a && !!b && a.provider === b.provider && a.model === b.model && a.effort === b.effort);
+  return a === b || (!!a && !!b && a.provider === b.provider && a.model === b.model && a.effort === b.effort && a.fastMode === b.fastMode);
 }
 
 /** The model switch waiting for the open conversation's turn to end, as the bar should show it. */
 export function queuedModel(state: RenderState): PendingModelSelection | null {
   const inFlight = state.modelLadder?.inFlight;
   if (inFlight && inFlight.convId === state.convId) {
-    return inFlight.queued ? { provider: inFlight.provider, model: inFlight.model, effort: inFlight.effort } : null;
+    const { provider, model, effort, fastMode } = inFlight;
+    return inFlight.queued ? { provider, model, effort, ...(fastMode !== undefined ? { fastMode } : {}) } : null;
   }
   if (!state.convId) return null;
   return focusedConversation(state)?.pendingModel ?? null;
@@ -185,7 +183,9 @@ export function queuedModel(state: RenderState): PendingModelSelection | null {
 
 /** The label the bar shows on the right: the waiting model while there is one. */
 export function ladderLabel(state: RenderState, queued = queuedModel(state)): string {
-  return queued ? topbarModelLabel(state, queued.model, queued.effort, queued.provider) : topbarModelLabel(state);
+  if (!queued) return topbarModelLabel(state);
+  const speed = queued.fastMode ?? (providerSupportsFastMode(state, queued.provider, queued.model, state.fastMode) && state.fastMode);
+  return topbarModelLabel(state, queued.model, queued.effort, queued.provider, speed);
 }
 
 function startAnimation(state: RenderState, ladder: ModelLadderState, rungs: PendingModelSelection[], labels: readonly string[], now: number): LadderAnimation {
@@ -281,9 +281,11 @@ export function pressModelLadder(
   const waits = !!convId && switchesModel && isStreaming(state);
   const before = { provider: state.provider, model: state.model, effort: state.effort, fastMode: state.fastMode };
 
+  // An effort step on a waiting /model selection keeps its explicit speed.
+  const fastMode = waits && queued?.provider === provider && queued.model === model ? queued.fastMode : undefined;
   if (convId) {
     if (waits) {
-      daemon.setModel(convId, provider, model, effort);
+      daemon.setModel(convId, provider, model, effort, fastMode);
     } else if (switchesModel || queued) {
       // Idle: takes effect. Streaming, back to the running model: drops the waiting one.
       if (switchesModel) applyProviderModelSelection(state, provider, model);
@@ -298,6 +300,7 @@ export function pressModelLadder(
       provider,
       model,
       effort,
+      fastMode,
       queued: waits,
       expiresAt: now + LADDER_PENDING_MS,
       before: carried?.before ?? before,
@@ -308,7 +311,7 @@ export function pressModelLadder(
     state.effort = effort;
   }
 
-  const nextQueued: PendingModelSelection | null = waits ? { provider, model, effort } : null;
+  const nextQueued: PendingModelSelection | null = waits ? { provider, model, effort, fastMode } : null;
   const label = ladderLabel(state, nextQueued);
   ladder.shown = { convId, label, queued: nextQueued };
   if (animate) {

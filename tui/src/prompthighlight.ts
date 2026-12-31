@@ -10,6 +10,7 @@
 
 import type { RenderState } from "./state";
 import { commandList, getCommandArgs, macroDisplayContext } from "./commands";
+import { parseModelCommand } from "./commands/model";
 import { macroErrorRange } from "./usermacros/guide";
 import { isMacroCommandText, parseMacroCommand } from "./usermacros/parse";
 import { isMacroName, getMacroArgs, macroEnvironmentForState } from "./macros";
@@ -48,14 +49,6 @@ function buildValidArgs(state: RenderState, baseName?: string): Record<string, S
   };
 }
 
-function customModelProviders(state: RenderState): Set<string> {
-  return new Set(
-    state.providerRegistry
-      .filter((provider) => provider.allowsCustomModels)
-      .map((provider) => provider.id),
-  );
-}
-
 // ── Span detection ───────────────────────────────────────────────
 
 /** A highlighted range; `color` defaults to the command colour (a /macro error is red). */
@@ -70,7 +63,7 @@ function findCommandSpans(
   buffer: string,
   roots: readonly SlashRoot[],
   getValidArgs: (baseName: string) => Record<string, Set<string>>,
-  getProvidersWithCustomModels: () => Set<string>,
+  state: RenderState,
 ): Span[] {
   const spans: Span[] = [];
   const promptStart = buffer.search(/\S/);
@@ -90,6 +83,14 @@ function findCommandSpans(
       continue;
     }
 
+    if (baseCmd === "/model") {
+      const parsed = parseModelCommand(state, buffer, firstWord.end);
+      if ("selection" in parsed) {
+        spans.push({ start: firstWord.start, end: parsed.end });
+        continue;
+      }
+    }
+
     // Walk through subsequent words, extending highlight while args are valid
     let key = baseCmd;
     let validArgs: Record<string, Set<string>> | null = null;
@@ -99,9 +100,6 @@ function findCommandSpans(
       if (validArgs[key]?.has(arg)) {
         spanEnd = word.end;
         key = key + " " + arg;
-      } else if (key.startsWith("/model ") && !word.word.startsWith("/") && getProvidersWithCustomModels().has(key.slice("/model ".length))) {
-        spanEnd = word.end;
-        break;
       } else {
         break;
       }
@@ -115,7 +113,6 @@ function findCommandSpans(
 
 function commandSpans(state: RenderState, buffer: string, roots = slashRoots(state, buffer, true)): Span[] {
   const validArgsByBase = new Map<string, Record<string, Set<string>>>();
-  let providersWithCustomModels: Set<string> | null = null;
   return findCommandSpans(
     buffer,
     roots,
@@ -127,7 +124,7 @@ function commandSpans(state: RenderState, buffer: string, roots = slashRoots(sta
       }
       return validArgs;
     },
-    () => providersWithCustomModels ??= customModelProviders(state),
+    state,
   );
 }
 

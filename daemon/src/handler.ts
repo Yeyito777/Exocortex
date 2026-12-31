@@ -3990,17 +3990,27 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           });
           break;
         }
+        if (cmd.fastMode !== undefined && (!isFastMode(cmd.fastMode) || (cmd.fastMode && !supportsFastMode(nextProvider, nextModel, cmd.fastMode)))) {
+          server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: `Requested speed is unavailable for ${nextProvider}/${nextModel}.` });
+          break;
+        }
         const requestedEffort = cmd.effort && EFFORT_LEVELS.includes(cmd.effort) ? cmd.effort : conv.effort;
         const nextEffort = normalizeEffort(nextProvider, nextModel, requestedEffort);
+        const nextFastMode = cmd.fastMode ?? (supportsFastMode(nextProvider, nextModel, conv.fastMode) ? conv.fastMode : false);
         if (convStore.isStreaming(cmd.convId)) {
           // Mid-turn the running turn keeps its model: the switch waits for
-          // the turn to end. Back to the running model clears it (its effort,
-          // like /effort, applies at once).
+          // the turn to end. Returning to the current model cancels the
+          // switch and applies its settings like /effort and /fast.
           if (nextProvider === conv.provider && nextModel === conv.model) {
             convStore.setPendingModel(cmd.convId, null);
-            if (nextEffort !== conv.effort) convStore.setEffort(cmd.convId, nextEffort);
+            if (nextEffort !== conv.effort || nextFastMode !== conv.fastMode) {
+              convStore.setModel(cmd.convId, nextProvider, nextModel, nextEffort, nextFastMode);
+            }
           } else {
-            convStore.setPendingModel(cmd.convId, { provider: nextProvider, model: nextModel, effort: nextEffort });
+            convStore.setPendingModel(cmd.convId, {
+              provider: nextProvider, model: nextModel, effort: nextEffort,
+              ...(cmd.fastMode !== undefined ? { fastMode: cmd.fastMode } : {}),
+            });
           }
           server.sendTo(client, { type: "ack", reqId: cmd.reqId, convId: cmd.convId });
           broadcastConversationUpdated(server, cmd.convId);
@@ -4009,7 +4019,6 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         }
         // Chosen while idle: nothing waits any more.
         convStore.setPendingModel(cmd.convId, null);
-        const nextFastMode = supportsFastMode(nextProvider, nextModel, conv.fastMode) ? conv.fastMode : false;
         // Keep the checkpoint: native OpenAI compaction can cross models on
         // the same account. An incompatible/invalid checkpoint hard-fails on
         // the next turn instead of rebuilding the unbounded canonical archive.

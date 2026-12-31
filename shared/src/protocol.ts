@@ -750,6 +750,8 @@ export interface SetModelCommand {
   model: ModelId;
   /** Effort to go with the model (kept from the conversation when absent or unsupported). */
   effort?: EffortLevel;
+  /** Explicit speed for the target model. Omit to inherit where supported. */
+  fastMode?: FastMode;
 }
 
 export interface SetEffortCommand {

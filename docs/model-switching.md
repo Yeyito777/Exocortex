@@ -7,6 +7,21 @@ OpenCode. The new model picks up the whole conversation: text, tool calls and
 their results (other models' included), images, and the system prompt and
 instructions, which Exocortex builds for every turn anyway.
 
+## Selecting effort and speed in the TUI
+
+Use `/model astra xhigh`, `/model astra xhigh fast`, `/model opus max`, or
+`/model gemini neon high`. Full IDs and `provider/model` also work. After the
+model name, completion offers that model's effort levels and available
+speeds. Effort and speed are optional and can appear in either order.
+
+- `fast` and `ultrafast` select a tier. Repeating the command keeps it on.
+  Use `off` for standard speed. Omitted settings carry over when supported.
+- A standalone switch during a turn waits until it finishes. Selecting the
+  running model again cancels the switch and applies its settings immediately.
+- In an idle conversation, `/model astra xhigh fast explain this` sends
+  only `explain this`. Put the message on the next line if it starts with
+  an option word. Unsupported or repeated options block the whole selection.
+
 ## How it works
 
 Exocortex keeps one canonical history (Anthropic-shaped `ApiMessage`s:

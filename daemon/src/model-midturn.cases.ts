@@ -132,10 +132,10 @@ describe("model switches queued mid-turn", () => {
       // Mid-turn: queued, acknowledged, no refusal.
       a.client.setModel(convId, "openai", "gpt-5.4", "low");
       await waitFor(() => getPendingModel(convId)?.model === "gpt-5.4", "queued switch");
-      a.client.setModel(convId, "openai", "gpt-5.4", "medium");
+      a.client.setModel(convId, "openai", "gpt-5.4", "medium", true);
       await waitFor(() => getPendingModel(convId)?.effort === "medium", "replaced switch");
-      expect(get(convId)!.model).toBe("gpt-5.5");
-      expect(loadPendingModelSelectionsJson()[convId]).toEqual({ provider: "openai", model: "gpt-5.4", effort: "medium" });
+      expect(get(convId)).toMatchObject({ model: "gpt-5.5", fastMode: false });
+      expect(loadPendingModelSelectionsJson()[convId]).toEqual({ provider: "openai", model: "gpt-5.4", effort: "medium", fastMode: true });
       await waitFor(() => focusedConversation(a.state)?.pendingModel?.effort === "medium", "first client sees it");
       expect(a.state.messages.some(message => message.role === "system" && /streaming/i.test(message.text))).toBe(false);
 
@@ -146,12 +146,15 @@ describe("model switches queued mid-turn", () => {
 
       stub.releaseFirst.open();
       await waitFor(() => get(convId)!.model === "gpt-5.4", "switch at turn end");
-      expect(get(convId)!.effort).toBe("medium");
+      expect(get(convId)).toMatchObject({ effort: "medium", fastMode: true });
       expect(getPendingModel(convId)).toBeNull();
       expect(loadPendingModelSelectionsJson()[convId]).toBeUndefined();
-      await waitFor(() => a.state.model === "gpt-5.4" && focusedConversation(a.state)?.pendingModel === undefined, "client follows");
+      await waitFor(() => a.state.model === "gpt-5.4" && a.state.fastMode === true && focusedConversation(a.state)?.pendingModel === undefined, "client follows");
       expect(stub.models).toEqual(["gpt-5.5"]);
 
+      a.client.setModel(convId, "openai", "gpt-5.4", "high", false);
+      await waitFor(() => a.state.effort === "high" && !a.state.fastMode, "idle switch with speed off");
+      expect(get(convId)).toMatchObject({ effort: "high", fastMode: false });
       a.client.sendMessage(convId, "second", Date.now());
       await waitFor(() => stub.models.length === 2, "second turn");
       expect(stub.models[1]).toBe("gpt-5.4");
@@ -174,9 +177,9 @@ describe("model switches queued mid-turn", () => {
       await stub.answering.promise;
       a.client.setModel(convId, "openai", "gpt-5.4", "high");
       await waitFor(() => getPendingModel(convId) !== null, "queued");
-      a.client.setModel(convId, "openai", "gpt-5.5", "low");
+      a.client.setModel(convId, "openai", "gpt-5.5", "low", true);
       await waitFor(() => getPendingModel(convId) === null, "cleared");
-      expect(get(convId)!.effort).toBe("low");
+      expect(get(convId)).toMatchObject({ effort: "low", fastMode: true });
       expect(loadPendingModelSelectionsJson()[convId]).toBeUndefined();
       await waitFor(() => focusedConversation(a.state)?.pendingModel === undefined && a.state.effort === "low", "client sees it cleared");
     } finally {
@@ -319,8 +322,8 @@ describe("model switches queued mid-turn", () => {
     const convId = mkId("restart");
     create(convId, "openai", "gpt-5.5", undefined, "high");
     setActiveJob(convId, new AbortController(), Date.now());
-    setPendingModel(convId, { provider: "openai", model: "gpt-5.4", effort: "low" });
-    expect(loadPendingModelSelectionsJson()[convId]).toEqual({ provider: "openai", model: "gpt-5.4", effort: "low" });
+    setPendingModel(convId, { provider: "openai", model: "gpt-5.4", effort: "low", fastMode: true });
+    expect(loadPendingModelSelectionsJson()[convId]).toEqual({ provider: "openai", model: "gpt-5.4", effort: "low", fastMode: true });
     // The daemon went down mid-turn: memory is gone, the queued switch is on disk.
     const onDisk = loadPendingModelSelectionsJson();
     clearActiveJob(convId);
@@ -329,11 +332,11 @@ describe("model switches queued mid-turn", () => {
     setModel(convId, "openai", "gpt-5.5", "high", false);
     loadFromDisk();
     expect(get(convId)!.model).toBe("gpt-5.5");
-    expect(getPendingModel(convId)).toEqual({ provider: "openai", model: "gpt-5.4", effort: "low" });
-    expect(getSummary(convId)?.pendingModel).toEqual({ provider: "openai", model: "gpt-5.4", effort: "low" });
+    expect(getPendingModel(convId)).toEqual({ provider: "openai", model: "gpt-5.4", effort: "low", fastMode: true });
+    expect(getSummary(convId)?.pendingModel).toEqual({ provider: "openai", model: "gpt-5.4", effort: "low", fastMode: true });
     applyAllPendingModels();
     expect(get(convId)!.model).toBe("gpt-5.4");
-    expect(get(convId)!.effort).toBe("low");
+    expect(get(convId)).toMatchObject({ effort: "low", fastMode: true });
     expect(getPendingModel(convId)).toBeNull();
     expect(loadPendingModelSelectionsJson()[convId]).toBeUndefined();
   });

@@ -22,11 +22,11 @@ and the account's `/backend-api/codex/models` response.
   entitlement; an unavailable inline Ultrafast selection blocks submission and
   leaves the prompt/settings intact rather than silently sending at another tier.
 - Reasoning `ultra` and the Ultrafast service tier are independent settings.
-- `/model <provider> <model>` also works inside a prompt, e.g.
-  `/model openai gpt-6.1-sol /effort max explain this` or
-  `explain this /model openai gpt-6.1-sol`. Model changes persist in the
-  conversation, just like standalone `/model`; streaming conversations cannot
-  switch models. Modifiers are applied in textual order and invalid selections
+- [`/model` with optional effort and speed](model-switching.md) also works
+  inside a prompt, e.g. `/model astra xhigh fast explain this` or
+  `explain this /model openai gpt-6.1-sol /effort max`. Model changes persist
+  in the conversation. During a turn, standalone switches wait for the turn
+  to end and inline switches are blocked. Modifiers are applied in textual order and invalid selections
   block submission without partially changing settings.
 
 ## GPT-6.3 Astra and client 0.177.3 (December 12, 2026)

@@ -115,6 +115,23 @@ function rung(index: number): string {
   return `${step.family}/${step.effort}`;
 }
 
+test("a pending switch shows the target speed, leaving the running speed alone", () => {
+  const state = ladderState();
+  state.fastMode = false;
+  state.sidebar.conversations = [summary(state, {
+    streaming: true, pendingModel: { provider: "openai", model: "gpt-6.3-astra", effort: "xhigh", fastMode: true },
+  })];
+  expect(stripAnsi(renderTopbar(state, 120))).toContain("xhigh — fast");
+  state.pendingAI = createPendingAI(Date.now(), state.model);
+  const daemon = recorder();
+  let requestedSpeed: RenderState["fastMode"] | undefined;
+  daemon.setModel = (_id, _provider, _model, _effort, speed) => { requestedSpeed = speed; };
+  expect(pressModelLadder(state, 1, daemon, Date.now(), false)).toBe("queued");
+  expect(requestedSpeed).toBe(true);
+  expect(queuedModel(state)).toMatchObject({ effort: "max", fastMode: true });
+  expect(state.fastMode).toBe(false);
+});
+
 describe("model ladder steps", () => {
   const rungs = providerLadder(ladderState(), "anthropic");
   const claudeStep = (model: ModelId, effort: EffortLevel, dir: 1 | -1) =>
