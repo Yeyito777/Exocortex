@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { encodeHistoryDelta, historyEntryHash } from "@exocortex/shared/history-delta";
+import { encodeHistoryDelta, historyEntryHash, MAX_CACHED_HISTORY_ENTRIES } from "@exocortex/shared/history-delta";
 import type { HistoryResponse } from "@exocortex/shared/history-delta";
 import type { DisplayEntry, LoadConversationCommand, LoadConversationHistoryCommand } from "./protocol";
 import { HistoryCache } from "./history-cache";
@@ -207,6 +207,34 @@ describe("content-checked remote history cache", () => {
     cache.prepare(request("1")); cache.receive(full, noRetry);
     expect(cache.prepare(request("2")).cachedEntryHashes).toBeUndefined();
     expect(encodeHistoryDelta(full, full.entries.map(e => historyEntryHash(JSON.stringify(e))))).toBe(full);
+  });
+
+  test("reopening at a distant prompt reuses the largest entries even above the hash limit", () => {
+    const cache = new HistoryCache();
+    const start = 50_000;
+    const rows: DisplayEntry[] = Array.from({ length: MAX_CACHED_HISTORY_ENTRIES + 50 }, (_, i) =>
+      ({ type: "user", text: i + "x".repeat(280), metadata: null }));
+    const repeated = entry("notice");
+    rows.push(repeated, repeated, entry("large".repeat(100)));
+    const end = start + rows.length;
+    const ask = (reqId: string) => cache.prepare<LoadConversationHistoryCommand>({
+      type: "load_conversation_history", convId: "a", reqId, requestSource: "initial-backfill",
+      beforeEntryIndex: end, turns: 100, throughUserIndex: start,
+    });
+    const page = (reqId: string, entries: DisplayEntry[]): HistoryResponse => ({
+      type: "conversation_history_loaded", convId: "a", reqId, requestSource: "initial-backfill",
+      entries, historyStartIndex: start, historyStartUserIndex: start,
+      historyEndIndex: end, historyTotalEntries: 62_000, hasOlderHistory: true,
+    });
+    ask("1");
+    cache.receive(page("1", rows), noRetry);
+    const again = ask("2");
+    const updated = page("2", [entry("changed"), ...rows.slice(1)]);
+    const delta = encodeHistoryDelta(updated, again.cachedEntryHashes);
+    expect(again.cachedEntryHashes).toHaveLength(MAX_CACHED_HISTORY_ENTRIES);
+    expect(new Set(again.cachedEntryHashes).size).toBe(MAX_CACHED_HISTORY_ENTRIES);
+    expect(JSON.stringify(again).length + JSON.stringify(delta).length).toBeLessThan(JSON.stringify(updated).length / 5);
+    expect(cache.receive(delta, noRetry)).toEqual(updated);
   });
 
   test("large unchanged windows avoid over 99% of transcript bytes including request hashes", () => {

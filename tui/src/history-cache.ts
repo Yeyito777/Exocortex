@@ -45,8 +45,19 @@ function entryHash(entry: DisplayEntry): string | null {
 /** What a request can name of `page`: hashed only now, as most pages are never asked against. */
 function baseOf(page: Page): { entries: DisplayEntry[]; hashes: string[] } {
   if (!page.base) {
-    const entries = page.all.filter(entry => entryHash(entry) !== null);
-    page.base = entries.length > MAX_CACHED_HISTORY_ENTRIES ? { entries: [], hashes: [] } : { entries, hashes: entries.map(entry => entryHash(entry)!) };
+    // A page reaching a saved prompt can hold thousands of entries. Spend
+    // the protocol's hash budget on the largest ones, once per distinct body.
+    // The daemon matches by content and sends the rest in their original order.
+    const candidates = page.all.length > MAX_CACHED_HISTORY_ENTRIES
+      ? [...page.all].sort((a, b) => keptSize(b) - keptSize(a)) : page.all;
+    const byHash = new Map<string, DisplayEntry>();
+    for (const entry of candidates) {
+      const hash = entryHash(entry);
+      if (hash === null) continue;
+      byHash.set(hash, entry);
+      if (byHash.size === MAX_CACHED_HISTORY_ENTRIES) break;
+    }
+    page.base = { entries: [...byHash.values()], hashes: [...byHash.keys()] };
   }
   return page.base;
 }
