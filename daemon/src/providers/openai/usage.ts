@@ -11,6 +11,7 @@ import {
   accountScopeForKey,
   currentOpenAILoginKind,
   getActiveOpenAIApiKeyInfo,
+  getChatGPTAccountKey,
   getChatGPTAccountScope,
   getCurrentAccountKey,
   getVerifiedSession,
@@ -196,12 +197,20 @@ export function refreshUsage(onUpdate: (usage: UsageData | null) => void): void 
 export async function refreshRemoteUsage(): Promise<UsageData | null> {
   // Usage windows belong to ChatGPT plans; an API key is billed per token instead.
   if (currentOpenAILoginKind() === "api_key") return apiKeyUsageData();
+  await refreshChatGPTUsage();
+  return getLastUsage();
+}
+
+/** The plan lent by /proxy, regardless of the login used by local turns. */
+export function getChatGPTUsage(): UsageData | null {
+  const key = getChatGPTAccountKey();
+  return key ? usageForAccount(key) : null;
+}
+
+export async function refreshChatGPTUsage(): Promise<void> {
   const generation = usageGeneration;
   const session = await getVerifiedSession({ chatgptOnly: true });
-  if (generation !== usageGeneration) return getLastUsage();
-  const accountKey = accountKeyForSession(session);
-  await refreshRemoteUsageForSession(session);
-  return isCurrentAccount(accountKey) ? usageForAccount(accountKey) : usageForCurrentAccount();
+  if (generation === usageGeneration) await refreshRemoteUsageForSession(session);
 }
 
 /**

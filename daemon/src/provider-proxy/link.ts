@@ -488,8 +488,8 @@ export class ProviderProxyLink {
     if (this.generation !== generation) {
       throw new ProviderProxyUnavailableError(`The SSH connection to ${this.alias} changed while checking ${provider}.`, this.downTransient);
     }
-    // The remote snapshots the login before refreshing usage. A faster,
-    // later probe may already have seen a different login (or logout).
+    // A faster, later probe may already have seen a different login (or
+    // logout). Older remotes snapshot the login before refreshing usage.
     const current = this.remote[provider];
     if (current && (this.lastAppliedStatus.get(provider) ?? 0) > sequence) return current;
     const status = event.status as ProviderProxyRemoteStatus;

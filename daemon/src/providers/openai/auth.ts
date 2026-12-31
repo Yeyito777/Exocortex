@@ -826,6 +826,11 @@ export function getCurrentAccountKey(): string | null {
     const apiKey = loadOpenAIApiKey();
     if (apiKey) return openAIApiKeyAccountKey(apiKey.apiKey);
   }
+  return getChatGPTAccountKey();
+}
+
+/** Local plan cache key, including when an API key is active. Never send it over the link. */
+export function getChatGPTAccountKey(): string | null {
   const stored = loadStoredAuth();
   return stored ? getAccountKey(stored) : null;
 }
@@ -839,8 +844,7 @@ export function accountScopeForKey(key: string | null | undefined): string | nul
 
 /** Replay scope of the ChatGPT account, whichever login is current (for /proxy, which serves only ChatGPT). */
 export function getChatGPTAccountScope(): string | null {
-  const stored = loadStoredAuth();
-  return accountScopeForKey(stored ? getAccountKey(stored) : null);
+  return accountScopeForKey(getChatGPTAccountKey());
 }
 
 /** Estimate thread reuse before sign-in. The actual turn rechecks the verified login. */

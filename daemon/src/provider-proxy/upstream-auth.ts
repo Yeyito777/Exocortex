@@ -20,7 +20,8 @@ import { join } from "node:path";
 import type { ProviderProxyRemoteStatus, ProxyableProviderId } from "@exocortex/shared/provider-proxy";
 import { PROVIDER_PROXY_ORIGINS } from "@exocortex/shared/provider-proxy";
 import { getAccountAuthInfo, hasConfiguredCredentials } from "../auth";
-import { getLastUsage } from "../usage";
+import { getLastUsage, withAnnouncedReset } from "../usage";
+import { getChatGPTUsage, refreshChatGPTUsage } from "../providers/openai/usage";
 import { getProviderAdapter } from "../providers/catalog";
 import { getChatGPTAccountScope, getVerifiedSession, hasChatGPTCredentials } from "../providers/openai/auth";
 import { buildCloudflareCookieHeader, storeCloudflareCookiesFromHeaders } from "../providers/openai/cookies";
@@ -292,19 +293,30 @@ export function createLocalUpstreamAuth(overrides: Partial<UpstreamCredentialSou
     },
 
     async status(provider, options = {}) {
-      if (isProviderProxied(provider)) {
-        return { loggedIn: false, error: CHAINED_PROXY_ERROR(provider), authInfo: null, accountScope: null, usage: null };
+      const chained = () => ({
+        loggedIn: false, error: CHAINED_PROXY_ERROR(provider), authInfo: null, accountScope: null, usage: null,
+      });
+      if (isProviderProxied(provider)) return chained();
+      const claude = provider === "anthropic" ? await anthropicLogin() : null;
+      const claudeAvailable = !!claude && (claude.loggedIn || sources.claudePoolAvailable());
+      if (options.refreshUsage && !isProviderProxied(provider)) {
+        try {
+          if (provider === "openai" && hasChatGPTCredentials()) await refreshChatGPTUsage();
+          else if (claudeAvailable) await getProviderAdapter(provider).usage.refreshRemoteUsage?.();
+        } catch (refreshError) {
+          log("debug", `provider-proxy: ${provider} usage refresh failed: ${refreshError instanceof Error ? refreshError.message : refreshError}`);
+        }
       }
-      const adapter = getProviderAdapter(provider);
+
+      // Take the plan, identity and scope together after any slow usage read.
+      if (isProviderProxied(provider)) return chained();
       let loggedIn: boolean;
       let error: string | undefined;
       let accountScope: string | null;
-      if (provider === "anthropic") {
-        const login = await anthropicLogin();
-        // Requests go to whichever account of the pool can take them.
-        loggedIn = login.loggedIn || sources.claudePoolAvailable();
-        error = loggedIn ? undefined : login.error;
-        accountScope = scopeOf(login.orgId ?? login.email);
+      if (claude) {
+        loggedIn = claudeAvailable;
+        error = loggedIn ? undefined : claude.error;
+        accountScope = scopeOf(claude.orgId ?? claude.email);
       } else {
         // /proxy lends only the ChatGPT login (docs/provider-proxy.md, "API keys").
         loggedIn = hasChatGPTCredentials();
@@ -313,13 +325,6 @@ export function createLocalUpstreamAuth(overrides: Partial<UpstreamCredentialSou
           : "OpenAI is not logged in with a ChatGPT account on this machine. Run /login openai there.";
         accountScope = loggedIn ? getChatGPTAccountScope() : null;
       }
-      if (loggedIn && options.refreshUsage && adapter.usage.refreshRemoteUsage) {
-        try {
-          await adapter.usage.refreshRemoteUsage();
-        } catch (refreshError) {
-          log("debug", `provider-proxy: ${provider} usage refresh failed: ${refreshError instanceof Error ? refreshError.message : refreshError}`);
-        }
-      }
       const authInfo = loggedIn ? getAccountAuthInfo(provider) : null;
       return {
         loggedIn,
@@ -327,7 +332,9 @@ export function createLocalUpstreamAuth(overrides: Partial<UpstreamCredentialSou
         authInfo,
         accountScope,
         // For Claude, the pool's combined usage: proxied requests are routed across it.
-        usage: loggedIn ? getLastUsage(provider) : null,
+        usage: !loggedIn ? null : provider === "openai"
+          ? withAnnouncedReset(provider, getChatGPTUsage())
+          : getLastUsage(provider),
       };
     },
 

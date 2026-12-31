@@ -16,7 +16,10 @@ import {
   usageLimitResetAt,
 } from "./usage";
 import type { UsageData } from "../../messages";
-import { switchAccount, type StoredOpenAIAuthPool } from "./auth";
+import { getChatGPTAccountScope, switchAccount, type StoredOpenAIAuthPool } from "./auth";
+import { saveOpenAIApiKey } from "./api-key";
+import { createLocalUpstreamAuth } from "../../provider-proxy/upstream-auth";
+import { setProviderProxyRoute } from "../../provider-proxy/route";
 import type { StoredOpenAIAuth } from "./session";
 
 function makeAuth(email: string, accountId: string, accessToken: string): StoredOpenAIAuth {
@@ -71,6 +74,7 @@ afterEach(() => {
   setOpenAIUsageFetchForTest(null);
   clearUsage();
   clearProviderAuth("openai");
+  clearProviderAuth("openai-api-key");
   resetUsageStorage();
 });
 
@@ -343,6 +347,67 @@ describe("OpenAI usage header parsing", () => {
       expect(requests).toBe(0);
       expect(getLastUsage()).toBeNull();
     } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  test("proxy usage follows the ChatGPT plan while local usage follows an active API key", async () => {
+    savePool(0);
+    handleUsageHeaders(new Headers({ "x-codex-primary-used-percent": "57" }), () => {});
+    saveOpenAIApiKey("sk-test-private-local-key", []);
+    const original = globalThis.fetch;
+    globalThis.fetch = (async () => Response.json({})) as unknown as typeof fetch;
+    const plans: Array<string | null> = [];
+    setOpenAIUsageFetchForTest(async (input, init) => {
+      if (!String(input).endsWith("/wham/usage")) return Response.json({});
+      plans.push(new Headers(init?.headers).get("ChatGPT-Account-ID"));
+      return Response.json({ rate_limit: { primary_window: { used_percent: 61 } } });
+    });
+    try {
+      const remote = createLocalUpstreamAuth();
+      const cached = await remote.status("openai");
+      expect(cached.usage?.apiKey).toBeUndefined();
+      expect(cached.usage?.fiveHour?.utilization).toBe(57);
+      const updated = await remote.status("openai", { refreshUsage: true });
+      expect(updated.usage?.apiKey).toBeUndefined();
+      expect(updated.usage?.fiveHour?.utilization).toBe(61);
+      expect(plans).toEqual(["acct_one"]);
+      expect(getLastUsage()?.apiKey).toBeDefined();
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  test.each(["account", "route"])("proxy status follows a change of %s during a delayed refresh", async change => {
+    savePool(0);
+    const original = globalThis.fetch;
+    globalThis.fetch = (async () => Response.json({})) as unknown as typeof fetch;
+    const details = Promise.withResolvers<Response>();
+    setOpenAIUsageFetchForTest(async input => {
+      if (!String(input).endsWith("/wham/usage")) return details.promise;
+      return Response.json({ rate_limit: { primary_window: { used_percent: 35 } } });
+    });
+    try {
+      const pending = createLocalUpstreamAuth().status("openai", { refreshUsage: true });
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (change === "account") {
+        switchAccount("two@example.com");
+        handleUsageHeaders(new Headers({ "x-codex-primary-used-percent": "91" }), () => {});
+      } else {
+        setProviderProxyRoute("openai", { provider: "openai", alias: "other", baseUrl: "http://127.0.0.1:1/openai", token: "test" });
+        clearUsage();
+      }
+      details.resolve(Response.json({}));
+      const status = await pending;
+      if (change === "route") {
+        expect(status).toMatchObject({ loggedIn: false, accountScope: null, authInfo: null, usage: null });
+        return;
+      }
+      expect(status.authInfo?.email).toBe("two@example.com");
+      expect(status.usage?.fiveHour?.utilization).toBe(91);
+      expect(status.accountScope).toBe(getChatGPTAccountScope());
+    } finally {
+      setProviderProxyRoute("openai", null);
       globalThis.fetch = original;
     }
   });
