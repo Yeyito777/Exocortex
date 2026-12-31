@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { ConnectivityMonitor, type ConnectivitySnapshot } from "./connectivity";
-import { FakeClock, scriptedProbe } from "./connectivity-test-helpers";
+import { FakeClock, flush, scriptedProbe } from "./connectivity-test-helpers";
 
 describe("ConnectivityMonitor", () => {
   test("starts online and resolves waiters immediately", async () => {
@@ -99,4 +99,49 @@ describe("ConnectivityMonitor", () => {
     expect(await monitor.check()).toBe(false);
     expect(monitor.isOnline()).toBe(false);
   });
+});
+
+test("provider progress supersedes an older failed probe, even before the first outage", async () => {
+  const clock = new FakeClock();
+  for (const initiallyOffline of [false, true]) {
+    let finish!: (reachable: boolean) => void;
+    const monitor = new ConnectivityMonitor({
+      probe: () => new Promise<boolean>(resolve => { finish = resolve; }), clock,
+    });
+    if (initiallyOffline) {
+      const initial = monitor.check();
+      finish(false);
+      await initial;
+    }
+    const staleCheck = monitor.check();
+    const finishStale = finish;
+    monitor.reportSuccess();
+    finishStale(false);
+    expect(await staleCheck).toBe(true);
+    expect(monitor.isOnline()).toBe(true);
+    expect(clock.pendingDelays()).toEqual([]);
+  }
+});
+
+test("a new connection failure can be checked immediately after a provider recovers", async () => {
+  const clock = new FakeClock();
+  const probes: Array<(reachable: boolean) => void> = [];
+  const monitor = new ConnectivityMonitor({
+    probe: () => new Promise<boolean>(resolve => probes.push(resolve)), clock,
+  });
+  let first: boolean | undefined;
+  void monitor.check().then(answer => { first = answer; });
+  monitor.reportSuccess();
+  const next = monitor.check();
+  expect(probes).toHaveLength(2);
+  await flush();
+  expect(first).toBe(true);
+  probes[0](false);
+  await flush();
+  const same = monitor.check();
+  expect(probes).toHaveLength(2);
+  probes[1](false);
+  expect(await next).toBe(false);
+  expect(await same).toBe(false);
+  expect(clock.pendingDelays()).toEqual([3_000]);
 });

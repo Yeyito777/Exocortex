@@ -25,6 +25,7 @@ const PROBE_TIMEOUT_MS = 5_000;
 export const DEFAULT_PROBE_HOSTS = ["api.anthropic.com", "chatgpt.com", "www.google.com"];
 /** Lookups that outlived their timeout and still hold a resolver thread. */
 const MAX_OUTSTANDING_LOOKUPS = 4;
+const PROVIDER_RESPONDED = Symbol("provider responded");
 
 export type ConnectivityProbe = (signal: AbortSignal) => Promise<boolean>;
 
@@ -113,7 +114,12 @@ export class ConnectivityMonitor {
 
   /** A provider answered: the network is evidently back. */
   reportSuccess(): void {
-    if (!this.online) this.markOnline("a provider responded");
+    // A slow DNS or TCP probe started before this response can still fail.
+    // Release its callers now and let the next failure start a fresh check.
+    this.probeController?.abort(PROVIDER_RESPONDED);
+    this.probeController = null;
+    this.inFlight = null;
+    this.markOnline("a provider responded");
   }
 
   /** Resolve once the network is reachable again (immediately while online). */
@@ -139,6 +145,7 @@ export class ConnectivityMonitor {
     this.clearTimer();
     this.probeController?.abort();
     this.probeController = null;
+    this.inFlight = null;
   }
 
   private startProbe(): Promise<boolean> {
@@ -147,17 +154,16 @@ export class ConnectivityMonitor {
     this.probeController = controller;
     const run = (async () => {
       try {
-        return await this.probe(controller.signal);
+        return await raceAbort(this.probe(controller.signal), controller.signal);
       } catch {
         return false;
       }
     })().then((reachable) => {
-      if (this.probeController === controller) this.probeController = null;
+      if (controller.signal.aborted) return controller.signal.reason === PROVIDER_RESPONDED;
+      this.probeController = null;
       this.inFlight = null;
-      if (!controller.signal.aborted) {
-        if (reachable) this.markOnline("a probe succeeded");
-        else this.markOffline();
-      }
+      if (reachable) this.markOnline("a probe succeeded");
+      else this.markOffline();
       return reachable;
     });
     this.inFlight = run;
@@ -261,6 +267,7 @@ export function createConnectivityProbe(hosts: string[] = DEFAULT_PROBE_HOSTS): 
       if (signal.aborted) return false;
       try {
         const address = await resolveHost(host, signal);
+        if (signal.aborted) return false;
         await openTcp(address, 443, signal);
         return true;
       } catch {
