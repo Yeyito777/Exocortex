@@ -5,12 +5,14 @@ import {
   buildConversationApiContext,
   compactContextMessages,
   estimateContextTokens,
+  lostSessionInput,
   isActiveContextCompatible,
   isContextWindowError,
   shouldAutoCompact,
 } from "./context-compaction";
 import { type MessageMetadata,
   createConversation,
+  createModelVisibleSystemNotice,
   activeContextCompactionHistoryCount,
   historyPrefixHash,
   isValidActiveContext,
@@ -126,6 +128,40 @@ describe("automatic context compaction state", () => {
     expect(conv.messages).toHaveLength(5);
     expect(conv.messages[0].role).toBe("system_instructions");
     expect(conv.messages[3].role).toBe("system");
+  });
+
+  test("an oversized session handoff keeps the checkpoint representing the archived prefix", () => {
+    const conv = createConversation("long-return", "anthropic", "claude-opus-5-5");
+    const archived = 50_000;
+    conv.messages = Array.from({ length: archived }, (_, i) => ({
+      role: i % 2 ? "assistant" : "user", content: `archived ${i}`, metadata: null,
+    }));
+    const checkpoint = createModelVisibleSystemNotice("Earlier decision: keep the source files.", conv.model, "context_checkpoint");
+    conv.activeContext = {
+      ...activeContext(conv.messages), kind: "plaintext", messages: [checkpoint],
+      transcriptHistoryCount: archived, transcriptPrefixHash: historyPrefixHash(conv.messages, archived),
+    };
+    // Codex has since compacted its own thread. Switching back to Claude
+    // means recovering the oversized tail without reopening the archive.
+    conv.messages.push(
+      { role: "user", content: "first after checkpoint", metadata: null },
+      { role: "assistant", content: "x".repeat(100_000), metadata: null, providerData: {
+        codex: { threadId: "astra", mark: "m", cwd: "/work", fingerprint: "f" },
+      } },
+      { role: "user", content: "latest", metadata: null },
+    );
+    const { messages } = buildConversationApiContext(conv);
+    expect(messages).toHaveLength(4);
+    const recover = () => lostSessionInput(messages, estimateContextTokens(messages, conv.provider), 10_000, conv.provider, conv.model);
+    const shortened = recover();
+    expect(shortened.slice(0, 2).map(m => m.content)).toEqual([checkpoint.content, "first after checkpoint"]);
+    expect(shortened.at(-1)?.content).toBe("latest");
+    expect(estimateContextTokens(shortened, conv.provider)).toBeLessThan(10_000);
+    // A checkpoint normally comes after the user prompts it retained.
+    messages.unshift({ role: "user", content: "retained request" });
+    const second = recover();
+    expect(second.slice(0, 2).map(m => m.content)).toEqual(["retained request", checkpoint.content]);
+    expect(second.filter(m => m.content === checkpoint.content)).toHaveLength(1);
   });
 
   test("history cursor remains valid when system instructions are inserted before it", () => {

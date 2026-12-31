@@ -381,8 +381,8 @@ function dialogueWithin(message: ApiMessage, tokenBudget: number, provider: Prov
  * without shortening the canonical transcript. If it is lost, or `/model`
  * moved the chat to an agent that never had it, never send the
  * entire archive to either the agent or the summarizer. Keep a recent suffix of complete tool
- * rounds (half a window) and, before it, the dialogue: the opening request and
- * the newest messages that fit in the other half. The result is at most about
+ * rounds (half a window) and, before it, the dialogue: the opening request,
+ * any prior checkpoint and the newest messages that fit in the other half. The result is at most about
  * one window however long the conversation is, so it always passes the
  * ceiling below.
  */
@@ -408,9 +408,19 @@ export function lostSessionInput(
   const openingIndex = older.findIndex(isRealUserMessage);
   const opening = openingIndex < 0 ? null : dialogueWithin(older[openingIndex], Math.floor(half / 8), provider);
   remaining = half - (opening ? estimateContextTokens([opening], provider) : 0);
+  // The prior plaintext checkpoint may be the only record of the entire
+  // archived prefix. It can precede the first prompt or follow retained
+  // prompts. Reserve its space before filling the rest with recent dialogue.
+  const checkpointIndex = older.findIndex(m => m.role === "user" && m.metadata?.system && m.metadata.kind === "context_checkpoint");
+  const checkpoint = checkpointIndex < 0 ? null : dialogueWithin(older[checkpointIndex], remaining, provider);
+  if (checkpoint) remaining -= estimateContextTokens([checkpoint], provider);
   const recent: ApiMessage[] = [];
   let index = older.length - 1;
   for (; index > openingIndex; index--) {
+    if (index === checkpointIndex) {
+      if (checkpoint) recent.push(checkpoint);
+      continue;
+    }
     const dialogue = dialogueWithin(older[index], remaining, provider);
     if (dialogue) {
       recent.push(dialogue);
@@ -418,13 +428,16 @@ export function lostSessionInput(
     }
     if (remaining < 200) break;
   }
+  if (checkpoint && checkpointIndex > openingIndex && checkpointIndex <= index) recent.push(checkpoint);
+  if (opening) recent.push(opening);
+  if (checkpoint && checkpointIndex < openingIndex) recent.push(checkpoint);
   const notice = createModelVisibleSystemNotice(
     `The previous ${holder.codex ? "Codex thread" : holder.anthropic ? "Claude Code session" : "Gemini session"} could not supply its compacted context. Earlier tool calls and results are omitted here`
     + (index > openingIndex ? ", and so are the older messages between the opening request and the recent ones" : "")
     + ". The full transcript remains available via exo history. Preserve this limitation in the handoff.",
     model, "context_checkpoint",
   );
-  return [...(opening ? [opening] : []), ...recent.reverse(), notice, ...messages.slice(start)];
+  return [...recent.reverse(), notice, ...messages.slice(start)];
 }
 
 /** A safety ceiling, not the normal compaction threshold. Allow estimator
