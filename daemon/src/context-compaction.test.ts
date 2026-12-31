@@ -11,7 +11,7 @@ import {
   shouldAutoCompact,
 } from "./context-compaction";
 import { type MessageMetadata,
-  createConversation,
+  createConversation, createStoredUserMessage, voiceMarker,
   createModelVisibleSystemNotice,
   activeContextCompactionHistoryCount,
   historyPrefixHash,
@@ -22,6 +22,7 @@ import { type MessageMetadata,
   type ApiMessage,
   type StoredMessage,
 } from "./messages";
+import { saveVoiceClips, saveVoiceTranscript } from "./voice-clips";
 import { freezeReplayContent } from "./conversation-window";
 import type { streamMessage } from "./api";
 import { findStoredImage, imageIdForBytes } from "./attachments";
@@ -131,6 +132,29 @@ describe("automatic context compaction state", () => {
     expect(conv.messages).toHaveLength(5);
     expect(conv.messages[0].role).toBe("system_instructions");
     expect(conv.messages[3].role).toBe("system");
+  });
+
+  test("a retained Astra prompt resolves a late transcript after a checkpoint is reopened on Claude", () => {
+    const id = crypto.randomUUID();
+    const marker = voiceMarker(id);
+    const base64 = Buffer.from("RIFF0000WAVEtest").toString("base64");
+    saveVoiceClips(marker, [{ id, base64 }]);
+    const conv = createConversation("compact-voice", "openai", "gpt-6.3-astra");
+    const voice = createStoredUserMessage("use " + marker, conv.model, 1);
+    conv.messages = [voice, { role: "assistant", content: "ok", metadata: null }];
+    const checkpoint = createModelVisibleSystemNotice("summary", conv.model, "context_checkpoint");
+    conv.activeContext = {
+      ...activeContext(conv.messages), model: conv.model, kind: "plaintext",
+      messages: [buildConversationApiContext(conv).messages[0], checkpoint],
+    };
+    const reopened = structuredClone(conv);
+    reopened.provider = "anthropic";
+    reopened.model = "claude-opus-5-5";
+    saveVoiceTranscript(id, "the garden entrance");
+    const replay = buildConversationApiContext(reopened);
+    expect(replay.messages.map(m => m.content)).toEqual(["use the garden entrance", "summary"]);
+    expect(reopened.activeContext).toEqual(conv.activeContext);
+    expect(splitCodexPending(buildConversationApiContext(conv).messages, true).input.some(part => part.type === "audio")).toBe(true);
   });
 
   test("an oversized session handoff keeps the checkpoint representing the archived prefix", () => {

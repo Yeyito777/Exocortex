@@ -1,3 +1,4 @@
+import { voiceWords } from "./voice-clips";
 import { isOwnerPrompt } from "@exocortex/shared/messages";
 import { estimateContextTokens } from "./context-compaction";
 import type { ApiMessage, ProviderId } from "./messages";
@@ -36,7 +37,10 @@ function entry(message: ApiMessage, calls: Map<string, string>): Entry | undefin
       tools.push(`${name} ${block.tool_use_id}${block.is_error ? " (error)" : ""}: ${output.length > MAX_COMMAND_OUTPUT ? "[…]" : ""}${tail}`);
     }
   }
-  const body = text.join("\n").trim();
+  // The selection becomes one assistant message. Resolve the owner's
+  // recordings while their provenance is known and before measuring bytes.
+  const joined = text.join("\n");
+  const body = (message.role === "user" && message.metadata?.audio ? voiceWords(joined) : joined).trim();
   if (!body) return tools.length ? { kind: "tool", text: "Tool: " + tools.join(", ") } : undefined;
   if (message.metadata?.kind === "context_checkpoint") return { kind: "checkpoint", text: "Previous checkpoint: " + body };
   if (message.role === "assistant") return { kind: "reply", text: "Assistant: " + body };

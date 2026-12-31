@@ -19,7 +19,7 @@ import {
 import { registerExternalNotificationSource, resetExternalNotificationsForTest, subscribeExternalNotification } from "./external-notifications";
 import { LineSplitter } from "./line-splitter";
 import { pagedUserFingerprint } from "./message-fingerprint";
-import { createStoredUserMessage, type StoredMessage } from "./messages";
+import { createStoredUserMessage, voiceMarker, type StoredMessage } from "./messages";
 import * as persistence from "./persistence";
 import type { Command } from "./protocol";
 import { recoverInterruptedStreams } from "./restart-recovery";
@@ -1035,6 +1035,25 @@ test("a replay after restart matches its direct send, never another client at th
   } finally {
     convStore.clearStreamHandoff(convId);
   }
+});
+
+test("a lost audio ack survives a restart and a switch to a text model", async () => {
+  const id = crypto.randomUUID();
+  const text = voiceMarker(id);
+  const directSendId = crypto.randomUUID();
+  const convId = cold(createStoredUserMessage(text, "gpt-6.3-astra", LONG_AGO, undefined, { directSendId }));
+  const command = {
+    type: "send_message", convId, text, startedAt: LONG_AGO, acceptAck: true,
+    voiceClips: [{ id, base64: Buffer.from("RIFF0000WAVEtest").toString("base64"), transcript: "hello" }],
+  } as const;
+  for (const reqId of ["after-restart", "same-daemon", "new-send"]) {
+    await handle(client, { ...command, voiceClips: [...command.voiceClips], reqId,
+      directSendId: reqId === "new-send" ? crypto.randomUUID() : directSendId });
+  }
+  expect(events.filter(e => e.type === "ack" || e.type === "error").map(e => [e.type, e.reqId])).toEqual([
+    ["ack", "after-restart"], ["ack", "same-daemon"], ["error", "new-send"],
+  ]);
+  expect(persistence.load(convId)!.messages).toHaveLength(1);
 });
 
 test("a direct send sent again after a restart is acknowledged, not run again, and those behind it wait for that", async () => {

@@ -175,6 +175,8 @@ export interface QueuedInput {
   /** The queue entry it is. */
   id: string;
   text: string;
+  /** Keep the offered voice markers for storage when the provider took text. */
+  originalText?: string;
   images?: ImageAttachment[];
 }
 

@@ -1,4 +1,4 @@
-import { voiceWords } from "./voice-clips";
+import { voiceTextContent } from "./voice-clips";
 import { runsOwnAgentLoop } from "@exocortex/shared/messages";
 import { isolatedRoute } from "./provider-proxy/route";
 import { streamMessage } from "./api";
@@ -189,8 +189,7 @@ function asApiMessage(
   assertCanonicalMessage(message);
   let content = forReplay(message.content);
   if (textOnlyVoice && message.role === "user" && message.metadata?.audio) {
-    content = typeof content === "string" ? voiceWords(content)
-      : content.map(block => block.type === "text" ? { ...block, text: voiceWords(block.text) } : block);
+    content = voiceTextContent(content);
   }
   if (stripProviderScopedData && message.role === "assistant" && Array.isArray(content)) {
     let preservedThinking = false;
@@ -342,7 +341,13 @@ export function buildConversationApiContext(conv: Conversation, accountScope?: s
       conv.provider !== "openai",
     ));
   }
-  const messages = partial && older === "left out" ? tailMessages : [...structuredClone(active.messages), ...tailMessages];
+  const retained = partial && older === "left out" ? [] : structuredClone(active.messages);
+  if (conv.provider !== "openai") {
+    for (const message of retained) {
+      if (message.role === "user" && message.metadata?.audio) message.content = voiceTextContent(message.content);
+    }
+  }
+  const messages = retained.length ? [...retained, ...tailMessages] : tailMessages;
   assertReplayBounded(conv, messages);
   return {
     messages,

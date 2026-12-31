@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { ApiMessage } from "./messages";
 import type { DisplayEntry } from "./protocol";
 import { dataDir } from "@exocortex/shared/paths";
 import { VOICE_MARKER, voiceIds, voiceMarker, type VoiceClip } from "@exocortex/shared/messages";
@@ -97,4 +98,10 @@ export function voiceHistory(entries: DisplayEntry[]): DisplayEntry[] {
 /** Text-only surfaces such as a quote or a different provider's replay. */
 export function voiceWords(text: string): string {
   return text.includes("[voice:") ? text.replace(VOICE_MARKER, (_, id) => savedTranscript(id) ?? "[audio]") : text;
+}
+
+/** Project only a provider's copy. The stored message and checkpoint keep their clip ids. */
+export function voiceTextContent(content: ApiMessage["content"]): ApiMessage["content"] {
+  return typeof content === "string" ? voiceWords(content)
+    : content.map(block => block.type === "text" ? { ...block, text: voiceWords(block.text) } : block);
 }

@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ApiMessage } from "./messages";
+import { createStoredUserMessage, voiceMarker, type ApiMessage } from "./messages";
+import { saveVoiceClips } from "./voice-clips";
 import { sessionHandoff, selectHandoff } from "./session-handoff";
 import { readClaudeSummary } from "./providers/anthropic/session-summary";
 import { splitCodexPending } from "./providers/openai/codex/prompt";
@@ -35,6 +36,24 @@ test("a busy manager's handoff prioritizes human dialogue, uses a byte cap and p
   expect(result[0].providerData).toBeUndefined();
   expect(planClaudePrompt(messages, point.cwd).resume).toBe(point);
   expect(splitCodexPending(result).history).toEqual([result[0]]);
+});
+
+test("a bounded handoff to Astra quotes earlier recordings as words and keeps the new clip native", async () => {
+  const id = crypto.randomUUID();
+  const marker = voiceMarker(id);
+  const base64 = Buffer.from("RIFF0000WAVEtest").toString("base64");
+  saveVoiceClips(marker, [{ id, base64, transcript: "ship the blue one" }]);
+  const { content, metadata } = createStoredUserMessage("please " + marker, "gpt-6.3-astra", 1);
+  const past: ApiMessage = { role: "user", content, metadata };
+  const latest: ApiMessage = { role: "user", content: marker, metadata };
+  const result = await sessionHandoff([past, { ...claude, content: "a".repeat(80_000) }, latest], { ...options, resumed: true });
+  expect(result[0].role).toBe("assistant");
+  expect(String(result[0].content).slice(0, 400)).toContain("User: please ship the blue one");
+  expect(result[0].content).not.toContain(marker);
+  expect(Buffer.byteLength(JSON.stringify(result[0].content))).toBeLessThanOrEqual(64_000);
+  expect(result[1]).toBe(latest);
+  expect(splitCodexPending(result, true).input.filter(part => part.type === "audio")).toHaveLength(1);
+  expect(past.content).toBe("please " + marker);
 });
 
 test("selection omits foreign reasoning and dynamic tool payloads, and keeps the command verdict", () => {

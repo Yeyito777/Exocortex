@@ -3784,7 +3784,12 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           if (awaited && !outcome?.suspended) dropTurnAwait(client, awaited.reqId, awaited.convId, awaited.turnId);
         };
         const target = convStore.getPolicyMetadata(cmd.convId);
-        if (!acceptVoice(client, cmd.reqId, cmd.convId, target, cmd)) {
+        // Reconnects need the original admission's verdict, even if /model
+        // has since selected a destination that cannot take a new upload.
+        const directSendId = directId(cmd);
+        const repeat = cmd.acceptAck === true && !awaited && !cmd.detached
+          && (storedBefore || directSendStored(cmd.convId, cmd.startedAt, directSendId) !== undefined);
+        if (!repeat && !acceptVoice(client, cmd.reqId, cmd.convId, target, cmd)) {
           dropAwait();
           break;
         }
@@ -3889,7 +3894,6 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         // The CLI waits for this reply itself; the parent gets no report too.
         const policy = automation ? { subagentMaxDepth: null, automation, replyAwaited: true } : { subagentMaxDepth: null };
         const startedAt = cmd.startedAt;
-        const directSendId = directId(cmd);
         const run = (onUserMessageCommitted?: () => void) => {
           const turn = orchestrateSendMessage(
             server, client, cmd.reqId, cmd.convId, cmd.text, startedAt,

@@ -4,7 +4,10 @@ import { dirname } from "node:path";
 import { exocortexConfigPath } from "@exocortex/shared/config";
 import * as conversations from "./conversations";
 import { REACTION_KIND, SENT_MESSAGE_KIND, type StoredMessage } from "./messages";
-import { chatMessageId, splitOwnerMessageId } from "@exocortex/shared/messages";
+import { voiceTranscript } from "./voice-transcription";
+import { saveVoiceClips } from "./voice-clips";
+import { splitCodexPending } from "./providers/openai/codex/prompt";
+import { chatMessageId, splitOwnerMessageId, voiceMarker } from "@exocortex/shared/messages";
 import { buildDisplayData } from "./display";
 import { orchestrateSendMessage, type OrchestrationCallbacks } from "./orchestrator";
 import { setIsolatedRoute } from "./provider-proxy/route";
@@ -460,6 +463,144 @@ test("Ctrl+Q with his messages waiting: the turn stops, and one next turn answer
   expect(interrupted).toBeGreaterThan(texts.indexOf("check my mac"));
   expect(texts.slice(interrupted + 1)).toEqual(["first follow-up", "second follow-up", "assistant"]);
   expect(lastAssistant(id)?.metadata?.ownerReply).toBe(false);
+  expect(conversations.getQueuedMessages(id)).toEqual([]);
+});
+
+for (const [provider, model] of [["deepseek", "deepseek-v4-pro"], ["openai", "gpt-6.2-astra"]] as const) {
+  test(`two recordings queued before a switch to ${model} arrive as words once, even with delayed ASR`, async () => {
+    const id = newConversation("queued-audio");
+    conversations.setModel(id, "openai", "gpt-6.3-astra", "high", false);
+    const clips = [crypto.randomUUID(), crypto.randomUUID()];
+    const markers = clips.map(voiceMarker);
+    const base64 = Buffer.from("RIFF0000WAVEtest").toString("base64");
+    const speech = Promise.withResolvers<string>();
+    saveVoiceClips(markers.join(" "), [{ id: clips[0], base64 }, { id: clips[1], base64, transcript: "second" }]);
+    const asr = voiceTranscript(clips[0], () => speech.promise);
+    const events: any[] = [];
+    const server = fakeServer(events);
+    const received: string[][] = [];
+    server.sendToSubscribers = (_id: string, event: any) => {
+      events.push(event);
+      if (event.type === "streaming_started" && event.model === model) {
+        setImmediate(() => speech.resolve("first"));
+      }
+    };
+    const callbacks: OrchestrationCallbacks = {
+      onHeaders() {}, onComplete() {},
+      streamMessageFn: async (destination, messages, selected) => {
+        if (selected === "gpt-6.3-astra") {
+          for (const marker of markers) await conversations.pushQueuedMessage(id, marker, "next-turn");
+          conversations.setPendingModel(id, { provider, model, effort: "high" });
+          return reply("original turn done");
+        }
+        const queued = messages.filter(m => m.metadata?.queueEntryId);
+        received.push(destination === "openai"
+          ? splitCodexPending(queued).input.map(part => part.type === "text" ? part.text : part.type)
+          : queued.map(m => String(m.content)));
+        return reply("received");
+      },
+    };
+    try {
+      await orchestrateSendMessage(server, null, undefined, id, "start", Date.now(), callbacks);
+    } finally {
+      speech.resolve("first");
+      await asr;
+    }
+    const stored = conversations.get(id)!.messages.filter(m => m.metadata?.queueEntryId);
+    expect(stored.map(m => splitOwnerMessageId(String(m.content)).text)).toEqual(markers);
+    expect(conversations.getQueuedMessages(id)).toEqual([]);
+    expect(received.map(turn => turn.join(""))).toEqual([
+      "first\n\n[msg:" + stored[0].metadata!.messageId + "]second\n\n[msg:" + stored[1].metadata!.messageId + "]",
+    ]);
+  });
+}
+
+test("native Astra takes an owner recording before ASR finishes and a late transcript starts no turn", async () => {
+  const id = newConversation("native-audio");
+  conversations.setModel(id, "openai", "gpt-6.3-astra", "high", false);
+  const clip = crypto.randomUUID();
+  const text = voiceMarker(clip);
+  const base64 = Buffer.from("RIFF0000WAVEtest").toString("base64");
+  saveVoiceClips(text, [{ id: clip, base64 }]);
+  const speech = Promise.withResolvers<string>();
+  const asr = voiceTranscript(clip, () => speech.promise);
+  const seen: { messages?: any[][] } = {};
+  try {
+    await turn(id, text, [reply("heard")], { seen });
+    expect(splitCodexPending(seen.messages![0], true).input.filter(part => part.type === "audio"))
+      .toEqual([{ type: "audio", url: "data:audio/wav;base64," + base64 }]);
+  } finally {
+    speech.resolve("spoken");
+    await asr;
+  }
+  expect(seen.messages).toHaveLength(1);
+  expect(userTexts(id)).toEqual([text]);
+});
+
+test("a text follow-up on another provider sees the preceding recording still being transcribed", async () => {
+  const id = newConversation("voice-switch");
+  conversations.setModel(id, "openai", "gpt-6.3-astra", "high", false);
+  const clip = crypto.randomUUID();
+  const text = voiceMarker(clip);
+  const base64 = Buffer.from("RIFF0000WAVEtest").toString("base64");
+  saveVoiceClips(text, [{ id: clip, base64 }]);
+  const speech = Promise.withResolvers<string>();
+  const asr = voiceTranscript(clip, () => speech.promise);
+  const seen: { messages?: any[][] } = {};
+  try {
+    await turn(id, text, [reply("heard")]);
+    conversations.setModel(id, "deepseek", "deepseek-v4-pro", "high", false);
+    const server = fakeServer([]);
+    server.sendToSubscribers = (_id: string, event: any) => {
+      if (event.type === "streaming_started") setImmediate(() => speech.resolve("bring the blue one"));
+    };
+    await orchestrateSendMessage(server, null, undefined, id, "what did I ask?", Date.now(), scripted([reply("done")], seen));
+  } finally {
+    speech.resolve("");
+    await asr;
+  }
+  expect(seen.messages![0].find(message => message.metadata?.audio)?.content).toContain("bring the blue one");
+  expect(userTexts(id)).toEqual([text, "what did I ask?"]);
+});
+
+test("a Claude queue receipt keeps the recording even if ASR fails and later text catches up", async () => {
+  const id = newConversation("live-audio");
+  conversations.setModel(id, "anthropic", "claude-opus-5-5", "high", false);
+  const clip = crypto.randomUUID();
+  const text = voiceMarker(clip);
+  const base64 = Buffer.from("RIFF0000WAVEtest").toString("base64");
+  saveVoiceClips(text, [{ id: clip, base64 }]);
+  const speech = Promise.withResolvers<string>();
+  const asr = voiceTranscript(clip, () => speech.promise);
+  await conversations.pushQueuedMessage(id, text, "next-turn");
+  await conversations.pushQueuedMessage(id, "also this", "next-turn");
+  const offers: string[][] = [];
+  const callbacks: OrchestrationCallbacks = {
+    onHeaders() {}, onComplete() {},
+    streamMessageFn: async (_, _messages, _model, stream, options) => {
+      const source = options!.queuedInput!;
+      const ready = Promise.withResolvers<void>();
+      const unsubscribe = source.subscribe(ready.resolve);
+      try {
+        offers.push(source.pending().map(input => input.text));
+        speech.reject(new Error("offline"));
+        await ready.promise;
+        const inputs = source.pending();
+        offers.push(inputs.map(input => splitOwnerMessageId(input.text).text));
+        await stream.onQueuedInput!(inputs);
+        await stream.onQueuedInput!(inputs);
+      } finally { unsubscribe(); }
+      return reply("done");
+    },
+  };
+  try {
+    await orchestrateSendMessage(fakeServer([]), null, undefined, id, "continue", Date.now(), callbacks);
+  } finally {
+    speech.resolve("");
+    await asr;
+  }
+  expect(offers).toEqual([[], ["[Transcription unavailable]", "also this"]]);
+  expect(userTexts(id)).toEqual(["continue", text, "also this"]);
   expect(conversations.getQueuedMessages(id)).toEqual([]);
 });
 

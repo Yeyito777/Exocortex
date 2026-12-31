@@ -1,4 +1,4 @@
-import { fastModeServiceTier } from "@exocortex/shared/messages";
+import { fastModeServiceTier, supportsNativeAudio, voiceIds } from "@exocortex/shared/messages";
 /**
  * Streaming orchestration for exocortexd.
  *
@@ -43,7 +43,9 @@ import { goalContinuationPrompt as formatGoalContinuation, goalTimeLimitReason, 
 import { goalRemainingMs } from "@exocortex/shared/goals";
 import { conversationWorkspaceDir } from "@exocortex/shared/paths";
 import { LONG_CHRONO_SLEEP_THRESHOLD_MS } from "@exocortex/shared/chrono";
-import { isDetachedTurnError } from "./abort";
+import { isDetachedTurnError, raceAbort } from "./abort";
+import { savedTranscript, voiceTextContent, voiceWords } from "./voice-clips";
+import { voiceReadsForReplay, voiceTranscript } from "./voice-transcription";
 import { createProviderTurnSession, streamMessage } from "./api";
 import type { StreamingStopReason, UnwindConversationCommand } from "./protocol";
 import {
@@ -1203,6 +1205,27 @@ async function orchestrateAdmittedAssistantTurn(
     lookingUp.set(id, read);
     return read;
   };
+  // A switch can take effect between upload and delivery. Only text models
+  // need the words before accepting a prompt. Share the upload's ASR, or
+  // finish an interrupted one after restart. A missing file must not stall FIFO.
+  const nativeAudio = supportsNativeAudio(conv.provider, conv.model);
+  const voiceReads = new Map<string, Promise<void> | null>();
+  const waitingForVoice = (text: string) => {
+    if (nativeAudio || !text.includes("[voice:")) return;
+    const reads: Promise<void>[] = [];
+    for (const id of voiceIds(text)) {
+      let read = voiceReads.get(id);
+      if (read === undefined) {
+        read = savedTranscript(id) ? null : voiceTranscript(id).catch(() => undefined).then(() => {
+          voiceReads.set(id, null);
+          for (const listener of inputListeners) listener();
+        });
+        voiceReads.set(id, read);
+      }
+      if (read) reads.push(read);
+    }
+    return reads.length ? Promise.all(reads) : undefined;
+  };
   const queuedInput: QueuedInputSource = {
     pending() {
       // A later prompt cannot overtake an unresolved reply. Wake the
@@ -1210,6 +1233,7 @@ async function orchestrateAdmittedAssistantTurn(
       const pending: QueuedInput[] = [];
       for (const entry of convStore.getQueuedMessages(convId, { forDelivery: true })) {
         if (convStore.waitsForTurnEnd(entry)) continue;
+        if (!entry.automation && waitingForVoice(entry.text)) break;
         const id = lookupNeeded(entry);
         if (id) {
           if (!lookingUp.has(id)) void lookup(id).then(target => {
@@ -1221,7 +1245,9 @@ async function orchestrateAdmittedAssistantTurn(
         const text = ownerChatPrompt(convId, liveConv, entry.text, entry.automation, entry.id, {
           id: entry.replyTo, messages: () => transcriptSoFar(), older: olderTargets.get(entry.replyTo ?? ""),
         }).text;
-        pending.push({ id: entry.id, timing: inputTiming(entry), text, ...(entry.automation ? { automation: entry.automation } : {}), ...(entry.images ? { images: entry.images } : {}) });
+        const words = conv.provider !== "openai" && !entry.automation ? voiceWords(text) : text;
+        pending.push({ id: entry.id, timing: inputTiming(entry), text: words, ...(words !== text ? { originalText: text } : {}),
+          ...(entry.automation ? { automation: entry.automation } : {}), ...(entry.images ? { images: entry.images } : {}) });
       }
       return pending;
     },
@@ -1239,7 +1265,7 @@ async function orchestrateAdmittedAssistantTurn(
   const takenQueueEntry = (input: QueuedInput): QueuedMessage => {
     const entry = convStore.getQueuedMessageById(input.id) ?? offeredQueueEntries.get(input.id)
       ?? { id: input.id, convId, text: input.text, timing: "next-turn", source: "daemon", createdAt: Date.now() };
-    return { ...entry, text: input.text, images: input.images };
+    return { ...entry, text: input.originalText ?? input.text, images: input.images };
   };
   // A steer signaled during this turn that has not been delivered yet. Input
   // queued before the turn started waits for a boundary, so the turn's own
@@ -1473,6 +1499,10 @@ async function orchestrateAdmittedAssistantTurn(
       log("warn", `orchestrator: copied invalid active context for ${convId} to ${quarantinePath}; refusing archive replay`);
       // Preserve the checkpoint in place as well: clearing it would make the
       // next /replay silently submit the full archive again.
+    }
+    if (!nativeAudio) {
+      const waiting = voiceReadsForReplay(conv, acceptedUserMessage ?? conv.messages.findLast(isRealUserMessage));
+      if (waiting) await raceAbort(waiting, ac.signal);
     }
     apiMessages = job("build model context", () => buildConversationApiContext(conv, accountScope, "left out").messages);
   } catch (error) {
@@ -2451,6 +2481,8 @@ async function orchestrateAdmittedAssistantTurn(
         ? liveConv.lastContextTokens
         : Math.max(liveConv.lastContextTokens ?? 0, estimateContextTokens(agentState.contextMessages, liveConv.provider));
       for (const qm of drained) {
+        const waiting = !taken && !qm.automation && waitingForVoice(qm.text);
+        if (waiting) await raceAbort(waiting, ac.signal);
         await prepareArchiveHashes(checkpointTranscript);
         if (!canStore()) return [];
         const injectedStartedAt = Date.now();
@@ -2478,7 +2510,7 @@ async function orchestrateAdmittedAssistantTurn(
         if (!options.replyAwaited) stampQueuedSubagentQuestion(convId, storedUser, qm.text);
         apiMsgs.push({
           role: "user",
-          content: storedUser.content,
+          content: storedUser.metadata?.audio && conv.provider !== "openai" ? voiceTextContent(storedUser.content) : storedUser.content,
           metadata: storedUser.metadata,
           contextCheckpoint: storedUser.contextCheckpoint,
         });
