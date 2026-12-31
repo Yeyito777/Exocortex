@@ -93,7 +93,9 @@ function jsonError(provider: string, status: number, message: string): Response 
  * and the turn takes over from there; the others will not clear up.
  */
 function linkError(provider: string, error: unknown, hasFallback = false): Response {
-  if (isAbortLikeError(error)) return new Response(null, { status: 499 });
+  // SSH itself can report "Software caused connection abort". Link
+  // operations identify a cancelled client with a typed AbortError.
+  if (error instanceof Error && error.name === "AbortError") return new Response(null, { status: 499 });
   const message = error instanceof Error ? error.message : String(error);
   const response = jsonError(provider, 503, isTransientProviderProxyError(error) || hasFallback
     ? `${PROVIDER_PROXY_LINK_DOWN_PREFIX}${message}`
@@ -333,7 +335,7 @@ export class ProviderProxyForwarder {
         try {
           response = await link.openHttp({ provider, method: request.method, target, headers, body }, request.signal);
         } catch (error) {
-          if (request.signal.aborted || isAbortLikeError(error)) return new Response(null, { status: 499 });
+          if (request.signal.aborted) return new Response(null, { status: 499 });
           if (!isTransientProviderProxyError(error)) return jsonError(provider, 502, `Exocortex /proxy: ${error instanceof Error ? error.message : String(error)}`);
           // The link dropped before the upstream answered: send it again once the link is back.
           if (Date.now() >= deadline) return linkError(provider, error, hasFallback());

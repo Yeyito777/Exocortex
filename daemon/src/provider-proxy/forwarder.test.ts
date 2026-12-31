@@ -161,6 +161,20 @@ describe("provider proxy forwarder", () => {
     expect(link.requests).toHaveLength(1);
   });
 
+  test.each(["connecting", "opening a request"])("SSH reporting 'connection abort' while %s is a link failure, not a client cancellation", async phase => {
+    const lost = async () => { throw new ProviderProxyUnavailableError("ssh: Software caused connection abort"); };
+    const link = fakeLink();
+    if (phase === "connecting") link.ready = lost;
+    else Object.assign(link, { openHttp: lost });
+    const forwarder = start(() => link, undefined, { linkHoldMs: 0 });
+    const response = await fetch(`${forwarder.baseUrl("anthropic")}/v1/messages`, {
+      method: "POST", headers: { authorization: `Bearer ${forwarder.secret}` }, body: "{}",
+    });
+    expect(response.status).toBe(503);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(await response.text()).toContain("Exocortex /proxy (link down): ssh: Software caused connection abort");
+  });
+
   test("sends a request again when the link drops before the upstream answers", async () => {
     const link = fakeLink({ dropRequests: 1 });
     const forwarder = start(() => link, undefined, { linkHoldMs: 5_000, linkHoldRetryDelaysMs: [20] });
