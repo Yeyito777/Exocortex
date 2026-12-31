@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as convStore from "./conversations";
 import * as persistence from "./persistence";
-import { loadConversationOffThread } from "./conversation-loader";
+import { loadConversationOffThread, prefetchConversation } from "./conversation-loader";
 import { SHORT_LOAD_MIN_ROWS, SHORT_LOAD_ROWS, recordLoadStarts } from "./load-start";
 import { SqliteConversationStore } from "./sqlite-conversation-store";
 import { SENT_MESSAGE_KIND } from "@exocortex/shared/messages";
@@ -99,6 +99,57 @@ test("requesting a recent window on Astra verifies its checkpoint just once", ()
     expect(step.value?.result.validatedActiveContext).toBe(true);
     expect(queries.mock.calls.filter(([sql]) => sql.includes("SELECT a.payload_json,i.*"))).toHaveLength(1);
   } finally { queries.mockRestore(); }
+});
+
+function backOnClaude() {
+  const { store, conv } = fixture(8, 2);
+  conv.activeContext = { ...conv.activeContext!, kind: "plaintext",
+    messages: [createModelVisibleSystemNotice("summary", conv.model, "context_checkpoint", 123)] };
+  conv.provider = "anthropic";
+  conv.model = MODEL;
+  for (let i = 0; i < SHORT_LOAD_MIN_ROWS; i++) conv.messages.push(answer(i));
+  const from = conv.messages.length;
+  conv.messages.push(createStoredUserMessage("resume here", MODEL, from, undefined, {
+    contextCheckpoint: createStoredUserContextCheckpoint(conv),
+  }));
+  recordLoadStarts(conv.messages, from);
+  for (let i = 1; i < SHORT_LOAD_ROWS; i++) conv.messages.push(answer(from + i));
+  return { store, conv, from };
+}
+
+test("a compacted chat with a new resume point does not stay on a cached whole load", async () => {
+  const { store, conv, from } = backOnClaude();
+  strip(conv.messages[from]!);
+  store.save(conv);
+  const first = await short(store, conv.id);
+  expect(first.loadDiagnostics?.loaded).toBe("whole");
+  store.saveLoadStart(conv.id, first.leftLoadStart!);
+  const next = await short(store, conv.id);
+  expect(next.loadDiagnostics?.loaded).toBe("short");
+  expect(next.window?.prefixSequence).toBe(from);
+});
+
+test("opening a compacted chat back on Claude warms the recent session without replacing whole reads", async () => {
+  const { store, conv, from } = backOnClaude();
+  store.save(conv);
+  const warming = prefetchConversation(conv.id, store.path);
+  const joined = await short(store, conv.id);
+  expect(await warming).toBe(true);
+  expect(joined.loadDiagnostics).toMatchObject({ cacheHit: true, loaded: "short", archiveRowsRead: 0 });
+  expect(joined.conversation.messages).toHaveLength(SHORT_LOAD_ROWS);
+  expect(store.adoptLoadedConversation(joined)).toBe(true);
+  const again = await short(store, conv.id);
+  expect(again.conversation.messages).toEqual(conv.messages.slice(from));
+
+  // A model switch needs every row from the checkpoint on.
+  const whole = await adopted(store, conv.id, false);
+  expect(whole.loadDiagnostics).toMatchObject({ loaded: "whole" });
+  expect(whole.conversation.messages).toEqual(conv.messages.slice(whole.window!.prefixSequence));
+  expect(whole.window!.prefixSequence).toBeLessThan(from);
+  const resumed = planClaudePrompt(buildConversationApiContext(joined.conversation, undefined, "left out").messages, "/w");
+  expect(resumed.resume).not.toBeNull();
+  expect(resumed).toEqual(planClaudePrompt(buildConversationApiContext(whole.conversation).messages, "/w"));
+  expect((await short(store, conv.id)).conversation.messages).toHaveLength(SHORT_LOAD_ROWS);
 });
 
 test("a short load begins at a recent prompt and answers what a whole load does", async () => {

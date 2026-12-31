@@ -3,6 +3,7 @@
  * A chat of 50,000 rows takes seconds, so the jobs take turns (see nextJob).
  */
 import { randomUUID } from "node:crypto";
+import { SHORT_LOAD_MIN_ROWS } from "./load-start";
 import { SqliteConversationStore } from "./sqlite-conversation-store";
 import { isReplayHistoryMessage, type StoredMessage } from "./messages";
 import type { ArchiveHashCursor, ConversationLoadPiece, ConversationLoadRequest, ConversationLoadResponse, ConversationLoadResult } from "./conversation-load-protocol";
@@ -21,7 +22,7 @@ const MAX_TAIL_ENDS = 4;
 const digest = (hash: ReplayHash) => hash.copy().digest("hex").slice(0, 24);
 const prefixes = new Map<string, Prefix>();
 type Read = NonNullable<ReturnType<SqliteConversationStore["loadRuntimeWindow"]>>;
-const cache = new Map<string, { read: Read; token: string; bytes: number }>();
+const cache = new Map<string, { read: Read; token: string; bytes: number; short: boolean }>();
 let cacheBytes = 0;
 const CACHE_BYTES = 64 * 1024 * 1024;
 const CACHE_ENTRIES = 8;
@@ -71,22 +72,30 @@ function removeCached(key: string) {
   if (entry) cacheBytes -= entry.bytes;
   cache.delete(key);
 }
-function cached(key: string, token: string | null): Read | null {
+function cached(key: string, token: string | null, short: boolean): Read | null {
   const entry = cache.get(key);
   if (!entry) return null;
   if (entry.token !== token) { removeCached(key); return null; }
+  const { window, conversation } = entry.read.result;
+  // Only a session resume can use a recent part. Conversely, a previous
+  // whole read for a switch should not cost a resume tens of thousands of rows.
+  if (window?.sparse?.recent && !short) return null;
+  if (short && !entry.short && conversation.provider === "anthropic" && conversation.messages.length >= SHORT_LOAD_MIN_ROWS) return null;
   cache.delete(key); cache.set(key, entry);
   return entry.read;
 }
-function retain(key: string, token: string, read: Read) {
+function retain(key: string, token: string, read: Read, short: boolean) {
   if (!read.result.validatedActiveContext || !read.result.window?.prefixSequence) return false;
   // Bodies are only the actual tail. Never cache full/uncompacted archives.
+  // JSON skips the Map of older notices in a recent part.
+  const notices = read.result.window.sparse?.recent?.notices;
   const bytes = Buffer.byteLength(JSON.stringify(read.result)) * 2
+    + (notices ? Buffer.byteLength(JSON.stringify([...notices])) * 2 : 0)
     + (read.result.window.sparse ? 0 : read.result.window.prefixSequence * 320) + ENTRY_OVERHEAD;
   if (bytes > MAX_ENTRY_BYTES) return false;
   removeCached(key);
   while (cache.size && (cacheBytes + bytes > CACHE_BYTES || cache.size >= CACHE_ENTRIES)) removeCached(cache.keys().next().value!);
-  cache.set(key, { read, token, bytes }); cacheBytes += bytes;
+  cache.set(key, { read, token, bytes, short }); cacheBytes += bytes;
   return true;
 }
 function send(response: ConversationLoadResponse | ConversationLoadPiece) { globalThis.postMessage(response); }
@@ -140,24 +149,26 @@ function takeTurn(job: Job): boolean {
     return true;
   }
   const full = request.type === "load" && request.full;
+  // Opening a chat should warm the same window as an ordinary first turn.
+  const short = request.type === "prefetch" || request.short;
   if (!job.read) {
     if (request.type === "prefetch" && !store.runtimeArchiveFitsCache(request.id, MAX_CONTENT_BYTES)) {
       send({ requestId: request.requestId, warmed: false });
       return true;
     }
     const token = store.runtimeCacheToken(request.id);
-    const hit = full ? null : cached(key, token);
+    const hit = full ? null : cached(key, token, short);
     if (hit) { finish(request, key, store, hit, true); return true; }
-    job.read = { rows: store.readRuntimeWindow(request.id, randomUUID(), full, false, request.type === "load" && request.short), token };
+    job.read = { rows: store.readRuntimeWindow(request.id, randomUUID(), full, false, short), token };
   }
   const step = job.read.rows.next();
   if (!step.done) return false;
   const loaded = step.value, { token } = job.read;
   // Never cache a snapshot changed during the read. Unrelated commits
   // do not invalidate it; trigger coverage is checked with schema changes.
-  if (loaded && !full && token && loaded.result.window?.prefixSequence && !loaded.result.window.sparse?.recent
+  if (loaded && !full && token && loaded.result.window?.prefixSequence
       && store.runtimeCacheToken(request.id) === token && store.runtimeArchiveFitsCache(request.id, MAX_CONTENT_BYTES)) {
-    retain(key, token, loaded);
+    retain(key, token, loaded, short);
   }
   finish(request, key, store, loaded, false);
   return true;
@@ -166,17 +177,21 @@ function takeTurn(job: Job): boolean {
 function finish(request: JobRequest, key: string, store: SqliteConversationStore, loaded: Read | null, cacheHit: boolean) {
   if (request.type === "prefetch") {
     const current = store.runtimeCacheToken(request.id);
-    const warmed = !!cached(key, current);
+    const warmed = !!cached(key, current, true);
     send({ requestId: request.requestId, warmed });
     // A large provider payload can put an apparently small tail over
     // budget. Give a waiting same-chat load this verified snapshot once,
     // without retaining it or making the foreground repeat the scan.
     if (warmed || !loaded || !current || current !== loaded.result.readRevision) return;
-    const joined = queued.findIndex(other => other.type === "load" && !other.full && keyOf(other) === key);
+    const joined = queued.findIndex(other => other.type === "load" && !other.full
+      && (other.short || !loaded.result.window?.sparse?.recent) && keyOf(other) === key);
     if (joined < 0) return;
     request = queued.splice(joined, 1)[0];
   }
   if (!loaded) { send({ requestId: request.requestId, result: null }); return; }
+  // Adoption stores this newly discovered resume point outside the transcript.
+  // Its revision stays the same, so another load must check for it on disk.
+  if (loaded.result.leftLoadStart && cache.get(key)?.read === loaded) removeCached(key);
   const handle = randomUUID();
   const result: ConversationLoadResult = { ...loaded.result,
     window: loaded.result.window ? { ...loaded.result.window, handle } : undefined,
