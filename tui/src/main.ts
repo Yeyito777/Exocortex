@@ -59,7 +59,7 @@ import { expandMacros, macroEnvironmentForState } from "./macros";
 import { applyInlineCommands, previewInlineCommands, type InlineCommandApplication } from "./inlineeffort";
 import { resolveSubmittedPrompt } from "./slashsearch";
 import { advanceDeferredHistoryRender, hasDeferredHistoryRenderWork, invalidateHistoryRenderCache } from "./historylayout";
-import { render } from "./render";
+import { render, workingFadeActive } from "./render";
 import { getViewStart, preserveViewportAcrossResize } from "./chatscroll";
 import { holdFrames, invalidateFrame, releaseFrames, scrollRegionsEnabled } from "./frame";
 import {
@@ -654,17 +654,18 @@ function renderDelayForEvent(event: Event): number {
 /** Re-render active stream/task durations on the next exact second boundary. */
 function resetStreamTick(): void {
   clearStreamTick();
-  // The model ladder's top-bar animation (Shift+Up/Down) rides this tick too.
+  // The model ladder and the Working row's fade share this tick.
   const ladderDelay = modelLadderFrameDelay(state);
+  const animationDelay = workingFadeActive(state) ? Math.min(ladderDelay ?? Infinity, FRAME_DELAY_MS) : ladderDelay;
   if (state.sshConnecting || state.contextCompactionStartedAt != null || state.connectionWaitStartedAt != null
       || (state.historyLoadingOlder && getViewStart(state) === 0)
       || isActiveConversationLoading(state)
       || workingRowVisible(state)) {
-    streamTickTimer = setTimeout(() => scheduleRender(0), Math.min(80, ladderDelay ?? 80));
+    streamTickTimer = setTimeout(() => scheduleRender(0), Math.min(80, animationDelay ?? 80));
     return;
   }
   const tickDelays: number[] = [];
-  if (ladderDelay !== null) tickDelays.push(ladderDelay);
+  if (animationDelay !== null) tickDelays.push(animationDelay);
   const startedAt = state.pendingAI?.metadata?.workTimerStartedAt ?? state.pendingAI?.metadata?.startedAt;
   if (isStreaming(state) && typeof startedAt === "number" && inlineSleepMetadataEndedAt(state) === null) {
     tickDelays.push(msUntilNextElapsedSecond(startedAt));

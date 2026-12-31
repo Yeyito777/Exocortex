@@ -34,7 +34,8 @@ import { dayDivider, type BuildMessageLinesResult, type MessageBound, type Rende
 import { computeBottomLayout } from "./chatlayout";
 import { PROMPT_PREFIX_WIDTH } from "./promptrows";
 import { show_cursor, hide_cursor, cursor_block, cursor_underline, cursor_bar, applyLineBg } from "./terminal";
-import { hexToAnsi, theme } from "./theme";
+import { hexToAnsi, terminalColorLevel, theme } from "./theme";
+import { ansiColorToRgb, rgbToAnsi } from "./terminalcolors";
 import { clampCursor, stripAnsi, contentBounds, logicalLineRange } from "./historycursor";
 import { userTextCanonicalCells, type UserTextSpan } from "./usertextcells";
 import { applyLineBgOutside, renderLineWithCursor, renderLineWithSearch, renderLineWithSelection } from "./cursorrender";
@@ -879,9 +880,35 @@ function bottomAlignedViewportRows(
   return padded;
 }
 
-/** The first rows a view at the bottom showed: still there, a landing message glides in from them. */
-const topRowsBefore = new WeakMap<RenderState, string>();
+/** Remember the painted bottom. A history refresh can replace state.layout before the next paint. */
+interface PaintedBottom {
+  context: string;
+  viewStart: number;
+  key: string;
+  working: boolean;
+  /** In a short chat the text stays put. Fade the spinner in the row it vacated. */
+  spinner?: { row: number; line: string; fadingSince?: number };
+}
+
+const bottomBefore = new WeakMap<RenderState, PaintedBottom>();
 const topRowsKey = (lines: readonly string[], viewStart: number) => lines.slice(viewStart, viewStart + 3).join("\n");
+
+export function workingFadeActive(state: RenderState): boolean {
+  return bottomBefore.get(state)?.spinner?.fadingSince !== undefined;
+}
+
+function fadeWorkingLine(line: string, progress: number): string {
+  const bg = ansiColorToRgb(theme.appBg ?? "", 48);
+  if (!bg) return line;
+  const t = progress * progress * (3 - 2 * progress);
+  const fade = (color: string) => {
+    const fg = ansiColorToRgb(color, 38);
+    if (!fg) return color;
+    const channel = (i: number) => fg[i] + (bg[i] - fg[i]) * t;
+    return rgbToAnsi(38, channel(0), channel(1), channel(2), terminalColorLevel);
+  };
+  return line.replace(theme.accent, fade(theme.accent)).replace(theme.muted, fade(theme.muted));
+}
 
 function composeFloatingHistoryViewport(
   allLines: string[],
@@ -1673,7 +1700,7 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   const historyWidth = taskLayout.historyWidth;
   const scrolledSuffix = state.scrollOffset > 0 && hasDeferredHistoryRenderWork(state)
     && state.deferredHistoryRender?.width === chatW;
-  const { lines: allLines, messageBounds, wrapContinuation, lineAnchors, revision: historyRevision } = layoutHistory(state, chatW, messageAreaHeight);
+  const { lines: allLines, messageBounds, wrapContinuation, lineAnchors, revision: historyRevision, working } = layoutHistory(state, chatW, messageAreaHeight);
   const totalLines = allLines.length;
 
   state.historyCursor = offDayDivider(clampCursor(state.historyCursor, allLines), lineAnchors, allLines, lastCursorRows.get(state));
@@ -1682,7 +1709,6 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   // Pin scroll position: if user is scrolled up and content changes,
   // adjust offset so the viewport stays on the same content.
   const prevTotal = state.layout.totalLines;
-  const prevMessageAreaHeight = state.layout.messageAreaHeight;
   const previousScrollOffset = state.scrollOffset;
   const unpinnedScrollOffset = state.scrollOffset;
   // Finishing the opening suffix adds rows above the reader. Its bottom
@@ -1767,6 +1793,7 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
     }
     return 0;
   };
+  let bottom: PaintedBottom | undefined;
   if (smooth) {
     const maxOffset = Math.max(0, totalLines - messageAreaHeight);
     const logical = Math.min(state.scrollOffset, maxOffset);
@@ -1779,12 +1806,20 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
     const opening = isActiveConversationLoading(state) ? "|opening" : "";
     const view = state.showToolOutput ? "detail" : state.showTurnWork ? "work" : chatViewActive(state) ? "chat" : "folded";
     const context = `${state.convId ?? ""}${opening}|${view}|${state.cols}x${state.rows}|${messageAreaHeight}|${chatW}|${historyWidth}`;
-    // A message landing glides in from the rows he was reading.
-    const prevViewStart = Math.max(0, prevTotal - prevMessageAreaHeight);
-    if (scrollUpdate.landed && prevMessageAreaHeight === messageAreaHeight
-      && topRowsBefore.get(state) === topRowsKey(allLines, prevViewStart)) {
-      const rows = maxOffset - prevViewStart;
-      if (rows > logical) smooth.arrive(rows, arrivalDurationMs(rows - logical));
+    // A reply slides up into view. When Working and its margin leave,
+    // the same rows slide back down, even if the history refreshed with it.
+    if (state.scrollOffset === 0) {
+      bottom = { context, viewStart: maxOffset, key: topRowsKey(allLines, maxOffset), working: !!working };
+    }
+    const before = bottomBefore.get(state);
+    if (before?.context === context) {
+      const rows = maxOffset - before.viewStart;
+      const landing = scrollUpdate.landed && rows > logical;
+      const leaving = before.working && bottom && !working && rows < 0;
+      if ((landing || leaving) && before.key === topRowsKey(allLines, before.viewStart)) {
+        smooth.arrive(rows, arrivalDurationMs(rows - logical));
+      }
+      if (bottom && !working && !scrollUpdate.landed && maxOffset === 0) bottom.spinner = before.spinner;
     }
     if (scrollUpdate.topAnchorRow === null || smooth.arriving()) {
       const target = scrollUpdate.topAnchorRow === null ? logical : Math.min(maxOffset, logical + rowsWrappedAboveAnchor(scrollUpdate.topAnchorRow));
@@ -1793,8 +1828,6 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
     } else {
       smooth.snap(logical);
     }
-    if (state.scrollOffset === 0) topRowsBefore.set(state, topRowsKey(allLines, Math.max(0, totalLines - messageAreaHeight)));
-    else topRowsBefore.delete(state);
   }
   const preserveViewportTop = topAnchored;
 
@@ -1859,6 +1892,23 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
     vAnchor, vCursor, vStartRow, vEndRow,
     hlFirst, hlLast, searchQuery, lineAnchors,
   );
+  // Keep the fade out of history and hit testing. A new row always wins.
+  if (bottom) {
+    const last = viewportRows.at(-1);
+    if (working && last?.lineIndex === working.row && bottom.viewStart === 0 && !state.historyHasOlder) {
+      bottom.spinner = { row: viewportRows.length - 1, line: last.line };
+    } else if (bottom.spinner) {
+      const spinner = bottom.spinner;
+      const now = Date.now();
+      spinner.fadingSince ??= now;
+      const progress = (now - spinner.fadingSince) / arrivalDurationMs(1);
+      if (progress < 1 && spinner.row >= viewportRows.length) {
+        appendRowWrite(ctx, messageAreaStart + spinner.row, chatCol, bgLine(fadeWorkingLine(spinner.line, progress)));
+      } else bottom.spinner = undefined;
+    }
+    bottomBefore.set(state, bottom);
+  } else bottomBefore.delete(state);
+
   // Chat view, read further up: a message to him landed below. Its row stays
   // put while the history glides under it: the moving rectangles, image clip
   // regions and images stop at the row above it (paneBottom).

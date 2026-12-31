@@ -70,12 +70,13 @@ scrolled up, a jump to the bottom after sending, a different conversation, and
 frames that had to be repainted. A different view (Ctrl+I, Ctrl+Shift+I), like a
 different conversation or size, also ends any glide still in flight: the new
 rows never slide on with it.
-A message landing in Chat while he is at the bottom is the one exception with
-its own pace (`SmoothScroller.arrive`, `arrivalDurationMs`): the view starts on
-the rows he was reading and moves to where the message puts it in 340-450 ms,
-longer for a longer way and starting softly, so his eye can follow the line (the 100 ms of a
-scroll reads as a jump over half a pane). A message taller than the pane
-glides too, until its first row is on top. Scrolled up, nothing moves.
+In Chat, incoming replies and the departing Working row have their own pace
+(`SmoothScroller.arrive`, `arrivalDurationMs`). At the bottom a reply glides in
+over 340–450 ms, starting softly so the reader can follow the line. A reply
+taller than the pane glides until its first row reaches the top. When Working
+and its margin leave, the reply settles back down at the same pace, even if a
+history refresh comes in the same frame. In a chat that fits, Working fades
+in place and the text stays put. Scrolled up, nothing moves.
 `tui/src/chat-arrival-glide.test.ts`.
 
 Content that moves by itself glides only when the bottom grows or shrinks

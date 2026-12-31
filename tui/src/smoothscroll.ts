@@ -237,9 +237,9 @@ export class SmoothScroller {
   }
 
   /**
-   * A message landed below what he was reading and the next layout shows it:
-   * the view starts `rows` further from the bottom, on the rows he had, and
-   * glides from there to wherever that layout puts it.
+   * Start on the rows he was reading and glide to their new position.
+   * Negative rows when Working leaves start just past the new bottom:
+   * gridFor clamps the layout and st keeps the rows scrolled out below.
    */
   arrive(rows: number, ms: number): void {
     if (!this.gridValid) return;

@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
+import { preserveViewportAcrossHistoryMutation } from "./chatscroll";
 import { createInitialState, type RenderState } from "./state";
 import { setScrollRegionsEnabled } from "./frame";
 import { SmoothScroller, setSmoothScroller, smoothScrollerFor } from "./smoothscroll";
 import { createPendingAI, type Message, type MessageMetadata } from "./messages";
+import { workingFadeActive } from "./render";
 import { TerminalScreen } from "./testhelpers/terminalscreen";
 import { scratchpadHash } from "@exocortex/shared/scratchpad";
 import { captureRender, glides } from "./testhelpers/smoothframes";
@@ -99,5 +101,98 @@ describe("a message landing in the chat while he reads the last one", () => {
     const { out } = arrive(state, para("New", 8));
     expect(glides(out)).toEqual([]);
     expect(screen.plainRows()[4]).toBe(before);
+    state.pendingAI = null;
+    const end = captureRender(state);
+    screen.feed(end);
+    expect(glides(end)).toEqual([]);
+    expect(screen.plainRows()[4]).toBe(before);
   });
+});
+
+describe("the Working row leaving Chat after the reply", () => {
+  for (const pad of [false, true]) for (const refresh of [false, true]) {
+    test(`the reply settles gently as Working slides out${pad ? " beside a scratchpad" : ""}${refresh ? " with a history refresh" : ""}`, () => {
+      const state = chat(true);
+      if (pad) withScratchpad(state);
+      const smooth = smoothScrollerFor(state)!;
+      const sample = () => {
+        screen.feed(captureRender(state));
+        return screen.plainRows().findIndex(row => row.includes("Cpu line 7")) + smooth.drawnOffset();
+      };
+      const before = sample();
+      expect(screen.plainRows()[state.layout.sepAbove - 2]).toContain("Working");
+      state.pendingAI = null;
+      if (refresh) preserveViewportAcrossHistoryMutation(state, () => { state.messages = [...state.messages]; });
+      const way = [];
+      for (let t = 0; t <= 400; t += 4) { way.push(sample()); now += 4; }
+      expect(way[0]).toBeCloseTo(before);
+      expect(way[6]! - before).toBeLessThan(0.1);
+      expect(way[25]! - before).toBeGreaterThan(0.4);
+      expect(way[25]! - before).toBeLessThan(1.2);
+      expect(Math.min(...steps(way))).toBeGreaterThanOrEqual(0);
+      expect(way.at(-1)).toBe(before + 2);
+      expect(smooth.busy()).toBe(false);
+      expect(screen.plainRows().join("")).not.toContain("Working");
+    });
+  }
+
+  test("when the chat fits, Working fades in the vacated row without moving the reply", () => {
+    const state = chat(true);
+    state.messages = state.messages.slice(-2);
+    screen.feed(captureRender(state));
+    const before = screen.plainRows();
+    const row = before.findIndex(line => line.includes("Working"));
+    expect(row).toBeGreaterThan(0);
+    state.pendingAI = null;
+    screen.feed(captureRender(state));
+    expect(screen.plainRows()).toEqual(before);
+    expect(workingFadeActive(state)).toBe(true);
+    expect(state.historyLines.join("")).not.toContain("Working");
+    setSystemTime(T + 200);
+    const fading = captureRender(state);
+    screen.feed(fading);
+    expect(fading).toContain("Working");
+    expect(screen.plainRows()).toEqual(before);
+    setSystemTime(T + 400);
+    screen.feed(captureRender(state));
+    expect(workingFadeActive(state)).toBe(false);
+    expect(screen.plainRows()[row]!.trim()).toBe("");
+    expect(screen.plainRows().slice(0, row)).toEqual(before.slice(0, row));
+  });
+
+  test("a fresh reply takes the fading row immediately", () => {
+    const state = chat(true);
+    state.messages = state.messages.slice(-2);
+    screen.feed(captureRender(state));
+    state.pendingAI = null;
+    screen.feed(captureRender(state));
+    expect(workingFadeActive(state)).toBe(true);
+    state.messages.push(sent("New message", T));
+    screen.feed(captureRender(state));
+    expect(workingFadeActive(state)).toBe(false);
+    expect(screen.plainRows().join("")).not.toContain("Working");
+    expect(screen.plainRows().join("")).toContain("New message");
+  });
+});
+
+test("ending work while the reply is sliding in keeps the text moving continuously", () => {
+  for (const delay of [100, 240, 320]) {
+    const state = chat(true);
+    const smooth = smoothScrollerFor(state)!;
+    screen.feed(captureRender(state));
+    state.messages.push(sent(para("New", 6), T));
+    const way: number[] = [];
+    for (let t = 0; t <= 800; t += 4) {
+      if (t === delay) state.pendingAI = null;
+      screen.feed(captureRender(state));
+      const index = screen.plainRows().findIndex(row => row.includes("Cpu line 7"));
+      way.push(index + smooth.drawnOffset());
+      now += 4;
+    }
+    const move = steps(way);
+    expect(Math.max(...move.map(Math.abs))).toBeLessThan(0.4);
+    expect(Math.max(...steps(move).map(Math.abs))).toBeLessThan(0.04);
+    expect(smooth.busy()).toBe(false);
+    expect(smooth.drawnOffset()).toBe(0);
+  }
 });
