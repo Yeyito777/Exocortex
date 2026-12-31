@@ -105,6 +105,25 @@ describe("handoff transcripts", () => {
 });
 
 describe("switching between Claude Code and Astra", () => {
+  test("OpenAI skips old tool image bytes once five newer valid images fill the request", () => {
+    let reads = 0;
+    const old = { ...image, source: { ...image.source, get data() { reads++; return PNG; } } };
+    const corrupt = { ...image, source: { ...image.source, data: "aGVsbG8=" } };
+    const history: ApiMessage[] = [
+      { role: "assistant", content: [{ type: "tool_use", id: "old", name: "Read", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "old", content: [old] }] },
+      { role: "user", content: [image, image] },
+      { role: "assistant", content: [{ type: "tool_use", id: "new", name: "Read", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "new", content: [image, corrupt, image] }] },
+      { role: "user", content: [image, corrupt, image] },
+    ];
+    const input = buildOpenAIInput(history);
+    expect(JSON.stringify(input).match(/input_image/g)).toHaveLength(5);
+    expect(input[2]).toMatchObject({ content: [{ type: "input_text" }, { type: "input_image" }] });
+    expect(input.at(-1)).toMatchObject({ content: [{ type: "input_image" }, { type: "input_text" }, { type: "input_image" }] });
+    expect(reads).toBe(0);
+  });
+
   test("an interrupted Claude call cannot swallow the next prompt's image during repair", () => {
     const history: ApiMessage[] = [
       ...mixedHistory(),

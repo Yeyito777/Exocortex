@@ -101,9 +101,10 @@ function buildImageInputPart(
   mediaType: string,
   base64: string,
   imageLimiter: ImageReplayLimiter,
+  messageIndex: number,
 ): { type: "input_image"; image_url: string } | { type: "input_text"; text: string } {
   if (imageLimiter.validImage(mediaType, base64)) {
-    if (!shouldSendNextValidImage(imageLimiter)) {
+    if (messageIndex < imageLimiter.startMessage || !shouldSendNextValidImage(imageLimiter)) {
       return { type: "input_text", text: OMITTED_OLDER_IMAGE_TEXT };
     }
     return { type: "input_image", image_url: encodeImage(mediaType, base64) };
@@ -113,13 +114,19 @@ function buildImageInputPart(
 
 interface ImageReplayLimiter {
   validImage: ImageValidator;
-  firstIncludedImageIndex: number;
-  seenValidImages: number;
+  startMessage: number;
+  skipInFirstMessage: number;
 }
 
-function countValidReplayImages(messages: ApiMessage[], validImage: ImageValidator): number {
+function createImageReplayLimiter(messages: ApiMessage[]): ImageReplayLimiter {
+  // Once the newest five valid images are accounted for, older tool
+  // results contribute only text. Avoid decoding and inflating all those
+  // screenshots on every round. Direct uploads still get their distinct
+  // invalid/omitted notices in buildImageInputPart.
+  const validImage = replayImageValidator();
   let count = 0;
-  for (const message of messages) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
     if (message.role !== "user" || typeof message.content === "string") continue;
     for (const block of message.content) {
       if (block.type === "image") {
@@ -128,24 +135,17 @@ function countValidReplayImages(messages: ApiMessage[], validImage: ImageValidat
         count += extractToolResultImages(block.content, validImage).length;
       }
     }
+    if (count >= MAX_OPENAI_INPUT_IMAGES) {
+      return { validImage, startMessage: i, skipInFirstMessage: count - MAX_OPENAI_INPUT_IMAGES };
+    }
   }
-  return count;
-}
-
-function createImageReplayLimiter(messages: ApiMessage[]): ImageReplayLimiter {
-  const validImage = replayImageValidator();
-  const validImageCount = countValidReplayImages(messages, validImage);
-  return {
-    validImage,
-    firstIncludedImageIndex: Math.max(0, validImageCount - MAX_OPENAI_INPUT_IMAGES),
-    seenValidImages: 0,
-  };
+  return { validImage, startMessage: 0, skipInFirstMessage: 0 };
 }
 
 function shouldSendNextValidImage(limiter: ImageReplayLimiter): boolean {
-  const shouldSend = limiter.seenValidImages >= limiter.firstIncludedImageIndex;
-  limiter.seenValidImages += 1;
-  return shouldSend;
+  if (limiter.skipInFirstMessage === 0) return true;
+  limiter.skipInFirstMessage--;
+  return false;
 }
 
 function extractToolResultText(content: string | unknown[]): string {
@@ -176,7 +176,8 @@ export function buildOpenAIInput(history: ApiMessage[]): OpenAIInputItem[] {
     .filter(block => block.type === "tool_use" && block.name === "apply_patch")
     .map(block => (block as Extract<ApiContentBlock, { type: "tool_use" }>).id)));
 
-  for (const message of messages) {
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i];
     if (message.role === "user") {
       if (typeof message.content === "string") {
         input.push({
@@ -194,7 +195,7 @@ export function buildOpenAIInput(history: ApiMessage[]): OpenAIInputItem[] {
         if (block.type === "text") {
           parts.push({ type: "input_text", text: block.text });
         } else if (block.type === "image") {
-          parts.push(buildImageInputPart(block.source.media_type, block.source.data, imageLimiter));
+          parts.push(buildImageInputPart(block.source.media_type, block.source.data, imageLimiter, i));
         }
         if (block.type !== "tool_result") continue;
 
@@ -205,6 +206,7 @@ export function buildOpenAIInput(history: ApiMessage[]): OpenAIInputItem[] {
           output,
         });
 
+        if (i < imageLimiter.startMessage) continue;
         const images = extractToolResultImages(block.content, imageLimiter.validImage)
           .filter(() => shouldSendNextValidImage(imageLimiter));
         if (images.length > 0) {
