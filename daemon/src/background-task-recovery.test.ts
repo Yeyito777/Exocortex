@@ -233,6 +233,45 @@ describe("background task restart recovery", () => {
     }
   });
 
+  test.skipIf(process.platform !== "linux")("stopping a recovered shell releases output held by a setsid descendant", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "exocortex-stop-recovery-"));
+    const taskId = "bash:123:escaped";
+    const recordPath = backgroundTaskRecordPath(taskId, directory);
+    const outputPath = join(directory, "output");
+    const ready = join(directory, "ready");
+    const recovery = new BackgroundTaskRecovery({
+      onConversationChanged() {}, onComplete() {},
+    }, { directory, daemonPid: process.pid + 1, hasConversation: () => true });
+    const runner = Bun.spawn([process.execPath, join(import.meta.dir, "tools/bash-runner.ts")], {
+      stdin: "pipe", stdout: "ignore", cwd: directory, env: process.env,
+    });
+    try {
+      const command = "setsid bash -c 'echo $$ > ready; exec sleep 30' & wait";
+      runner.stdin.write(JSON.stringify({ type: "start", command, cwd: directory, windows: false, outputPath }) + "\n");
+      runner.stdin.write(JSON.stringify({ type: "background", recovery: {
+        recordPath, taskId, ownerConversationId: "stop-owner", title: command, startedAt: Date.now(),
+        backgroundedAt: Date.now(), originDaemonPid: process.pid, outputPath, cwd: directory,
+      } }) + "\n");
+      runner.stdin.end();
+      for (let i = 0; i < 200 && (!existsSync(ready) || !existsSync(recordPath)); i++) await Bun.sleep(10);
+      expect(existsSync(ready)).toBe(true);
+      recovery.scan();
+      expect(stopBackgroundTask(taskId, false).result).toBe("stopping");
+      for (let i = 0; i < 200 && runner.exitCode === null; i++) await Bun.sleep(10);
+      expect(readBackgroundTaskRecord(recordPath)?.state).toBe("completed");
+      recovery.scan();
+      expect(listActiveConversationTasks("stop-owner")).toEqual([]);
+    } finally {
+      const pid = Number(await Bun.file(ready).text().catch(() => ""));
+      if (pid > 0) { try { process.kill(pid, "SIGKILL"); } catch { /* already exited */ } }
+      runner.kill();
+      await runner.exited;
+      recovery.stop();
+      rmSync(directory, { recursive: true, force: true });
+      recovery.scan();
+    }
+  });
+
   test.skipIf(process.platform === "win32" || process.getuid?.() === 0).each(["record", "directory"])(
     "a temporary %s read error keeps the runner and its recovery record", target => {
       const directory = mkdtempSync(join(tmpdir(), "exocortex-background-read-"));

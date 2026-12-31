@@ -57,15 +57,15 @@ function runnerVerified(record: PersistedBackgroundTask): boolean {
 
 /** Stop a recovered task's processes. Retry later on an inconclusive identity check. */
 function stopTaskProcesses(record: PersistedBackgroundTask): boolean | undefined {
+  // Only the runner can release the output pipes when a descendant
+  // escapes the shell's process group. Ask it even while the shell lives.
+  const runnerAlive = processIdentityMatches(record.runnerPid, record.runnerStartTime);
+  if (runnerAlive && record.runnerPid !== process.pid && process.platform !== "win32" && runnerVerified(record)) {
+    try { if (process.kill(record.runnerPid, "SIGTERM")) return true; } catch { /* try the command itself */ }
+  }
   const commandAlive = processIdentityMatches(record.pid, record.processStartTime);
   if (commandAlive) return killProcessGroup(record.pid);
-  // If the shell exited or its identity is unknown, only a verified
-  // runner can still know whether the group is the command's.
-  const runnerAlive = processIdentityMatches(record.runnerPid, record.runnerStartTime);
-  if (runnerAlive === undefined) return undefined;
-  if (!runnerAlive) return commandAlive;
-  if (process.platform === "win32" || !runnerVerified(record)) return false;
-  try { return process.kill(record.runnerPid, "SIGTERM"); } catch { return false; }
+  return runnerAlive === undefined ? undefined : commandAlive;
 }
 
 /**
