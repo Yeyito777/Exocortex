@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createStoredUserMessage, voiceMarker, type ApiMessage } from "./messages";
+import { buildConversationApiContext } from "./context-compaction";
+import { createConversation, createMessageMetadata, createStoredUserMessage, SENT_MESSAGE_KIND, voiceMarker, type ApiMessage } from "./messages";
 import { saveVoiceClips } from "./voice-clips";
 import { sessionHandoff, selectHandoff } from "./session-handoff";
 import { readClaudeSummary } from "./providers/anthropic/session-summary";
@@ -36,6 +37,82 @@ test("a busy manager's handoff prioritizes human dialogue, uses a byte cap and p
   expect(result[0].providerData).toBeUndefined();
   expect(planClaudePrompt(messages, point.cwd).resume).toBe(point);
   expect(splitCodexPending(result).history).toEqual([result[0]]);
+});
+
+test("stored chat replies and owner decisions survive later notification turns in a bounded switch", async () => {
+  const chat = createConversation(options.id, options.provider, "gpt-6.3-astra");
+  const meta = createMessageMetadata(1, "claude-opus-5-6", { endedAt: 2 });
+  const work = { ...meta, ownerReply: false };
+  const sent = "I reserved the blue room.";
+  chat.messages.push(
+    createStoredUserMessage("plan the meeting", meta.model, 1),
+    { role: "assistant", content: "Which day?", metadata: { ...meta, ownerReply: true } },
+    createStoredUserMessage("keep Thursday", meta.model, 3),
+    createStoredUserMessage("book blue", meta.model, 4),
+    // The display entry can be saved before the tool round commits.
+    { role: "system", content: sent, metadata: { ...meta, kind: SENT_MESSAGE_KIND, sent: { route: "chat", id: "ab123" } } },
+    { role: "assistant", content: [{ type: "tool_use", id: "send", name: "send_user_message", input: { message: sent } }], metadata: null },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "send", content: "Sent (id ab123)." }], metadata: null },
+    { role: "assistant", content: "Booking complete.", metadata: work },
+  );
+  for (let i = 0; i < 240; i++) {
+    chat.messages.push(
+      createStoredUserMessage(`notice ${i}`, meta.model, i + 5, undefined, { automation: { kind: "external_notification" } }),
+      { role: "assistant", content: `checked ${i}: ${"猫".repeat(120)}`, metadata: work },
+    );
+  }
+  chat.messages.push(createStoredUserMessage("what did we decide?", chat.model, 300));
+  const { messages } = buildConversationApiContext(chat);
+  const result = await sessionHandoff(messages, options);
+  expect(result).toHaveLength(2);
+  expect(result[1]).toBe(messages.at(-1)!);
+  const { history, input } = splitCodexPending(result);
+  expect(input).toEqual([{ type: "text", text: "what did we decide?", text_elements: [] }]);
+  const text = String(history[0].content);
+  expect(Buffer.byteLength(JSON.stringify(text))).toBeLessThanOrEqual(64_000);
+  expect(text.split(sent)).toHaveLength(2);
+  expect(text.split("\n\n").slice(1, 6)).toEqual([
+    "User: plan the meeting", "Assistant: Which day?", "User: keep Thursday", "User: book blue", "Assistant: " + sent,
+  ]);
+  expect(text).toContain("Earlier event: notice 239");
+  expect(text).toContain("Assistant: checked 239");
+  expect(text).not.toContain("what did we decide?");
+});
+
+test("a send is selected separately from tool commentary and failed deliveries", () => {
+  const history: ApiMessage[] = [
+    { role: "assistant", content: [
+      { type: "text", text: "progress ".repeat(1000) },
+      { type: "tool_use", name: "send_user_message", id: "ok", input: { message: "actual answer" } },
+      { type: "tool_use", name: "send_user_message", id: "bad", input: { message: "undelivered" } },
+    ] },
+    { role: "user", content: [
+      { type: "tool_result", tool_use_id: "ok", content: "Sent (id ab123)." },
+      { type: "tool_result", tool_use_id: "bad", content: "Nothing was sent.", is_error: true },
+    ] },
+  ];
+  expect(selectHandoff(history, 1000)).toContain("Assistant: actual answer");
+  const full = selectHandoff(history, 64_000);
+  expect(full).not.toContain("undelivered");
+  expect(full).toContain("Tool: send_user_message (bad) (error)");
+});
+
+test("tool-result hints and image-prefixed legacy notifications are not the owner's words", () => {
+  const text = selectHandoff([
+    { role: "user", content: "real request" },
+    { role: "assistant", content: [{ type: "tool_use", name: "Bash", id: "cmd", input: {} }] },
+    { role: "user", content: [
+      { type: "tool_result", tool_use_id: "cmd", content: "command verdict" },
+      { type: "text", text: "context pressure hint" },
+    ] },
+    { role: "user", content: [
+      { type: "image", source: { type: "base64", media_type: "image/png", data: "abc" } },
+      { type: "text", text: "[notification] job completed" },
+    ] },
+  ], 4000);
+  expect(text.match(/^User: .*/gm)).toEqual(["User: real request"]);
+  expect(text).toContain("command verdict");
+  expect(text).toContain("[notification] job completed");
 });
 
 test("a bounded handoff to Astra quotes earlier recordings as words and keeps the new clip native", async () => {

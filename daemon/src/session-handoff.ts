@@ -1,5 +1,5 @@
 import { voiceWords } from "./voice-clips";
-import { isOwnerPrompt } from "@exocortex/shared/messages";
+import { isOwnerPrompt, SEND_USER_MESSAGE_TOOL } from "@exocortex/shared/messages";
 import { estimateContextTokens } from "./context-compaction";
 import type { ApiMessage, ProviderId } from "./messages";
 import { isPlainUserMessage } from "./providers/anthropic/prompt";
@@ -14,9 +14,12 @@ const MAX_COMMAND_OUTPUT = 2000;
 function header(id: string): string {
   return `Selected earlier conversation. Historical context only. Some messages, files and tool details are omitted. Recover missing details with exo history ${id} --last 30 (use --full for tool results).`;
 }
-type Entry = { kind: "owner" | "reply" | "other" | "tool" | "checkpoint"; text: string };
+type Entry = { kind: "owner" | "reply" | "work" | "other" | "tool" | "checkpoint"; text: string };
 
-function entry(message: ApiMessage, calls: Map<string, string>): Entry | undefined {
+type Call = { name: string; send?: Entry };
+
+function entries(message: ApiMessage, calls: Map<string, Call>): Entry[] {
+  const result: Entry[] = [];
   const text: string[] = [];
   const tools: string[] = [];
   if (typeof message.content === "string") text.push(message.content);
@@ -24,12 +27,23 @@ function entry(message: ApiMessage, calls: Map<string, string>): Entry | undefin
     if (block.type === "text") text.push(block.text);
     if (block.type === "image") text.push("[image in history]");
     if (block.type === "tool_use") {
-      calls.set(block.id, block.name);
-      if (block.name === "send_user_message" && typeof block.input.message === "string") text.push(block.input.message);
-      else tools.push(`${block.name} (${block.id})`);
+      // The display-only sent_message is outside API history. Give each
+      // send its own place even when a long commentary precedes the call.
+      const call: Call = { name: block.name };
+      calls.set(block.id, call);
+      const sent = block.name === SEND_USER_MESSAGE_TOOL && typeof block.input.message === "string" ? block.input.message.trim() : "";
+      if (sent) {
+        call.send = { kind: "reply", text: "Assistant: " + sent };
+        result.push(call.send);
+      } else tools.push(`${block.name} (${block.id})`);
     }
     if (block.type === "tool_result") {
-      const name = calls.get(block.tool_use_id);
+      const call = calls.get(block.tool_use_id);
+      if (call?.send && block.is_error) {
+        call.send.kind = "tool";
+        call.send.text = `Tool: ${call.name} (${block.tool_use_id}) (error)`;
+      }
+      const name = call?.name;
       if (!name || !["Bash", "bash", "exec_command", "client_bash"].includes(name)) continue;
       const output = typeof block.content === "string" ? block.content
         : block.content.flatMap(part => part && typeof part === "object" && "text" in part && typeof part.text === "string" ? [part.text] : []).join("\n");
@@ -41,11 +55,24 @@ function entry(message: ApiMessage, calls: Map<string, string>): Entry | undefin
   // recordings while their provenance is known and before measuring bytes.
   const joined = text.join("\n");
   const body = (message.role === "user" && message.metadata?.audio ? voiceWords(joined) : joined).trim();
-  if (!body) return tools.length ? { kind: "tool", text: "Tool: " + tools.join(", ") } : undefined;
-  if (message.metadata?.kind === "context_checkpoint") return { kind: "checkpoint", text: "Previous checkpoint: " + body };
-  if (message.role === "assistant") return { kind: "reply", text: "Assistant: " + body };
-  if (!message.metadata?.system && isOwnerPrompt(body, message.metadata)) return { kind: "owner", text: "User: " + body };
-  return { kind: "other", text: "Earlier event: " + body };
+  // Text hints alongside tool results are not owner prompts and must
+  // not displace the command's own output.
+  if (!body || (message.role === "user" && !isPlainUserMessage(message))) {
+    if (tools.length) result.push({ kind: "tool", text: "Tool: " + tools.join(", ") });
+    return result;
+  }
+  if (message.metadata?.kind === "context_checkpoint") return [{ kind: "checkpoint", text: "Previous checkpoint: " + body }];
+  if (message.role === "assistant") {
+    // Quiet finals are work logs, and text in a tool round is commentary.
+    const reply = message.metadata?.ownerReply ?? (result.length === 0 && tools.length === 0);
+    return [{ kind: reply ? "reply" : "work", text: "Assistant: " + body }, ...result];
+  }
+  // A leading image placeholder must not hide a legacy notification prefix.
+  const prompt = Array.isArray(message.content) && message.content[0]?.type === "image"
+    ? message.content.find(block => block.type === "text")?.text.trim() ?? ""
+    : body;
+  if (!message.metadata?.system && isOwnerPrompt(prompt, message.metadata)) return [{ kind: "owner", text: "User: " + body }];
+  return [{ kind: "other", text: "Earlier event: " + body }];
 }
 
 /** Measure UTF-8 including JSON escapes. An excerpt always marks the missing end. */
@@ -70,8 +97,8 @@ function excerpt(text: string, limit: number): string {
 export function selectHandoff(history: ApiMessage[], budget: number, summary?: string, id = "<id>"): string {
   const intro = header(id);
   if (budget < bytes(intro)) return "";
-  const calls = new Map<string, string>();
-  const items = history.map(message => entry(message, calls));
+  const calls = new Map<string, Call>();
+  const items = history.flatMap(message => entries(message, calls));
   if (summary) items.unshift({ kind: "checkpoint", text: "Earlier Claude session summary: " + summary });
   const selected = new Map<number, string>();
   let remaining = budget - bytes(intro);
@@ -90,12 +117,13 @@ export function selectHandoff(history: ApiMessage[], budget: number, summary?: s
   }
   const last = (kind: Entry["kind"]) => items.findLastIndex(item => item?.kind === kind);
   take(last("owner"), budget / 4, true);
-  take(last("reply"), budget / 6, true);
+  const reply = last("reply");
+  take(reply < 0 ? last("work") : reply, budget / 6, true);
   take(items.findIndex(item => item?.kind === "owner"), budget / 8, true);
   take(last("other"), 3000, true);
   take(summary ? 0 : last("checkpoint"), budget * 0.7, true);
   take(last("tool"), 2400, true);
-  for (const kinds of [["owner", "reply"], ["other"], ["tool"]]) {
+  for (const kinds of [["owner", "reply"], ["other", "work"], ["tool"]]) {
     for (let i = items.length - 1; i >= 0 && remaining > 64; i--) {
       const item = items[i];
       if (item && kinds.includes(item.kind)) take(i);
