@@ -1082,6 +1082,11 @@ export async function readOlderMessages(conv: Conversation, why: string): Promis
 
 /** What a conversation in memory says of these; undefined where only the store knows. */
 const inMemory = {
+  hasOwnerChatPrompt(id: string): boolean | undefined {
+    const cached = conversations.get(id);
+    if (cached?.messages.some(m => m.metadata?.messageId && !m.metadata.automation && isRealUserMessage(m))) return true;
+    return cached && !archiveWindow(cached.messages) ? false : undefined;
+  },
   findChatMessage(id: string): null | undefined {
     const cached = conversations.get(id);
     return cached && !archiveWindow(cached.messages)?.sparse ? null : undefined;

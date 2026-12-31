@@ -195,7 +195,7 @@ test("a subagent's final text is a work log too, and it is offered the tools (fo
   expect(seen.tools?.[0]).toEqual(expect.arrayContaining(["send_user_message", "react_to_message"]));
 });
 
-test("in a subagent, his own turn talks to him like top level: id, message, reaction, push when away", async () => {
+test("subagent can follow up on an earlier owner chat when the parent wakes it, including phone push", async () => {
   const parent = newConversation("parent-owner");
   const child = newConversation("child-owner");
   conversations.setSubagentPolicy(child, { parentConversationId: parent, allowEdits: false, parentSystemInstructions: "" });
@@ -214,21 +214,21 @@ test("in a subagent, his own turn talks to him like top level: id, message, reac
       toolRound("m1", "send_user_message", { message: "Two lanes left; tests pass." }),
       reply("Answered him."),
     ]);
-    // A quiet turn of the same subagent may not reach him at all.
-    await turn(child, "task from parent", [toolRound("m2", "send_user_message", { message: "fyi" }), reply("done")],
+    // The owner is absent from this turn. The parent reports the promised result.
+    await turn(child, "task from parent", [toolRound("m2", "send_user_message", { message: "All done.", reply_to: id }), reply("done")],
       { automation: { kind: "exo_send", sourceId: parent } });
   } finally {
     rmSync(exocortexConfigPath(), { force: true });
   }
   const transcript = conversations.get(child)!.messages;
-  expect(transcript.filter(message => message.metadata?.kind === SENT_MESSAGE_KIND).map(message => message.content)).toEqual(["Two lanes left; tests pass."]);
+  expect(transcript.filter(message => message.metadata?.kind === SENT_MESSAGE_KIND).map(message => message.content)).toEqual(["Two lanes left; tests pass.", "All done."]);
   expect(transcript.some(message => message.metadata?.kind === REACTION_KIND)).toBe(true);
   expect(lastAssistant(child)?.metadata?.ownerReply).toBe(false);
-  // Only what answers him reaches his phone, under the subagent's own title.
-  expect(pushed).toEqual(["Two lanes left; tests pass."]);
+  expect(transcript.findLast(m => m.metadata?.sent)?.metadata?.sent?.replyTo?.id).toBe(id);
+  expect(pushed).toEqual(["Two lanes left; tests pass.", "All done."]);
 });
 
-test("a subagent that calls send_user_message outside his turns is refused, pointed at its parent", async () => {
+test("a parent brief without direct owner contact cannot authorize a subagent to send", async () => {
   const parent = newConversation("parent-refuse");
   const child = newConversation("child-refuse");
   conversations.setSubagentPolicy(child, { parentConversationId: parent, allowEdits: false, parentSystemInstructions: "" });
@@ -240,7 +240,7 @@ test("a subagent that calls send_user_message outside his turns is refused, poin
   expect(result?.is_error).toBe(true);
   const output = transcript.flatMap(message => Array.isArray(message.content) ? message.content : [])
     .find(block => block.type === "tool_result" && block.tool_use_id === "m1") as { content?: unknown } | undefined;
-  expect(JSON.stringify(output?.content)).toContain("the user isn't talking to you in this turn");
+  expect(JSON.stringify(output?.content)).toContain("the user hasn't messaged you in this chat");
   expect(JSON.stringify(output?.content)).toContain('exo message {conversation: \\"parent\\"');
 });
 

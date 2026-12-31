@@ -10,7 +10,7 @@ import { fastModeServiceTier } from "@exocortex/shared/messages";
 
 import { log } from "./log";
 import { job, jobs, mark } from "./freeze-monitor";
-import { SUBAGENT_OWNER_REFUSAL, findChatTarget, ownerChatPrompt, ownerLeftUnanswered, ownerMaySend, ownerPresent, pushToOwner, qualifiesForOwnerChat, type ChatTarget } from "./owner-chat";
+import { SUBAGENT_OWNER_REFUSAL, findChatTarget, ownerChatPrompt, ownerLeftUnanswered, ownerPresent, pushToOwner, qualifiesForOwnerChat, type ChatTarget } from "./owner-chat";
 import type { OutgoingReaction, OutgoingUserMessage, RefusedOwnerMessage, SentReaction, SentUserMessage, UnknownChatTarget } from "./tools/types";
 import { isQueuedObligation, REACTION_KIND, SENT_MESSAGE_KIND, chatMessageId, isOwnerPrompt, runsOwnAgentLoop, splitOwnerMessageId, type SentMessageRoute } from "@exocortex/shared/messages";
 import { planClaudePrompt } from "./providers/anthropic/prompt";
@@ -883,8 +883,7 @@ async function orchestrateAdmittedAssistantTurn(
   let acceptedUserMessage: StoredMessage | null = null;
   /** What the model is told before the new message. */
   let turnNotices: StoredMessage[] = [];
-  // His typed message started or joined this turn (or the replayed turn was
-  // his): a subagent may talk to him only then (owner-chat.ts ownerMaySend).
+  // Only a direct owner turn needs an answer, even when follow-ups are allowed.
   let ownerInTurn = false;
   let admittedText = userMessage?.text ?? "";
   let admittedImages = userMessage?.images;
@@ -1633,6 +1632,10 @@ async function orchestrateAdmittedAssistantTurn(
     }
     broadcastConversationUpdated(server, convId, undefined, false, message ? { ownerMessage: true } : {});
   };
+  // A promised follow-up may arrive on a parent turn or a wake. Only the
+  // owner's own chat prompt opens that route, including in an archived prefix.
+  const ownerMaySend = () => !liveConv.subagentPolicy || ownerInTurn
+    || convStore.askOffThread("hasOwnerChatPrompt", convId);
   /**
    * send_user_message: a display-only entry in this turn's transcript, shown
    * to the owner as the agent's message (quoting the one it answers, with
@@ -1641,7 +1644,7 @@ async function orchestrateAdmittedAssistantTurn(
    * his phone (owner-chat.ts).
    */
   const deliverUserMessage = async (message: OutgoingUserMessage): Promise<SentUserMessage | UnknownChatTarget | RefusedOwnerMessage> => {
-    if (!ownerMaySend(liveConv, ownerInTurn)) return { refused: SUBAGENT_OWNER_REFUSAL };
+    if (!(await ownerMaySend())) return { refused: SUBAGENT_OWNER_REFUSAL };
     const target = message.replyTo !== undefined
       ? findChatTarget(transcriptSoFar(), message.replyTo) ?? await findOlderChatTarget(liveConv, message.replyTo) : null;
     if (message.replyTo !== undefined && !target) return { unknownTarget: message.replyTo };
@@ -1676,7 +1679,7 @@ async function orchestrateAdmittedAssistantTurn(
   };
   /** react_to_message: a display-only reaction entry, drawn under his message. It is never pushed, marks nothing unread and doesn't ping. */
   const reactToOwnerMessage = async (reaction: OutgoingReaction): Promise<SentReaction | UnknownChatTarget | RefusedOwnerMessage> => {
-    if (!ownerMaySend(liveConv, ownerInTurn)) return { refused: SUBAGENT_OWNER_REFUSAL };
+    if (!(await ownerMaySend())) return { refused: SUBAGENT_OWNER_REFUSAL };
     const target = findChatTarget(transcriptSoFar(), reaction.messageId, true) ?? await findOlderChatTarget(liveConv, reaction.messageId);
     if (target?.author !== "owner") return { unknownTarget: reaction.messageId };
     const now = Date.now();

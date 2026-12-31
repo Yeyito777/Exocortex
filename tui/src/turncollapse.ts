@@ -516,7 +516,7 @@ export const AGENT_CHAT_PROMPT_CHARS = 480;
 
 /**
  * Whether a conversation only agents ran: no word of his, typed or relayed, in
- * `messages`, and nothing sent to him (a subagent sends him only in his turns).
+ * `messages`, and nothing sent to him.
  */
 export function noOwnerWords(messages: readonly Message[]): boolean {
   for (const msg of messages) {

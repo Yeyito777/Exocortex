@@ -2742,6 +2742,11 @@ export class SqliteConversationStore implements ConversationRepository {
     return taskReply(JSON.parse(row.content_json), JSON.parse(row.metadata_json), next !== null, notificationId);
   }
 
+  /** ownerChatPrompt assigns a chat id only to direct owner prompts. */
+  hasOwnerChatPrompt(id: string): boolean {
+    return this.findPrompt(id, "json_extract(metadata_json,'$.messageId') <> '' AND json_extract(metadata_json,'$.automation') IS NULL", []) !== null;
+  }
+
   /** The prompt or sent message with this chat id among all stored: two kinds of rows that are few (findChatTarget). */
   findChatMessage(id: string, chatId: string): StoredMessage | null {
     let hints = this.ahead?.messageHints(id);

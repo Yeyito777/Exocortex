@@ -7,8 +7,8 @@
  * the configured push command while he is away from every terminal (his
  * phone).
  * The orchestrator does the delivery (ToolExecutionContext.sendUserMessage); a
- * conversation that doesn't talk to him (an app) has none, and a subagent's
- * turn he isn't part of is refused (owner-chat.ts ownerMaySend).
+ * conversation that doesn't talk to him (an app) has none. A subagent can
+ * follow up once the owner has written directly in its chat.
  */
 
 import type { ImageRef } from "../messages";

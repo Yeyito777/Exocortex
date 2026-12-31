@@ -48,21 +48,16 @@ never a message; agents talk only through message tools.
 A subagent's final text is a work log too (stamped, quiet). It reports to its
 parent with `exo message {conversation: "parent"}` (docs/delegation-models.md:
 the report contract, the "finished without a report" safety net, migration).
-It talks to the owner only to answer him in conversation:
+Once the owner writes directly in a subagent chat, the subagent can follow up
+there even when a parent message, notification or scheduled wake starts the
+next turn. Routine reports still go to the parent.
 
-- It is offered `send_user_message` and `react_to_message` like any chat (its
-  tool list never changes, so the prompt cache holds), but they work only in a
-  turn his typed message started or joined (the orchestrator's `ownerInTurn`,
-  `owner-chat.ts` `ownerMaySend`); a replay of his turn counts. Anywhere else
-  they send nothing and answer `Nothing was sent: the user isn't talking to
-  you in this turn. Your final text is a private work log; report to your
-  parent with exo message {conversation: "parent", text}.`
-- **Push.** His turn in a subagent pushes to his phone like a top-level one
-  when he is away (`[<subagent title>]` in front, from his push script). Since
-  a subagent can send only in his turns, it pushes only messages that answer
-  him: a dozen agents never ping his phone with their own news; that goes to
-  their parents, which decide what reaches him. This is the default; the
-  owner may change it.
+- The tool list stays stable. Both tools check for the owner in this turn
+  or an earlier direct chat prompt in this conversation. The daemon checks
+  stored prompts off-thread when the loaded history is incomplete. An
+  automated brief or a forwarded message cannot open this route.
+- Follow-ups use the normal unread and phone push rules. The push script
+  prefixes the subagent title when the owner is away.
 - His messages there get chat ids, replies (`r`) and reactions; the summary
   has `ownerChat: true`, so it opens as a chat. Its messages to its parent
   (and replies to a conversation that asked it) show only as their `exo`
@@ -172,7 +167,7 @@ react_to_message(message_id: string, emoji: string)
 
 - Allowed in any turn of a top-level, non-app conversation (owner turns too:
   progress on a long job he walked away from).
-- In a subagent, allowed only in his turns (above).
+- A subagent can send once the owner writes in its chat (above).
 - Effects: a display-only transcript entry (system role, `kind:
   "sent_message"`, its own timestamp and route) that renders as the agent's
   message in every view; the conversation is marked unread unless a client is
@@ -235,8 +230,8 @@ Results the model sees:
 - `Reacted 👍 to their message.`
 - `Nothing was sent: no message with id X here. Ids are the [msg:ID] after their messages and the ids your sends returned.`
 - `Nothing was sent: emoji must be one emoji.`
-- In a subagent's turn he isn't part of: `Nothing was sent: the user isn't
-  talking to you in this turn. Your final text is a private work log; report
+- Before direct contact in a subagent chat: `Nothing was sent: the user hasn't
+  messaged you in this chat. Your final text is a private work log; report
   to your parent with exo message {conversation: "parent", text}.`
 - Bad input: `Nothing was sent.` with one `- <problem>` line per problem
   (empty message, over 20,000 characters, unreadable or too many attachments).

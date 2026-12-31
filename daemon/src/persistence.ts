@@ -499,6 +499,10 @@ export function saveLoadStart(id: string, left: LeftLoadStart): void {
 }
 
 /** Only SQLite loads a part of a conversation, so only there can a message be stored and not in memory. */
+export function hasOwnerChatPrompt(id: string): boolean {
+  return backend === "sqlite" && store().hasOwnerChatPrompt(id);
+}
+
 export function findChatMessage(id: string, chatId: string): StoredMessage | null {
   return backend === "sqlite" ? store().findChatMessage(id, chatId) : null;
 }

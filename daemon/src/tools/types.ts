@@ -106,7 +106,7 @@ export interface ToolExecutionContext {
   /**
    * Show a message to the owner (send_user_message). Present in every turn of
    * a conversation that talks to him (owner-chat.ts qualifiesForOwnerChat); a
-   * subagent's turn he isn't part of refuses (ownerMaySend).
+   * subagent needs a direct message from him in this chat.
    */
   sendUserMessage?: (message: OutgoingUserMessage) => Promise<SentUserMessage | UnknownChatTarget | RefusedOwnerMessage>;
   /** React to one of the owner's messages (react_to_message); present with sendUserMessage. */
@@ -118,7 +118,7 @@ export interface UnknownChatTarget {
   unknownTarget: string;
 }
 
-/** Nothing was sent: this turn may not talk to the owner (a subagent's turn he isn't part of). */
+/** Nothing was sent: this turn may not talk to the owner (no direct contact in this subagent chat). */
 export interface RefusedOwnerMessage {
   refused: string;
 }

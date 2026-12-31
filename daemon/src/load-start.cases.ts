@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as convStore from "./conversations";
 import * as persistence from "./persistence";
-import { loadConversationOffThread, prefetchConversation } from "./conversation-loader";
+import { askStoreOffThread, loadConversationOffThread, prefetchConversation } from "./conversation-loader";
 import { SHORT_LOAD_MIN_ROWS, SHORT_LOAD_ROWS, recordLoadStarts } from "./load-start";
 import { SqliteConversationStore } from "./sqlite-conversation-store";
 import { SENT_MESSAGE_KIND } from "@exocortex/shared/messages";
@@ -397,6 +397,19 @@ test("a chat message is found among all stored by its id", async () => {
   expect(store.findChatMessage(conv.id, "m3")!.content).toContain("prompt 3");
   expect(store.findChatMessage(conv.id, "nothing")).toBeNull();
   expect(store.findChatMessage("no chat", "m3")).toBeNull();
+
+  // A cold worker sees a direct chat even if only parent turns are loaded now.
+  const child = createConversation("child", "anthropic", MODEL, 0);
+  const automation = { kind: "exo_send" as const, sourceId: "parent" };
+  for (let i = 0; i < 40; i++) child.messages.push(createStoredUserMessage(
+    "parent message [msg:fake]", MODEL, i, undefined, { automation, messageId: "fake" },
+  ));
+  store.save(child);
+  const contacted = () => askStoreOffThread("hasOwnerChatPrompt", [child.id], store.path);
+  expect(await contacted()).toBe(false);
+  child.messages[1] = createStoredUserMessage("let me know", MODEL, 1, undefined, { messageId: "owner" });
+  store.save(child, { forceMessages: true });
+  expect(await contacted()).toBe(true);
 });
 
 test("prompts added to a Claude chat carry the record, others none", () => {
