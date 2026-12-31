@@ -144,6 +144,77 @@ describe("OpenAI usage header parsing", () => {
     ).resetCredits).toEqual({ availableCount: 1, nextExpiresAt: null });
   });
 
+  test("a delayed refresh keeps newer turn headers and dates relative resets from the usage response", async () => {
+    const clock = Date.now;
+    let now = 1_800_000_000_000;
+    const details = Promise.withResolvers<Response>();
+    const session = { accessToken: "", accountId: null, accountKey: null };
+    setOpenAIUsageFetchForTest(async input => {
+      if (!String(input).endsWith("/wham/usage")) return details.promise;
+      return Response.json({ rate_limit: {
+        primary_window: { used_percent: 82, reset_after_seconds: 500 },
+        secondary_window: { used_percent: 47, reset_after_seconds: 600 },
+      } });
+    });
+    try {
+      Date.now = () => now;
+      const receivedAt = now;
+      const refresh = usageLimitResetAt(session);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      now += 5_000;
+      handleUsageHeaders(new Headers({
+        "x-codex-primary-used-percent": "100",
+        "x-codex-primary-reset-at": String(receivedAt + 500_000),
+      }), () => {});
+      details.resolve(Response.json({ available_count: 2 }));
+      await refresh;
+      expect(getLastUsage()).toEqual({
+        fiveHour: { utilization: 100, resetsAt: receivedAt + 500_000 },
+        sevenDay: { utilization: 47, resetsAt: receivedAt + 600_000 },
+        resetCredits: { availableCount: 2, nextExpiresAt: null },
+      });
+    } finally {
+      Date.now = clock;
+    }
+  });
+
+  test("simultaneous forced usage reads share one fresh follow-up after the pending read", async () => {
+    const session = { accessToken: "", accountId: null, accountKey: null };
+    const first = Promise.withResolvers<Response>();
+    const resetsAt = Date.now() + 60_000;
+    let lookups = 0;
+    setOpenAIUsageFetchForTest(async input => {
+      if (!String(input).endsWith("/wham/usage")) return Response.json({});
+      if (++lookups === 1) return first.promise;
+      return Response.json({ rate_limit: { primary_window: { used_percent: 100, reset_at: resetsAt } } });
+    });
+    const reads = Array.from({ length: 5 }, () => usageLimitResetAt(session));
+    first.resolve(Response.json({}));
+    const results = await Promise.all(reads);
+    expect(lookups).toBe(2);
+    expect(results.slice(1)).toEqual(Array(4).fill(resetsAt));
+  });
+
+  test("a forced refresh queued behind an old request cannot repopulate cleared usage", async () => {
+    const details = Promise.withResolvers<Response>();
+    const session = { accessToken: "", accountId: null, accountKey: null };
+    let lookups = 0;
+    setOpenAIUsageFetchForTest(async input => {
+      if (String(input).endsWith("/wham/usage")) {
+        lookups++;
+        return Response.json({ rate_limit: { primary_window: { used_percent: 100 } } });
+      }
+      return lookups === 1 ? details.promise : Response.json({});
+    });
+    const first = usageLimitResetAt(session);
+    const next = usageLimitResetAt(session);
+    clearUsage();
+    details.resolve(Response.json({}));
+    await Promise.all([first, next]);
+    expect(lookups).toBe(1);
+    expect(getLastUsage()).toBeNull();
+  });
+
   test("waiting for credit details cannot make a pre-expiry summary fresh again", async () => {
     const clock = Date.now;
     const expiry = 1_800_000_000_000;

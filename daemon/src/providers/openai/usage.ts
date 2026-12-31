@@ -48,6 +48,7 @@ interface OpenAIConsumeResetPayload {
 }
 
 interface OpenAIRemoteUsageResponses {
+  usageReceivedAt: number;
   usage: OpenAIRemoteUsagePayload | null;
   details: OpenAIResetCreditDetailsPayload | null;
 }
@@ -216,6 +217,7 @@ async function refreshRemoteUsageForSession(
     return usageForAccount(accountKey);
   }
 
+  const generation = usageGeneration;
   const existing = remoteRefreshes.get(accountKey);
   if (existing && !options.force) return existing;
   if (existing) {
@@ -224,22 +226,33 @@ async function refreshRemoteUsageForSession(
     } catch {
       // A forced post-consume refresh still gets its own attempt.
     }
+    // A logout or route change while waiting also cancels the queued read.
+    if (generation !== usageGeneration) return usageForAccount(accountKey);
+    // Other force callers waiting on the same read can share this follow-up.
+    const followUp = remoteRefreshes.get(accountKey);
+    if (followUp && followUp !== existing) return followUp;
   }
 
-  const generation = usageGeneration;
   const refresh = (async () => {
     // A summary can predate an expiry even when slow credit details finish
     // after it. Only a new request can confirm the count past that expiry.
     const requestedAt = Date.now();
+    const before = usageForAccount(accountKey);
     const responses = await fetchRemoteUsage(session);
+    if (generation !== usageGeneration) return usageForAccount(accountKey);
+    const current = usageForAccount(accountKey);
     const usage = mergeRemoteUsage(
-      usageForAccount(accountKey),
+      current,
       responses.usage,
       responses.details,
-      Date.now(),
+      responses.usageReceivedAt,
       requestedAt,
     );
-    if (generation !== usageGeneration) return usageForAccount(accountKey);
+    // Turn headers replace only the windows they report. Keep those newer
+    // readings even if credit details held up the older usage snapshot.
+    for (const key of ["fiveHour", "sevenDay"] as const) {
+      if (current && current[key] !== (before?.[key] ?? null)) usage[key] = current[key];
+    }
     saveUsageForAccount(accountKey, usage);
     lastRemoteRefreshAt.set(accountKey, Date.now());
     return usage;
@@ -255,7 +268,8 @@ async function fetchRemoteUsage(
   session: VerifiedOpenAISession,
 ): Promise<OpenAIRemoteUsageResponses> {
   const [usageResult, detailsResult] = await Promise.allSettled([
-    fetchOpenAIJson<OpenAIRemoteUsagePayload>(OPENAI_USAGE_URL, session),
+    fetchOpenAIJson<OpenAIRemoteUsagePayload>(OPENAI_USAGE_URL, session)
+      .then(usage => ({ usage, receivedAt: Date.now() })),
     fetchOpenAIJson<OpenAIResetCreditDetailsPayload>(OPENAI_USAGE_RESET_CREDITS_URL, session),
   ]);
 
@@ -266,7 +280,8 @@ async function fetchRemoteUsage(
   }
 
   return {
-    usage: usageResult.status === "fulfilled" ? usageResult.value : null,
+    usage: usageResult.status === "fulfilled" ? usageResult.value.usage : null,
+    usageReceivedAt: usageResult.status === "fulfilled" ? usageResult.value.receivedAt : Date.now(),
     details: detailsResult.status === "fulfilled" ? detailsResult.value : null,
   };
 }
