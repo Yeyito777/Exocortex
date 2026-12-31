@@ -184,6 +184,49 @@ describe("pasted images", () => {
     expect(requests).toHaveLength(1);
   });
 
+  test.each(["local bytes", "conversation"])("a missing attachment can be recovered from a paste with %s", async via => {
+    const box = { cols: 4, rows: 2 };
+    const preview = { format: "png" as const, width: 32, height: 16, base64: "UE5H" };
+    const requests: ImagePreviewRequest[] = [];
+    let settled = Promise.withResolvers<void>();
+    configureInlineImages({
+      fetch: async request => {
+        requests.push(request);
+        if (request.convId) return preview;
+        throw new Error("get_image: image not found");
+      },
+      renderLocal: async () => preview,
+      onChange: () => settled.resolve(),
+    });
+    kittyPreview(source, box);
+    await settled.promise;
+    expect(kittyPreview(source, box).phase).toBe("error");
+    const available = via === "local bytes" ? pasted : { ...source, convId: "conv" };
+    settled = Promise.withResolvers<void>();
+    expect(kittyPreview(available, box).phase).toBe("loading");
+    await settled.promise;
+    expect(kittyPreview(source, box).phase).toBe("ready");
+    expect(requests.map(r => r.convId)).toEqual(via === "local bytes" ? [undefined] : [undefined, "conv"]);
+  });
+
+  test("alternating paste and attachment views cannot restart failed renders every frame", async () => {
+    let calls = 0;
+    let settled = Promise.withResolvers<void>();
+    configureInlineImages({
+      fetch: async () => { calls++; throw new Error("bad image"); },
+      renderLocal: async () => { throw new Error("no renderer"); },
+      onChange: () => settled.resolve(),
+    });
+    const box = { cols: 4, rows: 2 };
+    kittyPreview(source, box);
+    await settled.promise;
+    settled = Promise.withResolvers<void>();
+    expect(kittyPreview(pasted, box).phase).toBe("loading");
+    await settled.promise;
+    for (const image of [source, pasted, source, pasted]) expect(kittyPreview(image, box).phase).toBe("error");
+    expect(calls).toBe(2);
+  });
+
   test("permanent errors are not retried", async () => {
     jest.useFakeTimers();
     let calls = 0;

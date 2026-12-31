@@ -230,10 +230,17 @@ export type LocalImageRenderer = (
   request: ImagePreviewRequest,
 ) => Promise<ImagePreviewResponse>;
 
+// Pixels are shared by content, but a store miss need not mean the same
+// image is unavailable from a pasted copy. Keep no payload in a failed entry.
+interface PreviewAttempts {
+  local: boolean;
+  conversation: boolean;
+}
+
 type PreviewEntry =
   | { phase: "loading"; retries?: number }
-  /** `retryAt` is Infinity for failures only a new connection can change (missing image, bad data). */
-  | { phase: "error"; error: string; retryAt: number }
+  /** Infinity waits for a new connection or another source of the bytes. */
+  | { phase: "error"; error: string; retryAt: number; tried: PreviewAttempts }
   | { phase: "ready"; preview: ImagePreviewResponse; kitty?: KittyImageData; rgba?: Buffer };
 
 const MAX_CACHED_CHARS = 128 * 1024 * 1024;
@@ -350,7 +357,7 @@ function previewSettled(request: ImagePreviewRequest): void {
   else onChange();
 }
 
-function enqueueFetch(key: string, request: ImagePreviewRequest, fetch: ImagePreviewFetcher, retries: number, urgent = false): void {
+function enqueueFetch(key: string, request: ImagePreviewRequest, fetch: ImagePreviewFetcher, tried: PreviewAttempts, retries: number, urgent = false): void {
   const run = () => {
     const route = previewRoute;
     inFlight++;
@@ -368,7 +375,7 @@ function enqueueFetch(key: string, request: ImagePreviewRequest, fetch: ImagePre
           retryTimers.delete(timer);
           // Dropped (evicted or reset) entries are fetched again on demand.
           const entry = previews.get(key);
-          if (entry?.phase === "loading" && entry.retries === retries + 1) enqueueFetch(key, request, fetch, retries + 1);
+          if (entry?.phase === "loading" && entry.retries === retries + 1) enqueueFetch(key, request, fetch, tried, retries + 1);
           runQueued();
         }, delay);
         timer.unref?.();
@@ -376,7 +383,7 @@ function enqueueFetch(key: string, request: ImagePreviewRequest, fetch: ImagePre
         return;
       }
       log("warn", `tui: image preview ${request.imageId.slice(0, 12)} failed: ${message}`);
-      store(key, { phase: "error", error: message, retryAt: isNetworkFailure(message) ? Date.now() + NETWORK_RETRY_MS : Infinity });
+      store(key, { phase: "error", error: message, tried, retryAt: isNetworkFailure(message) ? Date.now() + NETWORK_RETRY_MS : Infinity });
     }).finally(() => {
       if (route !== previewRoute) return;
       inFlight--;
@@ -397,25 +404,34 @@ function prioritize(key: string): void {
 function request(request: ImagePreviewRequest, urgent = false, peek = false, source?: InlineImageSource, localKey?: string): PreviewEntry | null {
   const key = previewKey(request);
   const existing = previews.get(key);
-  if (existing && (existing.phase !== "error" || Date.now() < existing.retryAt)) {
+  const failed = existing?.phase === "error" ? existing : null;
+  const local = Boolean(source?.localBase64 && localRenderer);
+  const conversation = Boolean(request.convId);
+  const newSource = failed && ((local && !failed.tried.local)
+    || (conversation && !failed.tried.conversation && /image not found/.test(failed.error)));
+  if (existing && (!failed || (Date.now() < failed.retryAt && (!newSource || peek)))) {
     touch(key, existing);
     if (urgent && existing.phase === "loading") prioritize(key);
     return existing;
   }
   if (!fetcher || peek) return null;
+  const tried = {
+    local: local || !!failed?.tried.local,
+    conversation: conversation || !!failed?.tried.conversation,
+  };
   const loading: PreviewEntry = { phase: "loading", retries: 0 };
   store(key, loading);
   const fetch = source ? fetcherFor(source, fetcher) : fetcher;
   const disk = diskTier();
   if (!disk) {
-    enqueueFetch(key, request, fetch, 0, urgent);
+    enqueueFetch(key, request, fetch, tried, 0, urgent);
     runQueued();
   } else {
     void fromDisk(disk, key, localKey).then(found => {
       // Dropped or replaced meanwhile (a reset, a reconnect's retry): not this read's to settle.
       if (previews.get(key) !== loading) return;
       if (!found) {
-        enqueueFetch(key, request, fetch, 0, urgent);
+        enqueueFetch(key, request, fetch, tried, 0, urgent);
         runQueued();
         return;
       }
