@@ -600,6 +600,9 @@ function whyOlderMessages(conv: Conversation, manualCompaction: boolean, working
   if (!isRecentPart(conv.messages)) return null;
   if (conv.provider !== "anthropic") return `switched to ${conv.provider}`;
   if (manualCompaction) return "compaction";
+  // A native OpenAI checkpoint will fail Claude's replay check below by
+  // design. Its plaintext replacement needs the entire tail after it.
+  if (conv.activeContext && needsPortableCheckpoint(conv.activeContext, conv.provider, conv.model)) return "checkpoint conversion";
   try {
     return planClaudePrompt(buildConversationApiContext(conv, undefined, "left out").messages, workingDirectory()).resume ? null : "no session to resume";
   } catch { return null; /* The turn meets the same error where it can show it. */ }

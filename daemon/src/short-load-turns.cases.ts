@@ -10,8 +10,9 @@ import { prepareBtwRun } from "./btw/runner";
 import { archivedUserCount, isRecentPart, storedMessageCount } from "./conversation-window";
 import * as loader from "./conversation-loader";
 import { SHORT_LOAD_MIN_ROWS } from "./load-start";
-import { GOAL_NOTICE_KIND, isRealUserMessage, type ApiMessage, type Conversation, type StoredMessage } from "./messages";
+import { GOAL_NOTICE_KIND, historyPrefixHash, isRealUserMessage, type ApiMessage, type Conversation, type StoredMessage } from "./messages";
 import { orchestrateCompactConversation, orchestrateGoalCycle, orchestrateReplayConversation, orchestrateSendMessage } from "./orchestrator";
+import * as openAIAuth from "./providers/openai/auth";
 import { setClaudeAuthProbeForTests } from "./providers/anthropic/auth-cache";
 import { planClaudePrompt } from "./providers/anthropic/prompt";
 import { loadClaudeSdks } from "./providers/anthropic/sdk";
@@ -358,6 +359,38 @@ test("a session that is there again after such an error is resumed where it was"
     for (const text of ["go on", "once more"]) expect(said).toContain(text);
     expect(said).not.toContain("prompt 0");
   });
+}, 60_000);
+
+test("a native checkpoint on a short Claude load is rewritten with the entire uncovered tail available", async () => {
+  const id = "short-load-portable";
+  IDS.push(id);
+  const conv = convStore.create(id, "anthropic", MODEL, "portable");
+  convStore.appendMessages(id, [{ role: "user", content: "represented only by checkpoint", metadata: null }]);
+  const hash = historyPrefixHash(conv.messages, 1);
+  conv.activeContext = {
+    version: 1, kind: "openai_native", provider: "openai", model: "gpt-6-astra", accountScope: "account-a",
+    messages: [{ role: "assistant", content: [], providerData: { openai: { compactionItems: [{ encryptedContent: "opaque" }] } } }],
+    transcriptHistoryCount: 1, transcriptPrefixHash: hash, compactionHistoryCount: 1, compactionPrefixHash: hash,
+    windowId: id + ":1", windowNumber: 1, compactedAt: 1, compactionCount: 1,
+  };
+  await fillHistory(conv, SHORT_LOAD_MIN_ROWS + 200);
+  const loaded = (await convStore.getAsync(id))!;
+  expect(isRecentPart(loaded.messages)).toBe(true);
+  expect(loaded.activeContext?.kind).toBe("openai_native");
+  const scope = spyOn(openAIAuth, "getCurrentAccountScope").mockReturnValue("account-a");
+  try {
+    const { asked, outcome } = await turn(id, "continue", (_messages, options) =>
+      reply(id, options.tracking?.source === "context_compaction" ? "portable summary" : "done"));
+    expect(outcome.error).toBeUndefined();
+    expect(asked).toHaveLength(2);
+    expect(JSON.stringify(asked[0]!.messages)).toContain("opaque");
+    const replay = JSON.stringify(asked[1]!.messages);
+    for (const text of ["portable summary", "prompt 0", "continue"]) expect(replay).toContain(text);
+    expect(replay).not.toContain("opaque");
+    expect(replay).not.toContain("represented only by checkpoint");
+    await evict();
+    expect(persistence.load(id)!.activeContext?.kind).toBe("plaintext");
+  } finally { scope.mockRestore(); }
 }, 60_000);
 
 test("a compaction, asked for or forced by a lost session, summarizes the whole chat", async () => {
