@@ -41,6 +41,8 @@ export interface AcpProcessOptions {
   args: string[];
   cwd: string;
   env: Record<string, string | undefined>;
+  /** This process only carries ACP to a remote agent, with no local tool children. */
+  transportOnly?: boolean;
   /** Optional non-JSON preamble from a transport, before the first RPC response. */
   onPreamble?: (line: string) => boolean;
   onNotification: AcpNotificationHandler;
@@ -70,7 +72,12 @@ export class AcpProcess {
   constructor(private readonly options: AcpProcessOptions) {
     this.label = options.label ?? "Antigravity CLI";
     const unit = this.label.toLowerCase().replace(/[^a-z0-9]+/g, "-");
-    this.proc = job(`start ${this.label}`, () => Bun.spawn(outsideDaemonUnit(unit, [options.binary, ...options.args]), {
+    // Only local agent servers spawn workloads that need a separate scope.
+    // The SSH transport stays in the daemon unit with its minimal environment,
+    // which deliberately lacks the session bus needed by systemd-run.
+    const command = [options.binary, ...options.args];
+    const argv = options.transportOnly ? command : outsideDaemonUnit(unit, command);
+    this.proc = job(`start ${this.label}`, () => Bun.spawn(argv, {
       cwd: options.cwd,
       env: options.env,
       stdin: "pipe",

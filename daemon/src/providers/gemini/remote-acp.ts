@@ -92,6 +92,7 @@ export class RemoteAcp {
       ...handlers,
       label: `Antigravity on ${alias}`,
       binary: "ssh",
+      transportOnly: true,
       args,
       cwd: homedir(),
       env: proxySshEnv(),

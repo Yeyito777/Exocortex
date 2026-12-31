@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import * as shellRunner from "../../tools/shell-runner";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -81,6 +82,18 @@ test("SSH agent and helper sessions work without a local login or a local worksp
   setGeminiProxy(null);
   expect(getGeminiProcess("ssh-test")).toBeUndefined();
   await expect(streamMessage(messages, "gemini-4-neon", callbacks, options)).rejects.toThrow("not installed");
+});
+
+test("SSH starts directly under a managed daemon without needing the local user bus", async () => {
+  const scope = spyOn(shellRunner, "outsideDaemonUnit").mockImplementation(() => {
+    throw new Error("systemd-run cannot use the minimal SSH environment");
+  });
+  try {
+    await probeGeminiProxy("lab");
+    expect(scope).not.toHaveBeenCalled();
+  } finally {
+    scope.mockRestore();
+  }
 });
 
 test("a failed probe keeps the route; SSH failure never starts a local agent", async () => {
