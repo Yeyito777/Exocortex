@@ -20,7 +20,7 @@ import {
 import { buildDisplayRows, revealPrecedingSectionLabel, sidebarListRows, sidebarUpdateRows } from "./rows";
 import { selectedDisplayRow, selectedVisualRange } from "./selection";
 import type { SidebarState } from "./state";
-import { isTreeFolderView } from "./tree";
+import { isTreeFolderView, newConversationFolderId } from "./tree";
 import {
   getSearchableConversationTitle,
   getSidebarSearchBarViewport,
@@ -254,8 +254,19 @@ function contextualSidebarTitle(folderName: string | null, maxWidth: number): st
   return `${truncateSidebarTitle(folderName, maxWidth - 1)}/`;
 }
 
-/** Columns each tree-view nesting level is indented by. */
-const TREE_INDENT = "  ";
+const TREE_GUIDE = "│ ";
+// Keep the innermost guides if indentation alone would fill the sidebar.
+// Reserve the cursor, at least one content column, and the right border.
+const MAX_GUIDES = Math.floor((SIDEBAR_WIDTH - 4) / TREE_GUIDE.length);
+
+function treeGuides(depth: number, activeLevel: number, fg: string): string {
+  if (!depth) return "";
+  let guides = "";
+  for (let level = 0; level < depth; level++) {
+    guides += (level === activeLevel ? theme.accent : theme.borderUnfocused) + TREE_GUIDE;
+  }
+  return guides + fg;
+}
 
 /** Pad or truncate a string to exactly `width` terminal columns. */
 function pad(text: string, width: number): string {
@@ -322,6 +333,7 @@ export function renderSidebar(
     ? folderAggregatesFor(sidebar, globalIdleConvIds, optimisticStreamingConvId)
     : null;
   const selectedDisplayIdx = selectedDisplayRow(displayRows, sidebar);
+  const destination = treeView ? newConversationFolderId(sidebar) : null;
   const range = selectedVisualRange(sidebar, displayRows, selectedDisplayIdx);
   const inRange = (index: number) => !!range && index >= range.start && index <= range.end;
   const pending = sidebar.pendingDeleteItem;
@@ -364,11 +376,16 @@ export function renderSidebar(
       continue;
     }
 
+    const depth = Math.min(dr.depth ?? 0, MAX_GUIDES);
+    const skipped = (dr.depth ?? 0) - depth;
+    const activeLevel = destination && dr.folderPath ? dr.folderPath.indexOf(destination, skipped) - skipped : -1;
+    const indentWidth = depth * TREE_GUIDE.length;
     if (dr.type === "delimiter") {
-      const indent = TREE_INDENT.repeat(dr.depth ?? 0);
+      const lead = depth ? "  " + treeGuides(depth, activeLevel, theme.muted) : " ";
+      const ruleWidth = innerWidth - (depth ? 2 + indentWidth : 1) - 1;
       rows.push(
         theme.sidebarBg + theme.muted +
-        pad(" " + indent + "─".repeat(Math.max(0, innerWidth - 2 - termWidth(indent))) + " ", innerWidth) +
+        lead + "─".repeat(Math.max(0, ruleWidth)) + " " +
         theme.reset + borderBg + borderFg + "│" + theme.reset,
       );
       continue;
@@ -380,7 +397,7 @@ export function renderSidebar(
     const isSelected = (focused || currentConvId !== null) && sameItem(sidebar.selectedItem, item);
     const isVisual = inRange(di);
     const isPendingDelete = deletingRange ? isVisual : sameItem(item, pending);
-    const prefix = (isSelected ? "▸ " : isVisual ? "│ " : "  ") + TREE_INDENT.repeat(dr.depth ?? 0);
+    const prefix = isSelected ? "▸ " : isVisual ? "│ " : "  ";
 
     let streamIcon = "";
     let streamIconColor = "";
@@ -461,7 +478,7 @@ export function renderSidebar(
       inputs = [
         conv.title, conv.marked, explicitlyMuted, unreadMessages, streamIcon, streamIconColor,
         subagentIcon, backgroundTaskIcon, chronoTaskIcon, placement.conversations,
-        prefix, isSelected, isVisual, isPendingDelete, isCurrent, theme.name, borderFg,
+        depth, activeLevel, isSelected, isVisual, isPendingDelete, isCurrent, theme.name, borderFg,
       ];
       const old = previous?.[i];
       if (old && sameInputs(old.inputs, inputs)) {
@@ -489,7 +506,7 @@ export function renderSidebar(
     // In before mode a folder keeps its 📁 first: `📁 ◷ name/ 1`. Only the name is cut.
     const folderLead = side === "before" && iconsWidth > 0 && folderGlyph && rawTitle.startsWith(folderGlyph) ? folderGlyph : "";
     if (folderLead) rawTitle = rawTitle.slice(folderLead.length);
-    const prefixWidth = termWidth(prefix) + termWidth(folderLead) + (iconsAfter || iconsRight ? 0 : iconsWidth);
+    const prefixWidth = termWidth(prefix) + indentWidth + termWidth(folderLead) + (iconsAfter || iconsRight ? 0 : iconsWidth);
     // The bell represents this item's durable preference, not the effective
     // notification policy inherited from its folder path. Inherited muting
     // still suppresses the unread indicators above.
@@ -536,7 +553,7 @@ export function renderSidebar(
 
     rows.push(
       theme.reset + bg + fg +
-      prefixText + body +
+      prefixText + treeGuides(depth, activeLevel, fg) + body +
       muteIcon +
       (notificationBadge ? ` ${notificationBadge.text}` : "") +
       theme.reset + borderBg + borderFg + "│" + theme.reset,

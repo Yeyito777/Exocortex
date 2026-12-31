@@ -13,8 +13,7 @@ import { editConversation } from "./version";
 // "before" must reproduce them byte for byte. Folder rows with indicators
 // intentionally differ from old main: their 📁 leads (`📁 ◷ work/ 2`), they
 // count their children's dots by colour (green, blue, yellow) and have no red
-// unread badge. Only those rows were regenerated; every conversation row is
-// still old main's.
+// unread badge. The tree guides also replace two spaces on each nested row.
 import beforeGolden from "./indicatorplacement.before.json";
 
 function conversation(id: string, sortOrder: number, overrides: Partial<ConversationSummary> = {}): ConversationSummary {
@@ -103,7 +102,7 @@ describe("tui.sidebarIndicators", () => {
     expect(collapsed.slice(2, 12)).toEqual([
       "▸ 📁 work/ 2 ◉ ◉ 2◆ ◷ $    │",
       "  📂 open/                 │",
-      "    child ◉                │",
+      "  │ child ◉                │",
       "  📁 a folder name fa… ◉ ◆ │",
       "  📁 muted/ 1            🔕│",
       "  root streaming ◉         │",
@@ -112,7 +111,7 @@ describe("tui.sidebarIndicators", () => {
       "  current ★              🔕│",
       "  plain                    │",
     ]);
-    expect(expanded[3]).toBe("▸   busy ◉ 2◆ ◷ $          │");
+    expect(expanded[3]).toBe("▸ │ busy ◉ 2◆ ◷ $          │");
     for (const row of [...collapsed, ...expanded]) expect(termWidth(row)).toBe(termWidth(collapsed[0]));
   });
 
@@ -130,7 +129,7 @@ describe("tui.sidebarIndicators", () => {
     expect(collapsed.slice(2, 12)).toEqual([
       "▸ 📁 work/ 2    $ ◷ 2◆ ◉ ◉ │",
       "  📂 open/                 │",
-      "    child                ◉ │",
+      "  │ child                ◉ │",
       "  📁 a folder name fa… ◆ ◉ │",
       "  📁 muted/ 1            🔕│",
       "  root streaming         ◉ │",
@@ -139,7 +138,7 @@ describe("tui.sidebarIndicators", () => {
       "  current              ★ 🔕│",
       "  plain                    │",
     ]);
-    expect(expanded[3]).toBe("▸   busy          $ ◷ 2◆ ◉ │");
+    expect(expanded[3]).toBe("▸ │ busy          $ ◷ 2◆ ◉ │");
     for (const row of [...collapsed, ...expanded]) expect(termWidth(row)).toBe(termWidth(collapsed[0]));
   });
 

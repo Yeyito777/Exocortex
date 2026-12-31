@@ -30,6 +30,8 @@ export interface DisplayRow {
   text?: string;
   /** Nesting level in the tree folder view; top-level rows are 0. */
   depth?: number;
+  /** Open folder IDs from the root to this row's container, shared by siblings. */
+  folderPath?: readonly string[];
 }
 
 type DisplayEntry = { pinned: boolean; sortOrder: number; row: DisplayRow };
@@ -55,25 +57,26 @@ function buildTreeDisplayRows(sidebar: SidebarRowsState): DisplayRow[] {
 
   const rows: DisplayRow[] = [];
   const listed = new Set<string>();
-  const appendLevel = (parentId: string | null, depth: number) => {
+  const appendLevel = (folderPath: readonly string[]) => {
+    const parentId = folderPath.at(-1) ?? null;
     const entries = (childrenByParent.get(parentId) ?? []).sort(compareSidebarOrder);
     const pinned = entries.filter(entry => entry.pinned);
     const unpinned = entries.filter(entry => !entry.pinned);
     if (pinned.length > 0) {
       if (!parentId) rows.push({ type: "label", text: " Pinned" });
-      for (const entry of pinned) appendEntry(entry, depth);
-      if (unpinned.length > 0) rows.push({ type: "delimiter", depth });
+      for (const entry of pinned) appendEntry(entry, folderPath);
+      if (unpinned.length > 0) rows.push({ type: "delimiter", depth: folderPath.length, folderPath });
     }
-    for (const entry of unpinned) appendEntry(entry, depth);
+    for (const entry of unpinned) appendEntry(entry, folderPath);
   };
-  const appendEntry = (entry: DisplayEntry, depth: number) => {
-    rows.push({ ...entry.row, depth });
+  const appendEntry = (entry: DisplayEntry, folderPath: readonly string[]) => {
+    rows.push({ ...entry.row, depth: folderPath.length, folderPath });
     const item = entry.row.item;
     if (item?.type !== "folder" || !expanded?.has(item.id) || listed.has(item.id)) return;
     listed.add(item.id);
-    appendLevel(item.id, depth + 1);
+    appendLevel([...folderPath, item.id]);
   };
-  appendLevel(null, 0);
+  appendLevel([]);
   return rows;
 }
 

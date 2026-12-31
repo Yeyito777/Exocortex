@@ -13,6 +13,7 @@ import {
 import type { KeyEvent } from "./input";
 import type { ConversationSummary, FolderSummary } from "./messages";
 import { stripAnsi } from "./historycursor";
+import { theme } from "./theme";
 import { termWidth } from "./textwidth";
 import { loadSidebarFolderViewPreference, setSidebarFolderView } from "./sidebar/folderview";
 import type { SidebarState } from "./sidebar/state";
@@ -353,9 +354,61 @@ describe("sidebar tree folder view", () => {
     const lines = renderSidebar(sidebar, 12, true, null).map(line => stripAnsi(line));
     expect(lines[0]).toContain("Conversations");
     expect(lines).toContainEqual(expect.stringContaining("  📂 work/"));
-    expect(lines).toContainEqual(expect.stringContaining("    📁 nested/ 1"));
-    expect(lines).toContainEqual(expect.stringContaining("▸   inside-a"));
+    expect(lines).toContainEqual(expect.stringContaining("  │ 📁 nested/ 1"));
+    expect(lines).toContainEqual(expect.stringContaining("▸ │ inside-a"));
     expect(lines).toContainEqual(expect.stringContaining("  root-a"));
+  });
+
+  test("the accent follows the new conversation destination across cached nested rows", () => {
+    const sidebar = treeSidebar();
+    sidebar.expandedFolderIds.add("work");
+    sidebar.expandedFolderIds.add("nested");
+    const draw = () => renderSidebar(sidebar, 12, true, "deep");
+    const active = theme.accent + "│ ";
+    const dim = theme.borderUnfocused + "│ ";
+
+    focus(sidebar, { type: "folder", id: "nested" });
+    const nested = draw();
+    expect(nested[3]).toContain(dim);
+    expect(nested[4]).toContain(dim + active);
+    expect(nested[5]).toContain(dim);
+
+    focusConversationById(sidebar, "inside-b");
+    const work = draw();
+    expect(work[4]).toContain(active + dim);
+    expect(work[5]).toContain(active);
+    expect(stripAnsi(work[4])).toStartWith("  │ │ deep");
+    expect(termWidth(stripAnsi(work[4]))).toBe(termWidth(stripAnsi(work[0])));
+
+    focusConversationById(sidebar, "root-a");
+    expect(draw()[4]).toContain(dim + dim);
+  });
+
+  test("guides continue across the pinned divider with the folder scrolled off screen", () => {
+    const sidebar = createSidebarState("tree");
+    updateConversationList(sidebar, [
+      conversation("first", 1, { folderId: "work", pinned: true }),
+      conversation("second", 2, { folderId: "work" }),
+    ], [folder("work", 1)]);
+    focusConversationById(sidebar, "second");
+    const lines = renderSidebar(sidebar, 5, false, "second");
+    expect(lines.slice(2).map(line => stripAnsi(line).slice(0, 5))).toEqual(["  │ f", "  │ ─", "▸ │ s"]);
+    for (const line of lines.slice(2)) {
+      expect(line).toContain(theme.accent + "│ ");
+      expect(termWidth(stripAnsi(line))).toBe(termWidth(stripAnsi(lines[0])));
+    }
+  });
+
+  test("deep trees keep the innermost guide inside the sidebar border", () => {
+    const sidebar = createSidebarState("tree");
+    const folders = Array.from({ length: 16 }, (_, i) => folder(String(i), i, { parentId: i ? String(i - 1) : null }));
+    updateConversationList(sidebar, [conversation("x", 1, { folderId: "15" })], folders);
+    focusConversationById(sidebar, "x");
+    const lines = renderSidebar(sidebar, 20, true, "x");
+    const row = lines.find(line => line.includes("x"))!;
+    expect(row).toContain(theme.accent + "│ ");
+    expect(stripAnsi(row)).toEndWith("│ x│");
+    for (const line of lines) expect(termWidth(stripAnsi(line))).toBe(termWidth(stripAnsi(lines[0])));
   });
 
   describe("aggregate badges on folder rows", () => {
