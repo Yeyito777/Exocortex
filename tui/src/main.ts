@@ -1106,7 +1106,7 @@ function onDaemonEvent(event: Event): void {
     remotePathCompletion?.setRemoteAlias(state.sshRemote?.alias ?? null);
     // The silent status is emitted by the newly active transport. Any prompt
     // typed during reconnect can now resume its non-queued remote prefetch.
-    if (event.state === "connected" && event.silent) remotePathCompletion?.observePrompt(state);
+    if (event.state === "connected" && event.silent) remotePathCompletion?.transportConnected(state);
   }
   reattachVisiblePendingVoiceSubmissions();
   if (PERFORMANCE_PROFILING_ENABLED && event.type === "tool_outputs_loaded") {

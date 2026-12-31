@@ -75,6 +75,12 @@ export class RemotePathCompletionController implements PathCompletionProvider {
     this.completionIntent = null;
   }
 
+  /** The new socket will never answer the old one's lookups. Resume only the current prompt. */
+  transportConnected(state: RenderState): void {
+    this.inflightByReqId.clear();
+    this.observePrompt(state);
+  }
+
   getFilesystemMatches(pathToken: string): CompletionItem[] | null {
     if (pathToken === "~") return [{ name: "~/", desc: "dir" }];
     const route = this.remoteAlias;

@@ -64,6 +64,22 @@ describe("remote prompt path completion", () => {
     expect(state.inputBuffer).toBe("/remote-only/");
   });
 
+  test("a fast SSH reconnect retries an unanswered Tab without waiting for the old lookup to expire", () => {
+    const { state, controller, requests } = setup(() => 100);
+    prompt(state, "~/proj");
+    handlePromptKey(state, { type: "tab" }, controller);
+    expect(requests).toHaveLength(1);
+
+    controller.setRemoteAlias("whale");
+    controller.transportConnected(state);
+    expect(requests[1]).toEqual({ reqId: "req-2", directory: "~/", prefix: "proj" });
+    response(controller, state, "req-2", [{
+      directory: "~/", prefix: "proj", entries: [{ name: "project.txt", type: "file" }],
+    }]);
+    expect(state.inputBuffer).toBe("~/project.txt");
+    expect(requests).toHaveLength(2);
+  });
+
   test("uses daemon lookahead for the next Tab with no extra round trip", () => {
     const { state, controller, requests } = setup();
     prompt(state, "~/W");
