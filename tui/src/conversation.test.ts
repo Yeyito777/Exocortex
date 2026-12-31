@@ -5,7 +5,7 @@ import { visibleLength } from "./textwidth";
 import { createInitialState } from "./state";
 import { noteImmediateQueuedDeliveries } from "./queue";
 import { handleEvent } from "./events";
-import { CONTEXT_COMPACTION_FINISHED_KIND, CONTEXT_COMPACTION_FINISHED_TEXT, FOLDER_AGENTS_NOTICE_KIND, createPendingAI } from "./messages";
+import { CONTEXT_COMPACTION_FINISHED_KIND, CONTEXT_COMPACTION_FINISHED_TEXT, FOLDER_AGENTS_NOTICE_KIND, createPendingAI, voiceMarker } from "./messages";
 
 function stripAnsi(text: string): string {
   return text.replace(/\x1b\[[0-9;]*m/g, "");
@@ -137,6 +137,15 @@ describe("automated user-message provenance", () => {
       }
     });
   }
+
+  test("queued voice messages show the audio tag before delivery timing", () => {
+    const state = createInitialState();
+    state.convId = "conv-1";
+    state.queuedMessages.push({ convId: state.convId, text: voiceMarker(crypto.randomUUID()), timing: "steer" });
+    const rendered = buildMessageLines(state, 80);
+    const label = rendered.lines[rendered.lineAnchors.findIndex(a => a.segment === "queued_label")];
+    expect(stripAnsi(label).trim()).toBe("🎤 Audio · queued: steer");
+  });
 
   test("labels next-turn messages consistently across providers", () => {
     const state = createInitialState();

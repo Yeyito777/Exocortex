@@ -109,6 +109,8 @@ function edgeErrorLabel(label: string, availableWidth: number, side: BubbleSide 
   return `${edgeLabelPadding(text, width, side)}${theme.error}${text}${theme.reset}`;
 }
 
+const AUDIO_LABEL = "🎤 Audio";
+
 function edgeProvenanceLabel(label: string, availableWidth: number, side: BubbleSide = "right"): string {
   // These are single terminal rows, not wrapped message content. Overflow can
   // autowrap into the next sidebar row, which retained-frame diffing may skip.
@@ -1726,7 +1728,7 @@ export function buildMessageLines(
       // Sent while the link was down (sendecho.ts): pending until it is back.
       else if (isOfflineSend(state, msg) || heldByLink(state, msg)) pushLine(edgeProvenanceLabel("sending…", availableWidth, bubbleSide), msg, "automation_label");
       else if (isPendingAuthEcho(state, msg)) pushLine(edgeProvenanceLabel("waiting for sign-in", availableWidth, bubbleSide), msg, "automation_label");
-      else if (msg.metadata?.audio || (!relay && !from && text !== msg.text)) pushLine(edgeProvenanceLabel("audio", availableWidth, bubbleSide), msg, "automation_label");
+      else if (msg.metadata?.audio || (!relay && !from && text !== msg.text)) pushLine(edgeProvenanceLabel(AUDIO_LABEL, availableWidth, bubbleSide), msg, "automation_label");
       pushImages(pastedImages(msg, msg.images, state.convId), "user_image");
       onHisSide(sideStart);
       // In a group the next bubble stacks right under this one.
@@ -2035,7 +2037,7 @@ export function buildMessageLines(
     // a plain bubble without a timing label.
     const delivering = isDeliveringQueuedMessage(state, qm);
     const shown = voiceText(qm.text, state.voiceTranscript);
-    const timingLabel = [provenance, shown !== qm.text ? "audio" : null, delivering ? null : queueTimingLabel(qm)].filter((label): label is string => Boolean(label)).join(" · ");
+    const timingLabel = [provenance, shown !== qm.text ? AUDIO_LABEL : null, delivering ? null : queueTimingLabel(qm)].filter((label): label is string => Boolean(label)).join(" · ");
     if (!followsBubble()) pushLine("", qm, "queued_margin_top");
     // Render a dimmed user bubble
     const queuedText = relayed === null ? shown : relayBubbleText(relayed);

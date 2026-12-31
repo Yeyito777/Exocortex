@@ -31,7 +31,7 @@ test("Astra receives WAV before ASR, resolves its echo once and keeps audio prov
   broadcast({ type: "voice_transcript", id: upload.voiceId, text: "my recording" });
   await waitFor(() => rows().includes("my recording"));
   expect(rows().match(/my recording/g)).toHaveLength(1);
-  expect(rows()).toMatch(/\baudio\b/);
+  expect(rows()).toContain("🎤 Audio");
   expect(commands.filter(isUserMessageDispatchCommand)).toHaveLength(1);
 
   const older = crypto.randomUUID();
@@ -42,5 +42,5 @@ test("Astra receives WAV before ASR, resolves its echo once and keeps audio prov
   broadcast({ type: "voice_transcript", id: older, text: "prior recording" });
   await waitFor(() => rows().includes("prior recording"));
   expect(rows()).not.toContain("[voice:");
-  expect(rows()).toMatch(/\baudio\b/);
+  expect(rows()).toContain("🎤 Audio");
 }, 15_000);
