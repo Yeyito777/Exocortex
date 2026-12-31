@@ -259,10 +259,13 @@ const TREE_GUIDE = "│ ";
 // Reserve the cursor, at least one content column, and the right border.
 const MAX_GUIDES = Math.floor((SIDEBAR_WIDTH - 4) / TREE_GUIDE.length);
 
-function treeIndent(depth: number, activeLevel: number, fg: string): string {
-  if (activeLevel < 0) return " ".repeat(depth * TREE_GUIDE.length);
-  return " ".repeat(activeLevel * TREE_GUIDE.length) + theme.accent + TREE_GUIDE + fg
-    + " ".repeat((depth - activeLevel - 1) * TREE_GUIDE.length);
+function treeGuides(depth: number, activeLevel: number, fg: string): string {
+  if (!depth) return "";
+  let guides = "";
+  for (let level = 0; level < depth; level++) {
+    guides += (level === activeLevel ? theme.accent : theme.borderUnfocused) + TREE_GUIDE;
+  }
+  return guides + fg;
 }
 
 /** Pad or truncate a string to exactly `width` terminal columns. */
@@ -378,7 +381,7 @@ export function renderSidebar(
     const activeLevel = destination && dr.folderPath ? dr.folderPath.indexOf(destination, skipped) - skipped : -1;
     const indentWidth = depth * TREE_GUIDE.length;
     if (dr.type === "delimiter") {
-      const lead = depth ? "  " + treeIndent(depth, activeLevel, theme.muted) : " ";
+      const lead = depth ? "  " + treeGuides(depth, activeLevel, theme.muted) : " ";
       const ruleWidth = innerWidth - (depth ? 2 + indentWidth : 1) - 1;
       rows.push(
         theme.sidebarBg + theme.muted +
@@ -550,7 +553,7 @@ export function renderSidebar(
 
     rows.push(
       theme.reset + bg + fg +
-      prefixText + treeIndent(depth, activeLevel, fg) + body +
+      prefixText + treeGuides(depth, activeLevel, fg) + body +
       muteIcon +
       (notificationBadge ? ` ${notificationBadge.text}` : "") +
       theme.reset + borderBg + borderFg + "│" + theme.reset,

@@ -365,24 +365,23 @@ describe("sidebar tree folder view", () => {
     sidebar.expandedFolderIds.add("nested");
     const draw = () => renderSidebar(sidebar, 12, true, "deep");
     const active = theme.accent + "│ ";
-    const content = (line: string) => stripAnsi(line).slice(0, -1);
+    const dim = theme.borderUnfocused + "│ ";
 
     focus(sidebar, { type: "folder", id: "nested" });
     const nested = draw();
-    expect(content(nested[3])).not.toContain("│");
-    expect(nested[4]).toContain("    " + active);
-    expect(content(nested[4])).toStartWith("    │ deep");
-    expect(content(nested[5])).not.toContain("│");
+    expect(nested[3]).toContain(dim);
+    expect(nested[4]).toContain(dim + active);
+    expect(nested[5]).toContain(dim);
 
     focusConversationById(sidebar, "inside-b");
     const work = draw();
-    expect(work[4]).toContain(active);
+    expect(work[4]).toContain(active + dim);
     expect(work[5]).toContain(active);
-    expect(content(work[4])).toStartWith("  │   deep");
+    expect(stripAnsi(work[4])).toStartWith("  │ │ deep");
     expect(termWidth(stripAnsi(work[4]))).toBe(termWidth(stripAnsi(work[0])));
 
     focusConversationById(sidebar, "root-a");
-    for (const line of draw()) expect(content(line)).not.toContain("│");
+    expect(draw()[4]).toContain(dim + dim);
   });
 
   test("guides continue across the pinned divider with the folder scrolled off screen", () => {
