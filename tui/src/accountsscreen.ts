@@ -45,7 +45,7 @@ import { centeredCard } from "./cardgeometry";
 import { moveTo } from "./frame";
 import { maybeCensorEmail } from "./privacy";
 import { pushSystemMessage } from "./state";
-import { barFill, formatCreditCountdown } from "./statusblocks/usage";
+import { barFill, formatCreditCountdown, windowAfterReset } from "./statusblocks/usage";
 import { theme } from "./theme";
 import { termWidth, truncateToWidth } from "./textwidth";
 
@@ -212,13 +212,6 @@ function formatDuration(ms: number): string {
 
 export { formatCreditCountdown };
 
-/** A window past its reset time has started over. */
-function windowPercent(window: UsageWindow | null | undefined, now: number): number | null {
-  if (!window) return null;
-  if (window.resetsAt !== null && window.resetsAt <= now) return 0;
-  return Math.round(window.utilization);
-}
-
 // ── Table ────────────────────────────────────────────────────────────
 
 type Segment = [color: string, text: string];
@@ -345,16 +338,18 @@ type ScreenLine =
   | { kind: "blank" };
 
 function usageCell(window: UsageWindow | null | undefined, now: number): UsageCell | null {
-  const pct = windowPercent(window, now);
-  if (pct === null || !window) return null;
+  if (!window) return null;
+  const pct = Math.round(window.utilization);
   return { pct, reset: window.resetsAt !== null && window.resetsAt > now ? formatDuration(window.resetsAt - now) : "" };
 }
 
-function usageCells(usage: UsageData | null | undefined, now: number): Array<UsageCell | null> | undefined {
-  const fiveHour = usage?.noFiveHourLimit ? { pct: 0, reset: "", notApplicable: true } : usageCell(usage?.fiveHour, now);
+function usageCells(usage: UsageData | null | undefined, now: number, provider: "anthropic" | "openai"): Array<UsageCell | null> | undefined {
+  const cell = (window?: UsageWindow | null, hold?: number | null) =>
+    usageCell(window && provider === "anthropic" ? windowAfterReset(window, now, hold) : window, now);
+  const fiveHour = usage?.noFiveHourLimit ? { pct: 0, reset: "", notApplicable: true } : cell(usage?.fiveHour);
   // Reported to have no Fable allowance: crossed out like a missing 5-hour limit, where the column shows at all.
-  const fable = usage?.fable === null ? { pct: 0, reset: "", notApplicable: true } : usageCell(usage?.fable, now);
-  const cells = [fiveHour, usageCell(usage?.sevenDay, now), ...(fable ? [fable] : [])];
+  const fable = usage?.fable === null ? { pct: 0, reset: "", notApplicable: true } : cell(usage?.fable, usage?.fable?.limitedUntil);
+  const cells = [fiveHour, cell(usage?.sevenDay), ...(fable ? [fable] : [])];
   return cells[0] || cells[1] || (fable && !fable.notApplicable) ? cells : undefined;
 }
 
@@ -364,7 +359,7 @@ function claudeRow(account: ClaudeAccountInfo, claude: ClaudeAccountsInfo, now: 
   let tagColor = theme.muted;
   let dot = theme.success;
   let note: Segment[] | undefined;
-  const windows = usageCells(account.usage, now);
+  const windows = usageCells(account.usage, now, "anthropic");
   switch (account.state) {
     case "ready": break;
     case "limited":
@@ -445,7 +440,7 @@ function windowSpent(window: UsageWindow | null, now: number): boolean {
 
 /** A limit group's 5-hour and weekly cells; one the CLI does not list is crossed out. */
 function geminiCells(group: GeminiQuotaWindows | null, now: number): UsageCell[] {
-  const cell = (window: UsageWindow | null): UsageCell => usageCell(window, now) ?? { pct: 0, reset: "", notApplicable: true };
+  const cell = (window: UsageWindow | null): UsageCell => usageCell(window && windowAfterReset(window, now), now) ?? { pct: 0, reset: "", notApplicable: true };
   return [cell(group?.fiveHour ?? null), cell(group?.weekly ?? null)];
 }
 
@@ -524,7 +519,8 @@ export function accountsScreenLines(state: RenderState, screen: AccountsScreenSt
     const heading = { kind: "heading" as const, label: "OpenAI", columns: false, credits: false };
     const body: ScreenLine[] = [];
     if (openai.proxied) body.push({ kind: "text", segments: [[theme.muted, "  the remote daemon's login (/proxy)"]] });
-    const usage = state.usageByProvider.openai ?? null;
+    // A proxied bar belongs to the remote login. The account list is local.
+    const usage = openai.proxied ? null : state.usageByProvider.openai ?? null;
     for (const account of openai.accounts) {
       const name = maybeCensorEmail(account.email, state.hideSensitiveInfo) ?? account.displayName ?? `account ${account.index}`;
       const credits = account.current ? creditCell(openAICredits(usage?.apiKey?.credit), now) : null;
@@ -534,7 +530,7 @@ export function accountsScreenLines(state: RenderState, screen: AccountsScreenSt
         row: {
           dot: account.current ? theme.success : theme.muted,
           name: [account.current ? theme.bold + theme.accent : theme.text, name],
-          windows: account.current ? usageCells(usage, now) : undefined,
+          windows: account.current ? usageCells(usage, now, "openai") : undefined,
           credits,
         },
       });

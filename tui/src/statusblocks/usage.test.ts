@@ -146,6 +146,19 @@ describe("usage status block", () => {
     expect(fable.resetsAt).toBe(now);
   });
 
+  test("Gemini bars and summary follow Accounts when a limit has reset before the next quota read", () => {
+    const now = 1_800_000_000_000;
+    Date.now = () => now;
+    const state = createInitialState();
+    state.provider = "gemini";
+    state.authByProvider.gemini = true;
+    const fiveHour = { utilization: 100, resetsAt: now };
+    state.usageByProvider.gemini = { fiveHour, sevenDay: { utilization: 37, resetsAt: now + 3_600_000 } };
+    expect(usageSummary(state, now)).toContain("5-hour 0% (resets in now) · weekly 37%");
+    expect(stripAnsi(usageBlock(state)!.rows[0])).toContain("] 0% resets in now");
+    expect(fiveHour.utilization).toBe(100);
+  });
+
   test("the first pooled reset cannot zero every account, and OpenAI keeps observed usage", () => {
     const now = 1_700_000_000_000;
     const state = createInitialState();

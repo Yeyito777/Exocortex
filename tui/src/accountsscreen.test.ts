@@ -366,6 +366,34 @@ test("with no accounts the answer explains how to add one and no screen opens", 
   expect(ACCOUNTS_UNAVAILABLE_HINT).toContain("/login openai");
 });
 
+test("a Fable refusal outlasting a reported reset keeps the measured percent and the later countdown", () => {
+  const fable = { utilization: 83, resetsAt: NOW - H, limitedUntil: NOW + 2 * H };
+  const { state } = openScreen(snapshot({}, [claude("main", { usage: {
+    fiveHour: null, sevenDay: { utilization: 43, resetsAt: NOW + 10 * H }, fable,
+  } })]));
+  const row = screenText(state).find(line => line.includes("● main"));
+  expect(row).toContain("Fable out");
+  expect(row).toMatch(/83% +2h/);
+  expect(fable.resetsAt).toBe(NOW - H);
+});
+
+test("OpenAI rows keep observed usage past the scheduled reset", () => {
+  const snap = snapshot();
+  snap.openai.accounts = [{ index: 1, email: "local@example.com", displayName: null, plan: "pro", current: true }];
+  const { state } = openScreen(snap);
+  state.usageByProvider.openai = { fiveHour: null, sevenDay: { utilization: 97, resetsAt: NOW } };
+  expect(screenText(state).find(line => line.includes("local@example.com"))).toContain("97%");
+});
+
+test("OpenAI rows never attribute proxy usage to a local login", () => {
+  const snap = snapshot();
+  snap.openai.accounts = [{ index: 1, email: "local@example.com", displayName: null, plan: "pro", current: true }];
+  snap.openai.proxied = true;
+  const { state } = openScreen(snap);
+  state.usageByProvider.openai = { fiveHour: null, sevenDay: { utilization: 66, resetsAt: NOW + H } };
+  expect(screenText(state).find(line => line.includes("local@example.com"))).not.toContain("66%");
+});
+
 test("the screen is one table: a row per account with its bars and times to reset", () => {
   const snap = snapshot({}, [claude("main"), claude("max2", { usage: { fiveHour: { utilization: 7, resetsAt: NOW + 4 * H }, sevenDay: { utilization: 3, resetsAt: NOW + 30 * H } } })]);
   snap.claude.nextNewWork = { account: "max2", detail: "it is furthest behind its weekly pace (74% left over 6.2 days vs 100% over 6.4 days)" };

@@ -515,25 +515,27 @@ export function apiKeyRows(apiKey: ApiKeyUsage, now = Date.now()): StatusBlock {
   };
 }
 
-/** Match Accounts while a single Claude snapshot waits for its next report.
- * Only the daemon knows how much of a pooled total belongs to each reset. */
+/** A single Claude or Gemini window between readings. A Fable refusal can
+ * outlast a reported reset, keeping the measured value until the hold ends. */
+export function windowAfterReset(window: UsageWindow, now: number, hold?: number | null): UsageWindow {
+  if (window.resetsAt === null) return window;
+  if (hold != null && hold > now && hold > window.resetsAt) return { ...window, resetsAt: hold };
+  return window.resetsAt <= now && window.utilization !== 0 ? { ...window, utilization: 0 } : window;
+}
+
+/** Only the daemon knows how much of a pooled total belongs to each reset.
+ * OpenAI keeps its observed percentages until the provider sends new values. */
 function usageForDisplay(state: RenderState, now: number): UsageData | null {
   const usage = state.usageByProvider[state.provider];
-  if (!usage || state.provider !== "anthropic" || (usage.capacity ?? 100) > 100) return usage;
+  if (!usage || (state.provider !== "anthropic" && state.provider !== "gemini") || (usage.capacity ?? 100) > 100) return usage;
   let current = usage;
   for (const key of ["fiveHour", "sevenDay", "fable"] as const) {
     const window = usage[key];
-    if (!window || window.resetsAt === null) continue;
-    // A refusal may extend past the previous reading's reset. Keep the
-    // measured percentage while routing still holds the account off Fable.
-    const hold = key === "fable" ? usage.fable?.limitedUntil : null;
-    if (hold != null && hold > now && hold > window.resetsAt) {
-      if (current === usage) current = { ...usage };
-      current.fable = { ...window, resetsAt: hold };
-    } else if (window.resetsAt <= now && window.utilization !== 0) {
-      if (current === usage) current = { ...usage };
-      current[key] = { ...window, utilization: 0 };
-    }
+    if (!window) continue;
+    const shown = windowAfterReset(window, now, key === "fable" ? usage.fable?.limitedUntil : null);
+    if (shown === window) continue;
+    if (current === usage) current = { ...usage };
+    current[key] = shown;
   }
   return current;
 }
