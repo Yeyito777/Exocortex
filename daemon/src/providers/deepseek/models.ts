@@ -1,10 +1,7 @@
 import { DEFAULT_MODEL_BY_PROVIDER, type EffortLevel, type ModelInfo, type ReasoningEffortInfo } from "@exocortex/shared/messages";
 import { formatModelDisplayName } from "@exocortex/shared/model-display";
 import { log } from "../../log";
-import { getVerifiedApiKey } from "./auth";
-import { DEEPSEEK_MODELS_PATH } from "./constants";
-import { buildDeepSeekJsonHeaders, buildDeepSeekUrl } from "./http";
-import type { DeepSeekModelsResponse } from "./types";
+import { getVerifiedKeyAndModels } from "./auth";
 
 const DEEPSEEK_CONTEXT_TOKENS = 1_000_000;
 
@@ -48,18 +45,7 @@ function sortDeepSeekModels(models: ModelInfo[]): ModelInfo[] {
 }
 
 export async function fetchDeepSeekModels(): Promise<ModelInfo[]> {
-  const apiKey = await getVerifiedApiKey();
-  const res = await fetch(buildDeepSeekUrl(DEEPSEEK_MODELS_PATH), {
-    headers: buildDeepSeekJsonHeaders(apiKey),
-    signal: AbortSignal.timeout(8000),
-  });
-
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`DeepSeek model fetch failed (${res.status}): ${text.slice(0, 200)}`);
-  }
-
-  const data = await res.json() as DeepSeekModelsResponse;
+  const { models: data } = await getVerifiedKeyAndModels();
   const remoteIds = (data.data ?? [])
     .map((model) => model.id)
     .filter((id): id is string => typeof id === "string" && id.length > 0);

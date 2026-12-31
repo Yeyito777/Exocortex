@@ -1,6 +1,6 @@
 import { afterEach, expect, mock, test } from "bun:test";
 import { loadProviderAuth } from "../../store";
-import { clearAuth, ensureAuthenticated, verifyAuth, hasConfiguredCredentials } from "./auth";
+import { clearAuth, ensureAuthenticated, getVerifiedApiKey, verifyAuth, hasConfiguredCredentials } from "./auth";
 import type { StoredOpenRouterAuth } from "./types";
 
 const originalFetch = globalThis.fetch;
@@ -50,4 +50,23 @@ test("supports environment login and logout", async () => {
   expect(loadProviderAuth<StoredOpenRouterAuth>("openrouter")?.source).toBe("env");
   expect(clearAuth()).toBe(true);
   expect(hasConfiguredCredentials()).toBe(false);
+});
+
+test("OpenRouter keeps a DNS outage distinct from a rejected key", async () => {
+  clearAuth();
+  process.env.OPENROUTER_API_KEY = "sk-test-env";
+  const offline = new Error("getaddrinfo EAI_AGAIN example.test");
+  globalThis.fetch = mock(async () => { throw offline; }) as unknown as typeof fetch;
+  await expect(getVerifiedApiKey()).rejects.toBe(offline);
+  expect(loadProviderAuth("openrouter")).toBeNull();
+
+  globalThis.fetch = mock(async () => Response.json({ data: {} })) as unknown as typeof fetch;
+  expect(await getVerifiedApiKey()).toBe("sk-test-env");
+  delete process.env.OPENROUTER_API_KEY;
+  globalThis.fetch = mock(async () => { throw offline; }) as unknown as typeof fetch;
+  await expect(getVerifiedApiKey()).rejects.toBe(offline);
+  await expect(ensureAuthenticated()).rejects.toBe(offline);
+
+  globalThis.fetch = mock(async () => new Response(null, { status: 401 })) as unknown as typeof fetch;
+  await expect(getVerifiedApiKey()).rejects.toThrow("/login openrouter");
 });

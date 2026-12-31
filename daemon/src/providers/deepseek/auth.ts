@@ -122,13 +122,18 @@ export async function ensureAuthenticated(callbacks?: LoginCallbacks, options?: 
   throw new AuthError(deepSeekLoginInstruction());
 }
 
-export async function verifyAuth(accessToken: string): Promise<boolean> {
+async function verifiedModels(apiKey: string): Promise<DeepSeekModelsResponse | null> {
   try {
-    await fetchModels(accessToken);
-    return true;
-  } catch {
-    return false;
+    return await fetchModels(apiKey);
+  } catch (error) {
+    // Let the shared network monitor handle a failed connection during a turn.
+    if (!(error instanceof AuthError)) throw error;
+    return null;
   }
+}
+
+export async function verifyAuth(accessToken: string): Promise<boolean> {
+  return (await verifiedModels(accessToken)) !== null;
 }
 
 export function hasConfiguredCredentials(): boolean {
@@ -138,15 +143,23 @@ export function hasConfiguredCredentials(): boolean {
 }
 
 export async function getVerifiedApiKey(): Promise<string> {
+  return (await getVerifiedKeyAndModels()).apiKey;
+}
+
+export async function getVerifiedKeyAndModels(): Promise<{ apiKey: string; models: DeepSeekModelsResponse }> {
   const stored = loadStoredAuth();
-  if (stored?.tokens?.accessToken && !isTokenExpired(stored.tokens) && await verifyAuth(stored.tokens.accessToken)) {
-    return stored.tokens.accessToken;
+  if (stored?.tokens?.accessToken && !isTokenExpired(stored.tokens)) {
+    const models = await verifiedModels(stored.tokens.accessToken);
+    if (models) return { apiKey: stored.tokens.accessToken, models };
   }
 
   const fromEnv = envApiKey();
-  if (fromEnv && await verifyAuth(fromEnv)) {
-    saveStoredAuth(buildStoredAuth(fromEnv, "env"));
-    return fromEnv;
+  if (fromEnv) {
+    const models = await verifiedModels(fromEnv);
+    if (models) {
+      saveStoredAuth(buildStoredAuth(fromEnv, "env"));
+      return { apiKey: fromEnv, models };
+    }
   }
 
   throw new AuthError(`DeepSeek is not authenticated. ${deepSeekLoginInstruction()}`);

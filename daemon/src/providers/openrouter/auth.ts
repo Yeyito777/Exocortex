@@ -127,7 +127,9 @@ export async function verifyAuth(accessToken: string): Promise<boolean> {
   try {
     await verifyKey(accessToken);
     return true;
-  } catch {
+  } catch (error) {
+    // Let the shared network monitor handle a failed connection during a turn.
+    if (!(error instanceof AuthError)) throw error;
     return false;
   }
 }

@@ -1,6 +1,7 @@
+import { fetchDeepSeekModels } from "./models";
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { loadProviderAuth } from "../../store";
-import { clearAuth, ensureAuthenticated, hasConfiguredCredentials } from "./auth";
+import { clearAuth, ensureAuthenticated, getVerifiedApiKey, hasConfiguredCredentials } from "./auth";
 import type { StoredDeepSeekAuth } from "./types";
 
 const originalFetch = globalThis.fetch;
@@ -37,4 +38,32 @@ describe("DeepSeek API-key auth", () => {
     expect(stored?.tokens.accessToken).toBe("sk-test-deepseek");
     expect(stored?.apiKeyLabel).toContain("sk-test");
   });
+});
+
+test("DeepSeek keeps a DNS outage distinct from a rejected key", async () => {
+  clearAuth();
+  process.env.DEEPSEEK_API_KEY = "sk-test-env";
+  const offline = new Error("getaddrinfo EAI_AGAIN example.test");
+  globalThis.fetch = mock(async () => { throw offline; }) as unknown as typeof fetch;
+  await expect(getVerifiedApiKey()).rejects.toBe(offline);
+  expect(loadProviderAuth("deepseek")).toBeNull();
+
+  globalThis.fetch = mock(async () => Response.json({ data: [] })) as unknown as typeof fetch;
+  expect(await getVerifiedApiKey()).toBe("sk-test-env");
+  delete process.env.DEEPSEEK_API_KEY;
+  globalThis.fetch = mock(async () => { throw offline; }) as unknown as typeof fetch;
+  await expect(getVerifiedApiKey()).rejects.toBe(offline);
+  await expect(ensureAuthenticated()).rejects.toBe(offline);
+
+  globalThis.fetch = mock(async () => new Response(null, { status: 401 })) as unknown as typeof fetch;
+  await expect(getVerifiedApiKey()).rejects.toThrow("/login deepseek");
+});
+
+test("listing models uses the same response that verified the DeepSeek key", async () => {
+  clearAuth();
+  process.env.DEEPSEEK_API_KEY = "sk-test-env";
+  const request = mock(async () => Response.json({ data: [{ id: "additional-model" }] }));
+  globalThis.fetch = request as unknown as typeof fetch;
+  expect((await fetchDeepSeekModels()).map(model => model.id)).toContain("additional-model");
+  expect(request).toHaveBeenCalledTimes(1);
 });
