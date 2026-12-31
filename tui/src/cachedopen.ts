@@ -62,11 +62,15 @@ export function cachedOpenEvents(
   summary: ConversationSummary | undefined,
 ): { loaded: LoadedEvent; backfill: HistoryPageEvent | null; catchup: StreamingStarted | null } {
   const backfillReqId = view.backfill && view.loaded.hasOlderHistory ? `cached_${reqId}` : null;
-  // A live part shows only while the turn still runs; one that ended is stale anyway.
-  const live = view.live && summary?.streaming ? view.live : null;
+  // A model change takes effect between turns. Streaming on the new
+  // model cannot be a continuation of the cached turn.
+  const providerChanged = summary && summary.provider !== view.loaded.provider;
+  const live = summary?.streaming && !providerChanged && summary.model === view.loaded.model ? view.live : null;
   const loaded: LoadedEvent = {
     ...shownPage(view.loaded),
     reqId,
+    // As with an interactive /model, token counts only carry within one provider.
+    ...(providerChanged && view.loaded.contextTokens !== 0 ? { contextTokens: null } : {}),
     ...(backfillReqId ? { initialBackfillReqId: backfillReqId } : {}),
     ...(summary ? {
       provider: summary.provider, model: summary.model, effort: summary.effort, fastMode: summary.fastMode, goal: summary.goal ?? null,

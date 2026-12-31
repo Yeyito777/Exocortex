@@ -190,6 +190,24 @@ describe("opening a streaming conversation from its copy", () => {
     return state;
   }
 
+  test("reopening after a provider switch cannot attribute the old turn or its context to the new provider", () => {
+    const state = paintStreaming(false, { provider: "anthropic", model: "claude-opus-5-6", streaming: true });
+    expect(state.provider).toBe("anthropic");
+    expect(state.contextTokens).toBeNull();
+    expect(state.pendingAI).toBeNull();
+    expect(texts(state)).toEqual(["u1", "a1", "u2", "a2", "u3", "a3", "u4", "a4"]);
+    const fresh = answer("open", ENTRIES, { provider: "anthropic", model: "claude-opus-5-6", contextTokens: 9100 });
+    expect(reconcileProvisionalOpen(state, fresh).kind).toBe("confirmed");
+    expect(state.contextTokens).toBe(9100);
+  });
+
+  test("switching models on one provider keeps its context count but discards the old live turn", () => {
+    const state = paintStreaming(false, { model: "gpt-5.5", streaming: true });
+    expect(state.model).toBe("gpt-5.5");
+    expect(state.contextTokens).toBe(50);
+    expect(state.pendingAI).toBeNull();
+  });
+
   test("paints the finished messages and the turn in progress at once", () => {
     const state = paintStreaming();
     expect(texts(state).slice(0, 8)).toEqual(["u1", "a1", "u2", "a2", "u3", "a3", "u4", "a4"]);
