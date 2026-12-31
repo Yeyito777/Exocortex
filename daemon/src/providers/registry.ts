@@ -103,9 +103,21 @@ let reportCatalogOutage: (() => void) | null = null;
  * recovery even if no turn is running and no new client asks for the list. */
 export function watchProviderConnectivity(monitor: ConnectivityMonitor, changed: () => void): () => void {
   let retry = false;
+  let retrying = false;
+  const failed = (err: unknown) => log("warn", `provider registry: refresh after reconnect failed: ${String(err)}`);
   const onFailure = () => {
+    if (retry) return;
     retry = true;
-    monitor.reportTrouble();
+    if (!monitor.isOnline()) return;
+    // DNS can recover before the probe, with no offline/online transition.
+    // In that case give the failed batch one retry, even if just one host
+    // was unreachable. A persistently failing host must not spin.
+    const immediate = !retrying;
+    void monitor.check().then(online => {
+      if (!online) return;
+      if (immediate) return recover();
+      retry = false;
+    }).catch(failed);
   };
   reportCatalogOutage = onFailure;
   const recover = async () => {
@@ -114,10 +126,15 @@ export function watchProviderConnectivity(monitor: ConnectivityMonitor, changed:
     if (inflightRefresh) await inflightRefresh;
     if (!retry || !monitor.isOnline() || reportCatalogOutage !== onFailure) return;
     retry = false;
-    if (await refreshProviders(true) && reportCatalogOutage === onFailure) changed();
+    retrying = true;
+    try {
+      if (await refreshProviders(true) && reportCatalogOutage === onFailure) changed();
+    } finally {
+      retrying = false;
+    }
   };
   const unsubscribe = monitor.subscribe(({ online }) => {
-    if (online && retry) void recover().catch(err => log("warn", `provider registry: refresh after reconnect failed: ${String(err)}`));
+    if (online && retry) void recover().catch(failed);
   });
   return () => {
     if (reportCatalogOutage === onFailure) reportCatalogOutage = null;

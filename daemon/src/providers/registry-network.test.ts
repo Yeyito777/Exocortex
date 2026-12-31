@@ -82,3 +82,31 @@ test("reconnect waits for the old catalog batch, and shutdown cancels the retry"
     }
   }
 });
+
+test.each([true, false])("a brief DNS failure gets one retry when the probe is already online (recovered=%s)", async recovered => {
+  const monitor = new ConnectivityMonitor({ clock: new FakeClock(), probe: scriptedProbe(true) });
+  const adapters = getProviderAdapters();
+  const originals = adapters.map(a => a.models.fetch);
+  let attempts = 0;
+  const stop = registry.watchProviderConnectivity(monitor, () => {});
+  try {
+    for (const adapter of adapters) {
+      adapter.models.fetch = async () => {
+        if (adapter.id === "openai") {
+          if (++attempts === 1 || !recovered) throw new Error("getaddrinfo EAI_AGAIN example.test");
+          return [...adapter.models.fallbackModels, { ...adapter.models.fallbackModels[0], id: "quick-recovery" }];
+        }
+        return adapter.models.fallbackModels;
+      };
+    }
+    await registry.refreshProviders(true);
+    await flush();
+    await flush();
+    expect(attempts).toBe(2);
+    expect(registry.isKnownModel("openai", "quick-recovery")).toBe(recovered);
+  } finally {
+    stop();
+    monitor.stop();
+    adapters.forEach((adapter, i) => { adapter.models.fetch = originals[i]; });
+  }
+});
