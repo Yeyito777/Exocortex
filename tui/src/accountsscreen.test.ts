@@ -601,6 +601,37 @@ test("/proxy shows the remote's login instead of the Claude accounts", () => {
   expect(text).toMatch(/OpenAI +5-Hour +Weekly/);
 });
 
+test("Accounts marks each untrusted host even without a local login, and updates on a trust change", () => {
+  const snap = snapshot({ gemini: gemini({ proxyAlias: "gabe" }) }, []);
+  snap.claude.proxied = true;
+  snap.openai.proxied = true;
+  const { state } = openScreen(snap);
+  state.providerProxies = [
+    { provider: "gemini", alias: "gabe", state: "connected", untrusted: true },
+    { provider: "anthropic", alias: "lab", state: "disconnected", untrusted: true },
+    { provider: "openai", alias: "box", state: "connecting", untrusted: true },
+  ];
+  const text = screenText(state).join("\n");
+  expect(text).toContain("Claude via lab (untrusted)");
+  expect(text).toContain("OpenAI via box (untrusted)");
+  expect(text).toMatch(/Gemini via gabe \(untrusted\) +5-Hour +Weekly/);
+  expect(renderAccountsScreen(state, state.accountsScreen!, 40, 150, NOW).payload).toContain(theme.warning + " (untrusted)");
+
+  state.providerProxies = state.providerProxies.map(proxy => ({ ...proxy, untrusted: false }));
+  const trusted = screenText(state).join("\n");
+  expect(trusted).toContain("Gemini via gabe");
+  expect(trusted).not.toContain("(untrusted)");
+});
+
+test("the untrusted warning survives long aliases and follows legacy Gemini routing", () => {
+  const alias = "workstation-".repeat(10);
+  const { state } = openScreen(snapshot({ gemini: gemini({ proxyAlias: alias }) }, []));
+  state.providerProxies = [{ provider: "gemini", alias, state: "connected" }];
+  expect(screenText(state, 24, 42).join("\n")).toContain("… (untrusted)");
+  state.providerProxies = [{ provider: "gemini", alias: "other", state: "connected", untrusted: true }];
+  expect(screenText(state).join("\n")).not.toContain("(untrusted)");
+});
+
 test("hidden sensitive info censors OpenAI emails", () => {
   const snap = snapshot();
   snap.openai.accounts = [{ index: 1, email: "one@example.com", displayName: null, plan: null, current: true }];

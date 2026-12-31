@@ -14,9 +14,11 @@ and may retain it. Only send material you are comfortable sharing.
 
 ### Trust and tool placement
 
-Use plain `/proxy` to see the mode, host and connection status. A trusted host
-can request commands on your machine. A failed probe preserves the previous
-route. To change modes, run the corresponding command again. Turn off any
+Use plain `/proxy` to see the mode, host and connection status. The Accounts
+screen (`g a` or `/accounts`) marks remote-only routes with `(untrusted)`
+beside the SSH alias. A trusted host can request commands on your machine.
+A failed probe preserves the previous route. To change modes, run the
+corresponding command again. Turn off any
 conflicting routes for the same SSH alias first. Different aliases for the
 same machine are your responsibility.
 

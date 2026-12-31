@@ -36,7 +36,7 @@
  * for Argon's own; a limit the CLI does not list is crossed out.
  */
 
-import type { AccountCredits, AccountsEvent, AccountsSnapshot, Event, ClaudeAccountInfo, ClaudeAccountsInfo, ClaudeWebSessionProblem, GeminiAccountInfo, GeminiQuotaWindows } from "./protocol";
+import type { AccountCredits, AccountsEvent, AccountsSnapshot, Event, ClaudeAccountInfo, ClaudeAccountsInfo, ClaudeWebSessionProblem, GeminiAccountInfo, GeminiQuotaWindows, ProviderProxyInfo } from "./protocol";
 import type { ApiKeyCredit, UsageData, UsageResetCredits, UsageWindow } from "./messages";
 import type { KeyEvent } from "./input";
 import type { RenderState } from "./state";
@@ -44,6 +44,7 @@ import type { ScreenRect } from "./historyimages";
 import { centeredCard } from "./cardgeometry";
 import { moveTo } from "./frame";
 import { maybeCensorEmail } from "./privacy";
+import { isUntrustedProxy } from "./provider-proxies";
 import { pushSystemMessage } from "./state";
 import { barFill, formatCreditCountdown, windowAfterReset } from "./statusblocks/usage";
 import { theme } from "./theme";
@@ -332,7 +333,7 @@ interface TableRow {
 
 type ScreenLine =
   /** `columns`: the usage columns' labels; `resets`, `credits`: those labels (some row of the section has the cell). */
-  | { kind: "heading"; label: string; columns: boolean; resets?: boolean; credits?: boolean }
+  | { kind: "heading"; label: string; untrusted?: boolean; columns: boolean; resets?: boolean; credits?: boolean }
   | { kind: "row"; row: TableRow }
   | { kind: "text"; segments: Segment[] }
   | { kind: "blank" };
@@ -491,14 +492,17 @@ interface Section {
 export function accountsScreenLines(state: RenderState, screen: AccountsScreenState, now = Date.now()): ScreenLine[] {
   if (!screen.snapshot) return [{ kind: "text", segments: [[theme.muted, "Loading accounts…"]] }];
   const { claude, openai } = screen.snapshot;
+  const untrustedHost = (provider: ProviderProxyInfo["provider"]) =>
+    state.providerProxies?.find(proxy => proxy.provider === provider && isUntrustedProxy(proxy))?.alias;
   const sections: Section[] = [];
   const notes: Segment[][] = [];
 
   // Claude accounts are subscriptions (an account that turns out not to be one says so in its row).
   if (claude.proxied) {
+    const host = untrustedHost("anthropic");
     sections.push({
       subscribed: true, table: false,
-      heading: { kind: "heading", label: "Claude", columns: false },
+      heading: { kind: "heading", label: host ? `Claude via ${host}` : "Claude", untrusted: !!host, columns: false },
       body: [{ kind: "text", segments: [[theme.muted, "  the remote daemon's login (/proxy)"]] }],
     });
   } else if (claude.accounts.length > 0) {
@@ -515,8 +519,12 @@ export function accountsScreenLines(state: RenderState, screen: AccountsScreenSt
     sections.push({ subscribed: claude.accounts.some(account => account.state !== "not_subscription"), table: true, heading, body });
   }
 
-  if (openai.accounts.length > 0) {
-    const heading = { kind: "heading" as const, label: "OpenAI", columns: false, credits: false };
+  const openaiHost = openai.proxied && untrustedHost("openai");
+  if (openai.accounts.length > 0 || openaiHost) {
+    const heading = {
+      kind: "heading" as const, label: openaiHost ? `OpenAI via ${openaiHost}` : "OpenAI",
+      untrusted: !!openaiHost, columns: false, credits: false,
+    };
     const body: ScreenLine[] = [];
     if (openai.proxied) body.push({ kind: "text", segments: [[theme.muted, "  the remote daemon's login (/proxy)"]] });
     // A proxied bar belongs to the remote login. The account list is local.
@@ -535,14 +543,17 @@ export function accountsScreenLines(state: RenderState, screen: AccountsScreenSt
         },
       });
     }
-    sections.push({ subscribed: openai.accounts.some(account => openAISubscribed(account.plan)), table: true, heading, body });
+    sections.push({ subscribed: openai.accounts.some(account => openAISubscribed(account.plan)), table: openai.accounts.length > 0, heading, body });
   }
 
   const gemini = screen.snapshot.gemini;
   if (gemini) {
     sections.push({
       subscribed: geminiSubscribed(gemini), table: true,
-      heading: { kind: "heading", label: gemini.proxyAlias ? `Gemini via ${gemini.proxyAlias}` : "Gemini", columns: false },
+      heading: {
+        kind: "heading", label: gemini.proxyAlias ? `Gemini via ${gemini.proxyAlias}` : "Gemini", columns: false,
+        untrusted: !!gemini.proxyAlias && gemini.proxyAlias === untrustedHost("gemini"),
+      },
       body: geminiRows(gemini, state.hideSensitiveInfo, now).map(row => ({ kind: "row", row })),
     });
     if (!gemini.signedIn) {
@@ -635,6 +646,16 @@ function nameWidth(row: TableRow): number {
   return termWidth(row.name[1]) + (row.plan ? 2 + termWidth(row.plan[1]) : 0) + (row.tag ? (row.plan ? 3 : 2) + termWidth(row.tag[1]) : 0);
 }
 
+/** Reserve space for the warning before clipping a long SSH alias. */
+function headingSegments(line: Section["heading"], width: number): Segment[] {
+  const tag = line.untrusted ? " (untrusted)" : "";
+  const available = Math.max(0, width - tag.length);
+  const label = truncateToWidth(line.label, available);
+  const parts: Segment[] = [[theme.bold + theme.text, label]];
+  if (tag) parts.push([theme.warning, tag]);
+  return parts;
+}
+
 /** Column widths for these lines, with bars as wide as `maxWidth` allows (up to MAX_BAR_WIDTH). */
 function layoutColumns(lines: ScreenLine[], maxWidth: number): Columns {
   let name = 0;
@@ -643,7 +664,7 @@ function layoutColumns(lines: ScreenLine[], maxWidth: number): Columns {
   let resets = 0;
   let credits = 0;
   for (const line of lines) {
-    if (line.kind === "heading") name = Math.max(name, termWidth(line.label) - DOT_WIDTH);
+    if (line.kind === "heading") name = Math.max(name, segmentsWidth(headingSegments(line, maxWidth)) - DOT_WIDTH);
     if (line.kind !== "row") continue;
     const { row } = line;
     name = Math.max(name, nameWidth(row));
@@ -682,7 +703,7 @@ function creditSegments(cell: CreditCell): Segment[] {
   ];
 }
 
-function lineSegments(line: ScreenLine, columns: Columns): Segment[] {
+function lineSegments(line: ScreenLine, columns: Columns, maxWidth: number): Segment[] {
   const gap: Segment = [theme.text, " ".repeat(COLUMN_GAP)];
   const blankCells: Segment = [theme.text, " ".repeat(columns.usage * cellWidth(columns) + (columns.usage - 1) * COLUMN_GAP)];
   /** The cells after the usage columns: Resets, then Credits, each padded unless it is the last. */
@@ -699,16 +720,17 @@ function lineSegments(line: ScreenLine, columns: Columns): Segment[] {
     case "blank": return [];
     case "text": return line.segments;
     case "heading": {
-      const label: Segment = [theme.bold + theme.text, line.label.padEnd(DOT_WIDTH + columns.name)];
+      const label = headingSegments(line, maxWidth);
+      label.push([theme.boldOff, " ".repeat(Math.max(0, DOT_WIDTH + columns.name - segmentsWidth(label)))]);
       const after = trailing(
         // A heading without the Resets label pads its whole column, as a row without a Resets cell does.
         line.resets ? [[theme.muted, RESETS_LABEL]] : null, line.resets ? termWidth(RESETS_LABEL) : 0,
         line.credits ? [[theme.muted, CREDITS_LABEL]] : null,
       );
-      if (!line.columns) return after.length > 0 ? [label, [theme.boldOff, ""], gap, blankCells, ...after] : [label, [theme.boldOff, ""]];
+      if (!line.columns) return after.length > 0 ? [...label, gap, blankCells, ...after] : label;
       const labels = COLUMN_LABELS.slice(0, columns.usage);
       return [
-        label, [theme.boldOff, ""],
+        ...label,
         ...labels.flatMap((text, index): Segment[] => [
           gap,
           // The last label of a row with nothing after it is not padded.
@@ -797,7 +819,7 @@ export function renderAccountsScreen(state: RenderState, screen: AccountsScreenS
   const lines = accountsScreenLines(state, screen, now);
   const maxInner = Math.max(16, totalCols - MARGIN_COLUMNS * 2 - SIDE_COLUMNS);
   const columns = layoutColumns(lines, maxInner);
-  const content = lines.map(line => lineSegments(line, columns));
+  const content = lines.map(line => lineSegments(line, columns, maxInner));
   const chromeWidth = termWidth(TITLE) + 8;
   const inner = Math.min(maxInner, Math.max(chromeWidth, ...content.map(segmentsWidth)));
   const width = inner + SIDE_COLUMNS;

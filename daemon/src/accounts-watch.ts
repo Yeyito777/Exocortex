@@ -16,7 +16,7 @@ import type { AccountsCommand, AccountsSnapshot, Event, GeminiAccountInfo, OpenA
 import type { ConnectedClient } from "./server";
 import type { UsageData } from "./messages";
 import { log } from "./log";
-import { isProviderProxied, providerProxyHooks, proxiedClaudeAccounts } from "./provider-proxy/route";
+import { isolatedRoute, isProviderProxied, providerProxyHooks, proxiedClaudeAccounts } from "./provider-proxy/route";
 import { mergeRemoteAccounts } from "./provider-proxy/remote-accounts";
 import { getLastUsage } from "./usage";
 import { onClaudeAccountsChanged } from "./providers/anthropic/account-events";
@@ -117,7 +117,9 @@ export function createAccountsWatch(deps: AccountsWatchDeps) {
     geminiSetUp = gemini !== null;
     return {
       generatedAt: Date.now(),
-      enabled: claudePool || (!openaiProxied && openai.length > 0) || geminiSetUp,
+      // An untrusted login has a host and trust label even without a shared account pool.
+      enabled: claudePool || (!openaiProxied && openai.length > 0) || geminiSetUp
+        || !!isolatedRoute("openai") || !!isolatedRoute("anthropic"),
       claude,
       openai: { proxied: openaiProxied, accounts: openai },
       gemini,

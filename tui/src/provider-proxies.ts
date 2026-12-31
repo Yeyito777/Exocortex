@@ -26,10 +26,13 @@ function proxyCreditsNote(proxy: ProviderProxyInfo): string {
   return credits.label ? `; API credits after ${credits.afterSeconds}s down` : "; no API-credit key usable";
 }
 
+/** Before the trust flag, only Gemini ran tools on the SSH host. */
+export function isUntrustedProxy(proxy: ProviderProxyInfo): boolean {
+  return proxy.untrusted ?? (proxy.provider === "gemini");
+}
+
 function proxyPlacement(proxy: ProviderProxyInfo): string {
-  // Before the trust flag, Gemini always ran tools on the SSH host.
-  const untrusted = proxy.untrusted ?? (proxy.provider === "gemini");
-  return untrusted ? "untrusted · remote tools only · no client_bash" : "trusted · local tools";
+  return isUntrustedProxy(proxy) ? "untrusted · remote tools only · no client_bash" : "trusted · local tools";
 }
 
 export function formatProviderProxies(state: Pick<RenderState, "providerProxies" | "hideSensitiveInfo">): string {

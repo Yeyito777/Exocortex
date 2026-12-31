@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, jest, test } from "bun:test";
 import { createAccountsWatch } from "./accounts-watch";
-import { proxiedConversationName } from "./provider-proxy/route";
+import { proxiedConversationName, setIsolatedRoute } from "./provider-proxy/route";
 import { emitClaudeAccountsChanged } from "./providers/anthropic/account-events";
 import { DEFAULT_ROUTING_POLICY } from "./providers/anthropic/routing";
 import type { AccountsEvent, ClaudeAccountInfo, ClaudeAccountsInfo, Event, GeminiAccountInfo, OpenAIAccountInfo } from "./protocol";
@@ -79,6 +79,28 @@ test("accounts answers with a structured snapshot, enabled with one or more acco
   expect(openai.watch.watcherCount()).toBe(1);
   expect(openai.refreshes()).toBe(0);
   openai.watch.handle(client, { type: "accounts", watch: false });
+});
+
+test.each(["openai", "anthropic"] as const)("untrusted %s alone keeps the Accounts card available", provider => {
+  const events: Event[] = [];
+  const watch = createAccountsWatch({
+    send: (_, event) => { events.push(event); },
+    claudeInfo: () => ({
+      proxied: provider === "anthropic", accounts: [], combined: null,
+      routing: { ...DEFAULT_ROUTING_POLICY }, nextNewWork: null,
+    }),
+    openaiAccounts: () => [],
+    geminiInfo: () => null,
+  });
+  setIsolatedRoute(provider, { alias: "box", controller: new AbortController(), report() {} });
+  try {
+    watch.handle(fakeClient(), { type: "accounts", watch: true });
+    expect(events[0]).toMatchObject({ type: "accounts", snapshot: { enabled: true } });
+    expect(watch.watcherCount()).toBe(1);
+  } finally {
+    watch.dispose();
+    setIsolatedRoute(provider, null);
+  }
 });
 
 test("the snapshot carries the Gemini sign-in and plan limits; watching re-reads them and pushes the change", async () => {
