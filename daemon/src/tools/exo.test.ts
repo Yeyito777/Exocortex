@@ -716,6 +716,21 @@ describe("minimal native exo", () => {
       expect(conversations.get(idleLane.id)!.subagentPolicy!.parentConversationId).toBe(roundLead.id);
     });
 
+    test("a detached child refused during startup leaves its new parent's Tasks after a move", async () => {
+      const start = Promise.withResolvers<typeof outcome>();
+      const h = harness({ runTurn: () => start.promise });
+      const original = parent(), manager = parent();
+      const child = await spawn(h.runtime, original.id, { detach: true });
+      const moved = await reparent(h.runtime, original.id, [child.id], manager.id);
+      expect(moved.isError, moved.output).toBe(false);
+      expect(listActiveConversationTasks(manager.id).map(task => task.id)).toEqual([child.id]);
+      start.reject(new Error("startup failed before the turn finalizer"));
+      await settle();
+      expect(listActiveConversationTasks(manager.id)).toEqual([]);
+      expect(getActiveSubagentCount()).toBe(0);
+      expect(h.completeParentNotification).not.toHaveBeenCalled();
+    });
+
     test("moves cold subtrees and distinguishes failures after the move", () =>
       runSqliteCases(join(import.meta.dir, "exo-reparent.cases.ts"), 10), 60_000);
 

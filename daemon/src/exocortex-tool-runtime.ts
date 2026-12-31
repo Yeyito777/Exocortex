@@ -18,7 +18,8 @@ import { describeSubagentPendingWork } from "./subagent-pending-work";
 import { sharesProjectFolder } from "./folder-agents";
 import * as convStore from "./conversations";
 import {
-  activeSubagentDescendants, getActiveSubagentCount, getConversationActivityCounts, isSubagentActive, moveSubagentTask, setSubagentActive,
+  activeSubagentDescendants, getActiveSubagentCount, getConversationActivityCounts, getSubagentParentConversationId,
+  isSubagentActive, moveSubagentTask, setSubagentActive,
 } from "./conversation-activity";
 import { broadcastConversationHistoryUpdated, broadcastConversationUpdated, broadcastFolderUpserts } from "./conversation-events";
 import { log } from "./log";
@@ -786,7 +787,9 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
           // Settled by the turn itself; a queued successor may still be running or awaiting replay.
           if (outcome.suspended || outcome.notificationsSettled || finished || !canFinishSubagentAdmission(convId, notificationId)) return;
           finished = true;
-          track(parentId, convId, false);
+          // A move during admission also moves the Tasks entry. Detached
+          // spawns have no notification finalizer to clear it for us.
+          track(getSubagentParentConversationId(convId) ?? parentId, convId, false);
           if (notify) {
             if (deps.completeParentNotification) deps.completeParentNotification(convId, outcome);
             else deps.notifyParent?.(parentId, convId, prompt, outcome);
