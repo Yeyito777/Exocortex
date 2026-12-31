@@ -187,54 +187,38 @@ export function buildOpenAIInput(history: ApiMessage[]): OpenAIInputItem[] {
         continue;
       }
 
-      const toolResults = message.content.filter((block) => block.type === "tool_result");
-      const plainText = message.content
-        .filter((block) => block.type === "text")
-        .map((block) => block.text)
-        .join("\n");
-
-      if (toolResults.length > 0) {
-        for (const result of toolResults) {
-          const output = extractToolResultText(result.content);
-          input.push({
-            type: customCallIds.has(result.tool_use_id) ? "custom_tool_call_output" : "function_call_output",
-            call_id: result.tool_use_id,
-            output,
-          });
-
-          const images = extractToolResultImages(result.content, imageLimiter.validImage)
-            .filter(() => shouldSendNextValidImage(imageLimiter));
-          if (images.length > 0) {
-            input.push({
-              type: "message",
-              role: "user",
-              content: [
-                { type: "input_text", text: `Image output for tool call ${result.tool_use_id}.` },
-                ...images.map((image) => ({
-                  type: "input_image" as const,
-                  image_url: encodeImage(image.mediaType, image.base64),
-                })),
-              ],
-            });
-          }
-        }
-
-        if (plainText) {
-          input.push({
-            type: "message",
-            role: "user",
-            content: [{ type: "input_text", text: plainText }],
-          });
-        }
-        continue;
-      }
-
+      // Repair of an interrupted tool call can prepend a placeholder to
+      // the next user prompt. Send all its text and images after the results.
       const parts: Array<{ type: "input_text"; text: string } | { type: "input_image"; image_url: string }> = [];
       for (const block of message.content) {
         if (block.type === "text") {
           parts.push({ type: "input_text", text: block.text });
         } else if (block.type === "image") {
           parts.push(buildImageInputPart(block.source.media_type, block.source.data, imageLimiter));
+        }
+        if (block.type !== "tool_result") continue;
+
+        const output = extractToolResultText(block.content);
+        input.push({
+          type: customCallIds.has(block.tool_use_id) ? "custom_tool_call_output" : "function_call_output",
+          call_id: block.tool_use_id,
+          output,
+        });
+
+        const images = extractToolResultImages(block.content, imageLimiter.validImage)
+          .filter(() => shouldSendNextValidImage(imageLimiter));
+        if (images.length > 0) {
+          input.push({
+            type: "message",
+            role: "user",
+            content: [
+              { type: "input_text", text: `Image output for tool call ${block.tool_use_id}.` },
+              ...images.map((image) => ({
+                type: "input_image" as const,
+                image_url: encodeImage(image.mediaType, image.base64),
+              })),
+            ],
+          });
         }
       }
       if (parts.length > 0) {

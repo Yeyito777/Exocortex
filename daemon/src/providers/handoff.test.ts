@@ -105,6 +105,22 @@ describe("handoff transcripts", () => {
 });
 
 describe("switching between Claude Code and Astra", () => {
+  test("an interrupted Claude call cannot swallow the next prompt's image during repair", () => {
+    const history: ApiMessage[] = [
+      ...mixedHistory(),
+      { role: "assistant", content: [{ type: "tool_use", id: "toolu_open", name: "Read", input: {} }] },
+      { role: "user", content: [{ type: "text", text: "compare this" }, image, { type: "text", text: "to the note" }] },
+    ];
+    expect(buildOpenAIInput(history).slice(-2)).toEqual([
+      { type: "function_call_output", call_id: "toolu_open", output: MISSING_TOOL_RESULT },
+      { type: "message", role: "user", content: [
+        { type: "input_text", text: "compare this" },
+        { type: "input_image", image_url: `data:image/png;base64,${PNG}` },
+        { type: "input_text", text: "to the note" },
+      ] },
+    ]);
+  });
+
   test("a Read image stays available across switches without replaying Claude's own rounds on resume", () => {
     const conv = createConversation("switch-read", "openai", "gpt-6-astra");
     const shown: string[] = [];
