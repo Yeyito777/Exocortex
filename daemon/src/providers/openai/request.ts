@@ -10,7 +10,7 @@ import {
   supportsOpenAIUltraReasoningEffort,
   usesOpenAIResponsesLite,
 } from "./capabilities";
-import { OPENAI_RESPONSES_LITE_WS_METADATA_KEY } from "./constants";
+import { MAX_OPENAI_INPUT_IMAGES, OMITTED_OLDER_IMAGE_TEXT, OPENAI_RESPONSES_LITE_WS_METADATA_KEY } from "./constants";
 import { buildCodexClientMetadata } from "./identity";
 import type { OpenAIReasoningItem } from "./types";
 import { replayImageValidator, type ImageValidator } from "../../image-validation";
@@ -33,8 +33,6 @@ export type OpenAIInputItem =
 
 const OPENAI_REASONING_SUMMARY = "detailed" as const;
 const OPENAI_ULTRA_MULTI_AGENT_INSTRUCTION = "<multi_agent_mode>Proactive multi-agent delegation is active.</multi_agent_mode>";
-const MAX_OPENAI_INPUT_IMAGES = 5;
-const OMITTED_OLDER_IMAGE_TEXT = `[Older image omitted from replay; only the latest ${MAX_OPENAI_INPUT_IMAGES} images are sent to OpenAI.]`;
 
 interface OpenAIRequestShape {
   model: ModelId;

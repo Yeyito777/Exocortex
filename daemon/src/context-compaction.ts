@@ -18,7 +18,11 @@ import {
   type TokenTrackingContext,
   type StoredMessage,
 } from "./messages";
-import { ANTHROPIC_IMAGE_MAX_TOKENS, anthropicImageTokenEstimate, contextMessageChars } from "./context-token-attribution";
+import {
+  ANTHROPIC_IMAGE_MAX_TOKENS, OPENAI_IMAGE_MAX_TOKENS, anthropicImageTokenEstimate,
+  contextMessageCharBreakdown, contextMessageChars, sumContextTokenBreakdown,
+} from "./context-token-attribution";
+import { MAX_OPENAI_INPUT_IMAGES, OMITTED_OLDER_IMAGE_TEXT } from "./providers/openai/constants";
 import type { ProviderTurnSession, ServiceTier, StreamCallbacks, StreamOptions, StreamRequestBudget, StreamResult } from "./providers/types";
 import { isNonRetryableProviderError, isContextWindowProviderError } from "./providers/errors";
 import { assistantProvider, HANDOFF_HEADER, HANDOFF_FOOTER, MAX_HANDOFF_IMAGES, writeHandoff } from "./providers/handoff";
@@ -378,8 +382,35 @@ function claudeReplayChars(messages: ApiMessage[]): number {
   return chars + transcript + 4 * Math.min(cap, imageTokens);
 }
 
+/** Codex injects the older history through the capped Responses builder,
+ * then submits all trailing user uploads separately. Bound just the
+ * historical pixels without decoding the images to find the valid ones. */
+function openAIReplayChars(messages: ApiMessage[]): number {
+  let end = messages.length;
+  while (end > 0 && isPlainUserMessage(messages[end - 1])) end--;
+  let chars = 0;
+  let imageChars = 0;
+  let uploads = 0;
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i] as StoredMessage;
+    if (i < end && message.role === "user" && Array.isArray(message.content)
+        && message.content.some(block => block.type === "image" || (block.type === "tool_result" && Array.isArray(block.content)))) {
+      const cost = contextMessageCharBreakdown(message, "openai");
+      const images = cost.userImage + cost.toolResultImage;
+      chars += sumContextTokenBreakdown(cost) - images;
+      imageChars += images;
+      for (const block of message.content) if (block.type === "image") uploads++;
+    } else {
+      chars += contextMessageChars(message, "openai");
+    }
+  }
+  const cap = MAX_OPENAI_INPUT_IMAGES * OPENAI_IMAGE_MAX_TOKENS * 4;
+  return chars + Math.min(imageChars, cap) + (imageChars > cap ? uploads * OMITTED_OLDER_IMAGE_TEXT.length : 0);
+}
+
 export function estimateContextTokens(messages: ApiMessage[], provider: ProviderId): number {
   if (provider === "anthropic") return Math.ceil(claudeReplayChars(messages) / 4);
+  if (provider === "openai") return Math.ceil(openAIReplayChars(messages) / 4);
   const chars = messages.reduce((sum, message) => sum + contextMessageChars(message as Conversation["messages"][number], provider), 0);
   return Math.max(0, Math.ceil(chars / 4));
 }

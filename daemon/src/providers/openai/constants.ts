@@ -19,6 +19,9 @@ export const OPENAI_DEVICE_AUTH_TOKEN_URL = `${OPENAI_AUTH_ISSUER}/api/accounts/
 export const OPENAI_DEVICE_AUTH_VERIFICATION_URL = `${OPENAI_AUTH_ISSUER}/codex/device`;
 export const OPENAI_DEVICE_AUTH_CALLBACK_URL = `${OPENAI_AUTH_ISSUER}/deviceauth/callback`;
 
+export const MAX_OPENAI_INPUT_IMAGES = 5;
+export const OMITTED_OLDER_IMAGE_TEXT = `[Older image omitted from replay; only the latest ${MAX_OPENAI_INPUT_IMAGES} images are sent to OpenAI.]`;
+
 export const OPENAI_ORIGINATOR = "codex_cli_rs";
 // The ChatGPT Codex model catalog is gated by client_version (docs/codex-models.md):
 // GPT-6.3 Astra is listed from 0.177.1, GPT-6.2 from 0.166.0.

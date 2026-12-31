@@ -26,6 +26,7 @@ import { freezeReplayContent } from "./conversation-window";
 import type { streamMessage } from "./api";
 import { findStoredImage, imageIdForBytes } from "./attachments";
 import { readFileSync } from "node:fs";
+import { codexHistoryItems, splitCodexPending } from "./providers/openai/codex/prompt";
 import { buildClaudeUserContent, planClaudePrompt } from "./providers/anthropic/prompt";
 import { NonRetryableProviderError } from "./providers/errors";
 
@@ -573,8 +574,36 @@ describe("automatic context compaction state", () => {
     expect(estimateContextTokens(pending, "deepseek")).toBeGreaterThan(2_000_000);
   });
 
+  function screenshot() {
+    // A one-pixel frame on a 2048-square GIF canvas.
+    const gif = Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64");
+    gif.writeUInt16LE(2048, 6);
+    gif.writeUInt16LE(2048, 8);
+    return { type: "image" as const, source: { type: "base64" as const, media_type: "image/gif", data: gif.toString("base64") } };
+  }
+
+  test("Astra does not compact for historical Claude screenshots beyond its replay cap", () => {
+    const picture = screenshot();
+    const pending: ApiMessage[] = [];
+    for (let i = 0; i < 800; i++) {
+      const id = "toolu_" + i;
+      pending.push(
+        { role: "assistant", content: [{ type: "tool_use", id, name: "Read", input: {} }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: [picture] }] },
+      );
+    }
+    pending.push({ role: "user", content: Array(10).fill(picture) });
+    const { history, input } = splitCodexPending(pending);
+    expect(codexHistoryItems(history).filter(item => item.type === "message")).toHaveLength(5);
+    expect(input).toHaveLength(10);
+    const estimate = estimateContextTokens(history, "openai");
+    expect(shouldAutoCompact(estimate, 272_000)).toBe(false);
+    expect(estimate).toBeGreaterThanOrEqual(5 * 765);
+    expect(estimateContextTokens(pending, "openai") - estimate).toBe(10 * 765);
+  });
+
   test("Claude replay counts tool labels and caps historical images independently of new uploads", () => {
-    const picture = { type: "image" as const, source: { type: "base64" as const, media_type: "image/png", data: "unknown" } };
+    const picture = screenshot();
     const pending: ApiMessage[] = [];
     for (let i = 0; i < 500; i++) {
       const id = "call_" + i;

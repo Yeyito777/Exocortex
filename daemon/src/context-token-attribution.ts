@@ -163,6 +163,9 @@ function readDimensions(mediaType: string, base64: string): { width: number; hei
   return null;
 }
 
+// At most four 512px tiles on the long edge (2048), two on the short (768).
+export const OPENAI_IMAGE_MAX_TOKENS = 85 + 170 * 4 * 2;
+
 function openAIImageTokenEstimate(mediaType: string, base64: string): number {
   const dims = imageDimensions(mediaType, base64);
   if (!dims || dims.width <= 0 || dims.height <= 0) return 1105;
