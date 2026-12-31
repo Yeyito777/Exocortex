@@ -61,6 +61,8 @@ export interface RenderFrame {
   scrollRegion: ScrollRegion | null;
   /** First history line visible in the message area. Used to detect scrolls. */
   viewStart: number;
+  /** The first line of a reply gliding up beside a panel from a short chat. */
+  topGlide?: number;
   /**
    * Rows of the scroll region whose text re-wraps as it moves (beside the
    * Tasks panel, narrower than the rows below it). They never match the rows
@@ -263,6 +265,11 @@ function detectRegionScroll(
 
   // Half-page jumps still reuse the other half of the region.
   const maxShift = Math.min(height - 3, Math.abs(viewportShift));
+  // On a top-aligned arrival, the rows beside the panel lead the move.
+  // As another line wraps there, the full-width rows can stay still for
+  // a step. Scroll by the top and redraw those rows in the same update.
+  if (nextFrame.topGlide !== undefined && nextFrame.topGlide === prevFrame.topGlide
+    && viewportShift > 0 && viewportShift <= maxShift) return viewportShift;
   let bestShift = 0;
   let bestMatches = 0;
 

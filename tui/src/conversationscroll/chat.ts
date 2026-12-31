@@ -1,6 +1,6 @@
 import type { MessageBound, RenderLineAnchor } from "../conversation";
 import { getScrollOffsetForViewStart } from "../viewportscroll";
-import { chatViewActive, type RenderState } from "../state";
+import { chatViewActive, isActiveConversationLoading, type RenderState } from "../state";
 import { scrollOffsetForPercentage, viewStartForScrollAnchor } from "./position";
 import { updateStreamingResponseAutoscroll } from "./response";
 
@@ -214,14 +214,27 @@ function applyPendingOpenRestore(
   return { handled: true, response, mode };
 }
 
+function replyText(owner: object | undefined): string | undefined {
+  const text = (owner as { text?: unknown } | undefined)?.text;
+  return typeof text === "string" ? text : undefined;
+}
+
 /**
  * Whether the newest reply shown is not the one the last frame showed: a reply
  * just landed. Known by its text, as a canonical rebuild replaces the objects.
  */
 function noteLatestChatReply(state: RenderState, lineAnchors: RenderLineAnchor[], messageBounds: MessageBound[]): boolean {
   const latest = latestAssistantFinalTextBlockRows(lineAnchors, messageBounds);
-  const text = (latest?.owner as { text?: unknown } | undefined)?.text;
-  if (typeof text !== "string") return false;
+  const text = replyText(latest?.owner);
+  if (text === undefined) {
+    // A chat showing Working before its first reply has a baseline too.
+    // An opening placeholder or a partial history might still load an old reply.
+    if (chatViewActive(state) && lineAnchors.at(-1)?.segment === "turn_working"
+      && !isActiveConversationLoading(state) && !state.historyHasOlder && state.deferredHistoryRender?.complete !== false) {
+      state.conversationScroll.chatLatestReply = { convId: state.convId, text: null };
+    }
+    return false;
+  }
   const previous = state.conversationScroll.chatLatestReply;
   state.conversationScroll.chatLatestReply = { convId: state.convId, text };
   return previous !== null && previous.convId === state.convId && previous.text !== text;
@@ -297,7 +310,13 @@ export function applyChatConversationScroll(
   // lands while its turn goes on.
   const landedTall = landed && latestResponse !== null && previousScrollOffset === 0
     && measureResponseHeight(latestResponse.start, latestResponse.end) > viewportHeight;
-  const sentStillPlaced = retainedViewport !== null && latestResponse?.owner === retainedViewport.owner;
+  // A snapshot can replace the held reply's object as Working disappears.
+  // Keep its anchor until we measure whether that same reply now fits.
+  const stillPlaced = retainedViewport !== null && latestResponse !== null
+    && (latestResponse.owner === retainedViewport.owner
+      || (chatViewActive(state) && retainedViewport.mode === "anchored"
+        && replyText(latestResponse.owner) !== undefined
+        && replyText(latestResponse.owner) === replyText(retainedViewport.owner)));
 
   if (pending) {
     // Any in-flight turn supersedes the completed response placement. It earns a
@@ -305,7 +324,7 @@ export function applyChatConversationScroll(
     if (response && (update.state?.mode === "following" || update.state?.mode === "anchored")) {
       placedResponse = { ...response, owner: block!, fromPrompt: false };
       placementMode = update.state.mode;
-    } else if (chatViewActive(state) && (landedTall || sentStillPlaced)) {
+    } else if (chatViewActive(state) && (landedTall || stillPlaced)) {
       placedResponse = replyRows(latestResponse!);
       placementMode = landedTall ? "anchored" : retainedViewport!.mode;
     }
@@ -316,7 +335,7 @@ export function applyChatConversationScroll(
     if (landedTall) {
       placedResponse = replyRows(latestResponse!);
       placementMode = "anchored";
-    } else if (retainedViewport && latestResponse?.owner === retainedViewport.owner) {
+    } else if (retainedViewport && stillPlaced) {
       placedResponse = retainedViewport.fromPrompt ? openedTurnRows(latestResponse) : replyRows(latestResponse);
       placementMode = retainedViewport.mode === "following"
         ? responseViewportMode(latestResponse, viewportHeight, measureResponseHeight)
