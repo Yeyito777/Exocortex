@@ -12,7 +12,7 @@ export type SideCard = "tasks" | "subscriptions" | "scratchpad";
 
 export const SIDE_CARDS: readonly SideCard[] = ["tasks", "subscriptions", "scratchpad"];
 
-/** What a conversation keeps small: a card folded to its header, or its drawn scratchpad shrunk to the size of the other cards. */
+/** What a conversation keeps small: a card folded to its header, or its drawn scratchpad shrunk to the height of the other cards. */
 export type CardFold = SideCard | "drawing";
 
 const CARD_FOLDS: readonly CardFold[] = [...SIDE_CARDS, "drawing"];

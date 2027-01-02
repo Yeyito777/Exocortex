@@ -143,7 +143,7 @@ describe("a drawing in the column", () => {
     expect(top()).toBe("row 0");
   });
 
-  test("a click shrinks it to the size of a collapsed card and another shows all of it; Shift+click on the header folds it", () => {
+  test("a click shrinks it to the height of a collapsed card and another shows all of it; Shift+click on the header folds it", () => {
     const rows = Array.from({ length: 30 }, (_, row) => `row ${row}`.padEnd(70, "."));
     const state = stateWith(rows.join("\n"));
     render(state);
@@ -159,8 +159,8 @@ describe("a drawing in the column", () => {
     const shown = () => inside(layoutSidePanels(state, state.layout.chatWidth, state.layout.messageAreaHeight).scratchpad!.lines);
     expect(size()).toEqual([74, 32]);
     click(false, 5);
-    expect(size()).toEqual([50, 12]);
-    expect(shown()).toEqual([...rows.slice(0, 9).map(row => row.slice(0, 46)), "▸ 21 more".padEnd(46)]);
+    expect(size()).toEqual([74, 12]);
+    expect(shown()).toEqual([...rows.slice(0, 9), "▸ 21 more".padEnd(70)]);
 
     // Kept per conversation, and across restarts.
     const restarted = stateWith(rows.join("\n"));
@@ -172,7 +172,7 @@ describe("a drawing in the column", () => {
     click(true, 0);
     expect(size()).toEqual([50, 1]);
     click(true, 0);
-    expect(size()).toEqual([50, 12]);
+    expect(size()).toEqual([74, 12]);
     click(false, 0);
     expect(size()).toEqual([74, 32]);
     expect(shown()).toEqual(rows);

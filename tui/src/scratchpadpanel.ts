@@ -7,7 +7,7 @@
  *
  * A scratchpad.ansi is shown in the card as drawn (scratchpaddrawing.ts), at
  * its own size, cut to the space there is; the wheel scrolls one taller than
- * that. A click shrinks it to the size of a collapsed card, and again shows all
+ * that. A click shrinks it to the height of a collapsed card, and again shows all
  * of it; each conversation keeps that like a fold (sidecards.ts).
  *
  * A scratchpad.md is a small markdown subset: `#` headings, `- [ ]` and `- [x]` to-dos, `-`
@@ -381,8 +381,7 @@ const MIN_DRAWING_CARD_WIDTH = termWidth(SCRATCHPAD_TITLE) + 6;
 /** The card around a drawing: a border and a blank column each side, and every cell inside the drawing's. */
 function buildDrawing(state: RenderState, drawing: Drawing, chatWidth: number, maxHeight: number): ScratchpadRender | null {
   const shrunk = isDrawingShrunk(state);
-  const fullWidth = Math.max(MIN_DRAWING_CARD_WIDTH, drawing.width + 4);
-  const width = Math.min(fullWidth, chatWidth, shrunk ? MAX_PANEL_WIDTH : Infinity);
+  const width = Math.min(Math.max(MIN_DRAWING_CARD_WIDTH, drawing.width + 4), chatWidth);
   const height = Math.min(drawing.height + 2, maxHeight, shrunk ? MAX_SCRATCHPAD_PANEL_HEIGHT : Infinity);
   if (width < MIN_DRAWING_CARD_WIDTH || height < 3) return null;
 
@@ -392,7 +391,7 @@ function buildDrawing(state: RenderState, drawing: Drawing, chatWidth: number, m
   const right = palette.withPanelBg(` ${palette.outline}│`);
   const rows = (from: number, count: number) => Array.from({ length: count }, (_, row) => left + drawingRow(drawing, from + row, innerWidth - 2) + right);
   const header = cardHeader(palette, innerWidth, SCRATCHPAD_TITLE, "");
-  const toggleable = fullWidth > MAX_PANEL_WIDTH || drawing.height + 2 > MAX_SCRATCHPAD_PANEL_HEIGHT;
+  const toggleable = drawing.height + 2 > MAX_SCRATCHPAD_PANEL_HEIGHT;
   const maxScroll = drawing.height + 2 - height;
   if (shrunk) {
     const shown = maxScroll > 0 ? height - 3 : height - 2;

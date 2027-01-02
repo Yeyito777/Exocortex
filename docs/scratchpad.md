@@ -36,10 +36,10 @@ draws only the card: a border with the title, and a blank column on each side.
   over this one never shows half a drawing.
 - At most 256 KB.
 
-A click shrinks it to the size of a collapsed card (46 columns, and 10 rows or 9
-and a `▸ N more` row), and another shows all of it again. Shift+click on the
-header folds it to that row, and again unfolds it. Each conversation remembers
-both across restarts.
+A click shrinks one of more than 10 rows to the height of a collapsed card (its
+first 9 and a `▸ N more` row), and another shows all of it again. Shift+click on
+the header folds it to that row, and again unfolds it. Each conversation
+remembers both across restarts.
 
 ## scratchpad.md
 
