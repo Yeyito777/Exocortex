@@ -29,7 +29,7 @@ import { sidebarActivityInputs } from "./sidebar/activityindicator";
 import { renderPromptSeparator } from "./chatreply";
 import { hasDeferredHistoryRenderWork, layoutHistory } from "./historylayout";
 import { getSidebarSearchBarViewport } from "./sidebarsearch";
-import { dayDivider, type BuildMessageLinesResult, type MessageBound, type RenderLineAnchor, type RenderLineSegment } from "./conversation";
+import { dayDivider, PROSE_RIGHT_MARGIN, type BuildMessageLinesResult, type MessageBound, type RenderLineAnchor, type RenderLineSegment } from "./conversation";
 import { computeBottomLayout } from "./chatlayout";
 import { PROMPT_PREFIX_WIDTH } from "./promptrows";
 import { show_cursor, hide_cursor, cursor_block, cursor_underline, cursor_bar, applyLineBg } from "./terminal";
@@ -64,6 +64,7 @@ import {
 import { hasFocusedScratchpad, isScratchpadExpanded, layoutSidePanels } from "./scratchpadpanel";
 import type { SideCard } from "./sidecards";
 import { trimAnsiLeadingSpaces, wrapAnsiLine } from "./ansiwrap";
+import { continuesParagraph, PARAGRAPH_START, paragraphAt, paragraphOffset, takeParagraphRow, type FlowPosition, type FlowRow, type HistoryParagraph, type RowSpan } from "./historyflow";
 import { renderBtwPanel } from "./btw/panel";
 import { wordWrap } from "./textwrap";
 import {
@@ -255,8 +256,10 @@ interface ViewportHistoryRow {
   startCol: number;
   /** Display-only indentation repeated in front of a reflow continuation. */
   displayPrefixWidth: number;
-  /** ANSI-preserving remainder of the canonical line at startCol. */
-  sourceRemainder: string;
+  /** The history rows this row shows, when it is wrapped from more than one. */
+  spans?: RowSpan[];
+  /** Full-width row of a paragraph that starts beside the side cards: its text changes as the history moves. */
+  reflowed?: boolean;
   /** Width-independent continuation point for a reflowed user bubble. */
   userFlow?: { owner: object; sourceCursor: UserMessageFlowCursor };
   /**
@@ -266,10 +269,8 @@ interface ViewportHistoryRow {
   userText?: UserTextSpan;
 }
 
-type ViewportSourceState = Pick<
-  ViewportHistoryRow,
-  "lineIndex" | "startCol" | "sourceRemainder" | "userFlow"
->;
+/** Where a run of rows starts: a history row, or a point inside a reflowed user bubble. */
+type ViewportSourceState = Pick<ViewportHistoryRow, "lineIndex" | "userFlow">;
 
 interface FloatingHistoryViewportCacheEntry {
   revision: number;
@@ -289,50 +290,6 @@ interface FloatingHistoryViewportCacheEntry {
  * recomposing the same rows.
  */
 const floatingHistoryViewportCache = new WeakMap<string[], FloatingHistoryViewportCacheEntry>();
-
-function wrapRenderedLine(line: string, width: number): { lines: string[]; joins: string[] } {
-  if (line.includes("\x1b[")) {
-    return wrapAnsiLine(line, width);
-  }
-  const wrapped = wordWrap(line, width);
-  return { lines: wrapped.lines, joins: wrapped.join };
-}
-
-/** A rendered row's leading spaces, with any SGR sequences among them. */
-const LEADING_INDENT_RE = /^(?:\x1b\[[0-9;]*m| )*/;
-
-/**
- * Wrap a rendered history row to the rows beside the side cards.
- *
- * A row that opens with a run wider than `width` (a table border, a rule, a
- * long URL) has its only break point inside its leading indentation. Breaking
- * there leaves an empty first row and consumes nothing: composing one row at
- * a time then repeated that empty row until the row cleared the cards, a gap
- * in the history with the table kept below it. The indentation stays with the
- * run, and the run breaks like any other overlong word.
- */
-function wrapRenderedHistoryLine(line: string, width: number): { lines: string[]; joins: string[] } {
-  const wrapped = wrapRenderedLine(line, width);
-  if (wrapped.lines.length <= 1 || stripAnsi(wrapped.lines[0]).trim() !== "") return wrapped;
-
-  const lead = LEADING_INDENT_RE.exec(line)![0];
-  const sgr = lead.replaceAll(" ", "");
-  const indentWidth = lead.length - sgr.length;
-  if (indentWidth === 0 || indentWidth >= width) return wrapped;
-
-  const body = wrapRenderedLine(sgr + line.slice(lead.length), width - indentWidth);
-  if (body.lines.length <= 1 || !body.lines[0].startsWith(sgr)) return wrapped;
-  const rest = wrapRenderedHistoryLine(
-    body.lines.slice(1)
-      .map((chunk, index) => `${index === 0 ? "" : (body.joins[index + 1] ?? "")}${chunk}`)
-      .join(""),
-    width,
-  );
-  return {
-    lines: [lead + body.lines[0].slice(sgr.length), ...rest.lines],
-    joins: ["", body.joins[1] ?? "", ...rest.joins.slice(1)],
-  };
-}
 
 function isRightAlignedHistorySegment(segment: RenderLineSegment | undefined): boolean {
   return segment === "automation_label"
@@ -366,11 +323,6 @@ function followsNarrowNeighbour(lineAnchors: BuildMessageLinesResult["lineAnchor
   if (!anchor || !previous || anchor.owner !== previous.owner) return false;
   return anchor.segment === "reaction_chip"
     || (previous.segment === "reply_quote" && (anchor.segment === "user_content" || anchor.segment === "queued_content"));
-}
-
-function continuationIndent(line: string, anchor: BuildMessageLinesResult["lineAnchors"][number] | undefined): string {
-  if (shiftsWithNarrowHistory(anchor)) return "";
-  return stripAnsi(line).match(/^ +(?=\S)/)?.[0] ?? "";
 }
 
 function composeSemanticUserRows(
@@ -435,7 +387,6 @@ function composeSemanticUserRows(
       lineIndex: canonicalLineIndex,
       startCol: 0,
       displayPrefixWidth: 0,
-      sourceRemainder: renderedLine,
       userFlow: { owner: anchor.owner, sourceCursor: rendered.sourceStart },
       userText: { ...rendered.text, source: rendered.sourceStart },
     });
@@ -444,91 +395,136 @@ function composeSemanticUserRows(
   return { rows, requestedEnd };
 }
 
-function composeViewportFrom(
+/** Rows of a paragraph as drawn: where each one's text sits in the history. */
+function paragraphViewportRow(row: FlowRow, reflowed = false): ViewportHistoryRow {
+  const [span] = row.spans;
+  return {
+    line: row.line,
+    lineIndex: span.lineIndex,
+    startCol: span.col,
+    displayPrefixWidth: row.prefixLength,
+    ...(row.spans.length > 1 ? { spans: row.spans } : {}),
+    ...(reflowed ? { reflowed } : {}),
+  };
+}
+
+/** The history row as it is. */
+function canonicalRow(allLines: string[], lineIndex: number): ViewportHistoryRow {
+  return { line: allLines[lineIndex] ?? "", lineIndex, startCol: 0, displayPrefixWidth: 0 };
+}
+
+/**
+ * Lay out the history from `start` on. The first `panelRows` rows are beside
+ * the side cards, `narrowWidth` wide; the rest have the full width. A paragraph
+ * flows through both. Stops at `endLineIndex`, or once there are `maxRows`.
+ */
+function composeRows(
   allLines: string[],
   lineAnchors: BuildMessageLinesResult["lineAnchors"],
   start: ViewportSourceState,
   endLineIndex: number,
-  panelTopOffset: number,
-  panelHeight: number,
+  panelRows: number,
   narrowWidth: number,
   fullWidth: number,
+  maxRows = Infinity,
 ): ViewportHistoryRow[] {
   const rows: ViewportHistoryRow[] = [];
-  const panelEndOffset = panelTopOffset + panelHeight;
   // Whether the last row was laid out beside the panel.
   let lastNarrow = false;
 
-  for (let lineIndex = start.lineIndex; lineIndex < endLineIndex; lineIndex++) {
-    const inNarrowRun: boolean = lastNarrow && lineIndex > start.lineIndex && followsNarrowNeighbour(lineAnchors, lineIndex);
+  for (let lineIndex = start.lineIndex; lineIndex < endLineIndex && rows.length < maxRows;) {
+    const anchor = lineAnchors[lineIndex];
+    const inNarrowRun = lastNarrow && lineIndex > start.lineIndex && followsNarrowNeighbour(lineAnchors, lineIndex);
+    const firstRow = rows.length;
+    const isNarrow = (row: number): boolean => row < panelRows || (inNarrowRun && row === firstRow);
     const userRows = composeSemanticUserRows(
       lineAnchors,
       start,
       lineIndex,
       endLineIndex,
-      (rowOffset) => {
-        const screenOffset = rows.length + rowOffset;
-        return (inNarrowRun && rowOffset === 0) || (screenOffset >= panelTopOffset && screenOffset < panelEndOffset)
-          ? narrowWidth
-          : fullWidth;
-      },
+      (rowOffset) => isNarrow(firstRow + rowOffset) ? narrowWidth : fullWidth,
     );
     if (userRows) {
-      const lastOffset = rows.length + userRows.rows.length - 1;
-      lastNarrow = (inNarrowRun && userRows.rows.length === 1) || (lastOffset >= panelTopOffset && lastOffset < panelEndOffset);
-      rows.push(...userRows.rows);
-      lineIndex = userRows.requestedEnd - 1;
+      for (const row of userRows.rows) rows.push(row);
+      lastNarrow = isNarrow(rows.length - 1);
+      lineIndex = userRows.requestedEnd;
       continue;
     }
-    const divider = lineAnchors[lineIndex]?.divider;
-    if (divider !== undefined) {
-      const besidePanel = rows.length >= panelTopOffset && rows.length < panelEndOffset;
-      rows.push(dividerRow(divider, lineIndex, besidePanel ? narrowWidth : fullWidth, fullWidth));
-      lastNarrow = besidePanel;
+    lastNarrow = isNarrow(firstRow);
+    if (anchor?.divider !== undefined) {
+      rows.push(dividerRow(anchor.divider, lineIndex, lastNarrow ? narrowWidth : fullWidth, fullWidth));
+      lineIndex++;
+      continue;
+    }
+    // At the full width the history's own rows are the layout.
+    if (!lastNarrow && (anchor?.flow || historyRowFits(allLines[lineIndex] ?? "", fullWidth))) {
+      rows.push(canonicalRow(allLines, lineIndex));
+      lineIndex++;
       continue;
     }
 
-    let remainder = lineIndex === start.lineIndex ? start.sourceRemainder : allLines[lineIndex];
-    let startCol = lineIndex === start.lineIndex ? start.startCol : 0;
-    let isReflowContinuation = startCol > 0;
-    const indent = continuationIndent(allLines[lineIndex], lineAnchors[lineIndex]);
-    const firstRowOfLine = rows.length;
-
-    for (;;) {
-      const screenOffset = rows.length;
-      const overlapsPanel: boolean = (inNarrowRun && rows.length === firstRowOfLine) || (screenOffset >= panelTopOffset && screenOffset < panelEndOffset);
-      lastNarrow = overlapsPanel;
-      const width = overlapsPanel ? narrowWidth : fullWidth;
-      if (overlapsPanel
-        && startCol === 0
-        && shiftsWithNarrowHistory(lineAnchors[lineIndex])) {
-        const shifted = trimAnsiLeadingSpaces(remainder, Math.max(0, fullWidth - narrowWidth));
-        remainder = shifted.line;
-        startCol = shifted.removed;
-      }
-      const displayPrefix = isReflowContinuation ? indent : "";
-      const wrapped = wrapRenderedHistoryLine(displayPrefix + remainder, Math.max(1, width));
-      const line = wrapped.lines[0] ?? "";
-      rows.push({
-        line,
-        lineIndex,
-        startCol,
-        displayPrefixWidth: displayPrefix.length,
-        sourceRemainder: remainder,
-      });
-
+    const paragraph = paragraphAt(allLines, lineAnchors, lineIndex);
+    const proseWidth = anchor?.flow ? fullWidth - PROSE_RIGHT_MARGIN : fullWidth;
+    let shifted = 0;
+    if (lastNarrow && shiftsWithNarrowHistory(anchor)) {
+      const trimmed = trimAnsiLeadingSpaces(paragraph.line, Math.max(0, fullWidth - narrowWidth));
+      paragraph.line = trimmed.line;
+      paragraph.indent = 0;
+      paragraph.prefix = "";
+      shifted = trimmed.removed;
+    }
+    // A view that starts inside a paragraph shows the rows the whole of it
+    // wraps into: they stay the same as the history moves.
+    const shownFrom = paragraphOffset(paragraph, lineIndex);
+    for (let position: FlowPosition | null = PARAGRAPH_START; position && rows.length < maxRows;) {
+      lastNarrow = isNarrow(rows.length);
+      const { row, next } = takeParagraphRow(paragraph, position, Math.max(1, lastNarrow ? narrowWidth : proseWidth));
+      position = next;
+      if (next && next.plain <= shownFrom) continue;
+      const viewportRow = paragraphViewportRow(row, !lastNarrow && !!anchor?.flow);
+      viewportRow.startCol += shifted;
+      rows.push(viewportRow);
       // Image rows are pictures, not text: clip instead of wrapping.
-      if (wrapped.lines.length <= 1 || lineAnchors[lineIndex]?.images || lineAnchors[lineIndex]?.drawing) break;
-      startCol += Math.max(0, stripAnsi(line).length - displayPrefix.length)
-        + (wrapped.joins[1]?.length ?? 0);
-      remainder = wrapped.lines.slice(1)
-        .map((chunk, index) => `${index === 0 ? "" : (wrapped.joins[index + 1] ?? "")}${chunk}`)
-        .join("");
-      isReflowContinuation = true;
+      if (anchor?.images || anchor?.drawing) break;
     }
+    lineIndex = paragraph.end;
   }
 
   return rows;
+}
+
+/**
+ * The rows of a paragraph that starts beside the side cards and goes on below
+ * them, where history row `edge` is the first one below. It fills the rows
+ * beside the cards and then takes as many full-width rows as the history has
+ * from `edge` on, so what follows it stays where it is.
+ */
+function composeStraddlingParagraph(
+  paragraph: HistoryParagraph,
+  edge: number,
+  narrowWidth: number,
+  fullWidth: number,
+): { beside: ViewportHistoryRow[]; below: ViewportHistoryRow[] } {
+  const edgeOffset = paragraphOffset(paragraph, edge);
+  const beside: ViewportHistoryRow[] = [];
+  let position: FlowPosition | null = PARAGRAPH_START;
+  for (;;) {
+    const taken = takeParagraphRow(paragraph, position, narrowWidth);
+    // Text up to the edge fits beside the cards. The row that runs past it
+    // belongs there too if what remains would need one row too many.
+    if (!taken.next || taken.next.plain > edgeOffset) {
+      const below: ViewportHistoryRow[] = [];
+      for (let rest: FlowPosition | null = position; rest;) {
+        const { row, next } = takeParagraphRow(paragraph, rest, Math.max(1, fullWidth - PROSE_RIGHT_MARGIN));
+        below.push(paragraphViewportRow(row, true));
+        rest = next;
+      }
+      if (below.length <= paragraph.end - edge) return { beside, below };
+    }
+    beside.push(paragraphViewportRow(taken.row));
+    if (!taken.next) return { beside, below: [] };
+    position = taken.next;
+  }
 }
 
 /** The history cursor's row at the last frame: which way it was going when it reached a divider. */
@@ -558,135 +554,7 @@ export function offDayDivider(
 /** Keep day dividers centred on the full chat even beside the Tasks panel. */
 function dividerRow(label: string, lineIndex: number, width: number, fullWidth: number): ViewportHistoryRow {
   const line = dayDivider(label, width, fullWidth);
-  return { line, lineIndex, startCol: 0, displayPrefixWidth: 0, sourceRemainder: line };
-}
-
-function canonicalSourceState(allLines: string[], lineIndex: number): ViewportSourceState {
-  return {
-    lineIndex,
-    startCol: 0,
-    sourceRemainder: allLines[lineIndex] ?? "",
-  };
-}
-
-function rowSourceState(row: ViewportHistoryRow): ViewportSourceState {
-  return {
-    lineIndex: row.lineIndex,
-    startCol: row.startCol,
-    sourceRemainder: row.sourceRemainder,
-    userFlow: row.userFlow,
-  };
-}
-
-function wrappedRemainders(lines: string[], joins: string[]): string[] {
-  const remainders = new Array<string>(lines.length);
-  let remainder = "";
-  for (let index = lines.length - 1; index >= 0; index--) {
-    remainder = `${lines[index] ?? ""}${index + 1 < lines.length ? (joins[index + 1] ?? "") : ""}${remainder}`;
-    remainders[index] = remainder;
-  }
-  return remainders;
-}
-
-/** Render one bounded source range once at one width. */
-function composeFixedWidthRows(
-  allLines: string[],
-  lineAnchors: BuildMessageLinesResult["lineAnchors"],
-  start: ViewportSourceState,
-  endLineIndex: number,
-  width: number,
-  canonicalWidth: number,
-): ViewportHistoryRow[] {
-  const rows: ViewportHistoryRow[] = [];
-  const safeWidth = Math.max(1, width);
-
-  for (let lineIndex = start.lineIndex; lineIndex < endLineIndex; lineIndex++) {
-    const anchor = lineAnchors[lineIndex];
-    const userRows = composeSemanticUserRows(
-      lineAnchors,
-      start,
-      lineIndex,
-      endLineIndex,
-      () => safeWidth,
-    );
-    if (userRows) {
-      rows.push(...userRows.rows);
-      lineIndex = userRows.requestedEnd - 1;
-      continue;
-    }
-    if (anchor?.divider !== undefined) {
-      rows.push(dividerRow(anchor.divider, lineIndex, safeWidth, canonicalWidth));
-      continue;
-    }
-
-    const canonicalLine = allLines[lineIndex] ?? "";
-    const indent = continuationIndent(canonicalLine, anchor);
-    let sourceLine = lineIndex === start.lineIndex ? start.sourceRemainder : canonicalLine;
-    let sourceCol = lineIndex === start.lineIndex ? start.startCol : 0;
-    const startsAsContinuation = sourceCol > 0;
-    if (!startsAsContinuation
-      && shiftsWithNarrowHistory(anchor)) {
-      const shifted = trimAnsiLeadingSpaces(sourceLine, Math.max(0, canonicalWidth - safeWidth));
-      sourceLine = shifted.line;
-      sourceCol = shifted.removed;
-    }
-
-    const firstPrefix = startsAsContinuation ? indent : "";
-    const firstWrap = wrapRenderedHistoryLine(
-      sourceLine,
-      Math.max(1, safeWidth - firstPrefix.length),
-    );
-    const firstLine = firstWrap.lines[0] ?? "";
-    rows.push({
-      line: firstPrefix + firstLine,
-      lineIndex,
-      startCol: sourceCol,
-      displayPrefixWidth: firstPrefix.length,
-      sourceRemainder: sourceLine,
-    });
-    if (firstWrap.lines.length <= 1 || anchor?.images || anchor?.drawing) continue;
-
-    sourceCol += stripAnsi(firstLine).length + (firstWrap.joins[1]?.length ?? 0);
-    const remainder = firstWrap.lines.slice(1)
-      .map((chunk, index) => `${index === 0 ? "" : (firstWrap.joins[index + 1] ?? "")}${chunk}`)
-      .join("");
-    // A continuation-start already reserved indentation in the first wrap, so
-    // every returned chunk has the correct width and can be emitted directly.
-    if (startsAsContinuation || indent.length === 0) {
-      const remainders = wrappedRemainders(firstWrap.lines, firstWrap.joins);
-      for (let index = 1; index < firstWrap.lines.length; index++) {
-        const chunk = firstWrap.lines[index] ?? "";
-        rows.push({
-          line: firstPrefix + chunk,
-          lineIndex,
-          startCol: sourceCol,
-          displayPrefixWidth: firstPrefix.length,
-          sourceRemainder: remainders[index] ?? chunk,
-        });
-        sourceCol += stripAnsi(chunk).length + (firstWrap.joins[index + 1]?.length ?? 0);
-      }
-      continue;
-    }
-
-    const continuationWrap = wrapRenderedHistoryLine(
-      remainder,
-      Math.max(1, safeWidth - indent.length),
-    );
-    const continuationRemainders = wrappedRemainders(continuationWrap.lines, continuationWrap.joins);
-    for (let index = 0; index < continuationWrap.lines.length; index++) {
-      const chunk = continuationWrap.lines[index] ?? "";
-      rows.push({
-        line: indent + chunk,
-        lineIndex,
-        startCol: sourceCol,
-        displayPrefixWidth: indent.length,
-        sourceRemainder: continuationRemainders[index] ?? chunk,
-      });
-      sourceCol += stripAnsi(chunk).length + (continuationWrap.joins[index + 1]?.length ?? 0);
-    }
-  }
-
-  return rows;
+  return { line, lineIndex, startCol: 0, displayPrefixWidth: 0 };
 }
 
 /**
@@ -706,6 +574,11 @@ function historyRowWidth(line: string): number {
   return width;
 }
 
+/** Whether a history row fits. No glyph is wider than two columns per UTF-16 unit, so short rows skip measuring. */
+function historyRowFits(line: string, width: number): boolean {
+  return line.length * 2 <= width || historyRowWidth(line) <= width;
+}
+
 /**
  * History rows as built, which should fit the width they were built for. Any
  * that do not (image rows, or a renderer bug) are clipped to it: a row drawn
@@ -720,31 +593,14 @@ function canonicalViewportRows(
 ): ViewportHistoryRow[] {
   const rows: ViewportHistoryRow[] = [];
   for (let lineIndex = startLineIndex; lineIndex < endLineIndex; lineIndex++) {
-    let line = allLines[lineIndex];
-    if (line === undefined) continue;
-    // No glyph is wider than two columns per UTF-16 unit, so short rows skip measuring.
-    if (line.length * 2 > width && historyRowWidth(line) > width) {
-      line = wrapRenderedHistoryLine(line, Math.max(1, width)).lines[0] ?? "";
-    }
-    rows.push({
-      line,
-      lineIndex,
-      startCol: 0,
-      displayPrefixWidth: 0,
-      sourceRemainder: line,
-    });
+    if (allLines[lineIndex] === undefined) continue;
+    const row = canonicalRow(allLines, lineIndex);
+    if (!historyRowFits(row.line, width)) row.line = wrapAnsiLine(row.line, Math.max(1, width)).lines[0]!;
+    rows.push(row);
   }
   return rows;
 }
 
-/**
- * Compose the task-panel float as two deterministic history regions.
- *
- * The newest rows below the card are fixed first at full width. The immediately
- * preceding source rows are then rendered once at the narrow width and clipped
- * from the top to the card's height. Unlike the old fixed-point loop, wrapping
- * beside the card can never move the full-width tail or trigger another pass.
- */
 /**
  * The first screen row of the live turn (its Working row, newest step and
  * streamed text, and anything below it), or null without one on screen. Those
@@ -830,7 +686,6 @@ function alignShiftedImageRows(
           ...row,
           line: line.line,
           startCol: row.startCol + line.removed,
-          sourceRemainder: trimAnsiLeadingSpaces(row.sourceRemainder, line.removed).line,
         };
       }
     }
@@ -857,8 +712,8 @@ function bottomAlignedViewportRows(
   if (panelHeight > 0 && narrowWidth !== fullWidth) {
     // Rows that leave the panel's side widen and may wrap into fewer rows: settle once more.
     for (let attempt = 0; attempt < 2 && shift > 0; attempt++) {
-      rows = alignShiftedImageRows(composeViewportFrom(
-        allLines, lineAnchors, canonicalSourceState(allLines, 0), allLines.length, -shift, panelHeight, narrowWidth, fullWidth,
+      rows = alignShiftedImageRows(composeRows(
+        allLines, lineAnchors, { lineIndex: 0 }, allLines.length, panelHeight - shift, narrowWidth, fullWidth,
       ), lineAnchors);
       const next = Math.max(0, messageAreaHeight - rows.length);
       if (next === shift) break;
@@ -939,127 +794,27 @@ function composeFloatingHistoryViewport(
   const endLineIndex = Math.min(allLines.length, viewStart + messageAreaHeight);
   if (viewStart >= endLineIndex) return [];
 
-  if (panelHeight <= 0 || narrowWidth === fullWidth) {
-    const rows = canonicalViewportRows(allLines, viewStart, endLineIndex, fullWidth);
-    floatingHistoryViewportCache.set(allLines, {
-      revision,
-      lineAnchors,
-      viewStart,
-      messageAreaHeight,
-      panelHeight,
-      narrowWidth,
-      fullWidth,
-      preserveTop,
-      rows,
-    });
-    return rows;
-  }
-
-  // Final-response autoscroll is a semantic top anchor. The canonical history
-  // was wrapped at full chat width, so task-panel reflow can otherwise clip the
-  // first one or two visual chunks while preserving the viewport's bottom tail.
-  // Compose forward from the exact source start for this one placement mode.
-  if (preserveTop) {
-    const rows = alignShiftedImageRows(composeViewportFrom(
-      allLines,
-      lineAnchors,
-      canonicalSourceState(allLines, viewStart),
-      endLineIndex,
-      0,
-      panelHeight,
-      narrowWidth,
-      fullWidth,
-    ).slice(0, messageAreaHeight), lineAnchors);
-    floatingHistoryViewportCache.set(allLines, {
-      revision,
-      lineAnchors,
-      viewStart,
-      messageAreaHeight,
-      panelHeight,
-      narrowWidth,
-      fullWidth,
-      preserveTop,
-      rows,
-    });
-    return rows;
-  }
-
-  // At the canonical top there is no preceding viewport that can reveal rows
-  // displaced by narrow wrapping, so keep the beginning anchored and clip any
-  // reflow overflow at the bottom. Genuinely short histories also stay
-  // top-aligned; a full canonical viewport can use the bottom-anchored path.
-  const atCanonicalTop = viewStart === 0;
-  if (atCanonicalTop || endLineIndex - viewStart < messageAreaHeight) {
-    const directRows = composeViewportFrom(
-      allLines,
-      lineAnchors,
-      canonicalSourceState(allLines, viewStart),
-      endLineIndex,
-      0,
-      panelHeight,
-      narrowWidth,
-      fullWidth,
-    );
-    if (atCanonicalTop || directRows.length <= messageAreaHeight) {
-      const rows = alignShiftedImageRows(directRows.slice(0, messageAreaHeight), lineAnchors);
-      floatingHistoryViewportCache.set(allLines, {
-        revision,
-        lineAnchors,
-        viewStart,
-        messageAreaHeight,
-        panelHeight,
-        narrowWidth,
-        fullWidth,
-        preserveTop,
-        rows,
-      });
-      return rows;
+  const layout = (): ViewportHistoryRow[] => {
+    if (panelHeight <= 0 || narrowWidth === fullWidth) return canonicalViewportRows(allLines, viewStart, endLineIndex, fullWidth);
+    // Final-response autoscroll is a semantic top anchor. The canonical history
+    // was wrapped at full chat width, so task-panel reflow can otherwise clip the
+    // first one or two visual chunks while preserving the viewport's bottom tail.
+    // Compose forward from the exact source start for this one placement mode.
+    //
+    // At the canonical top there is no preceding viewport that can reveal rows
+    // displaced by narrow wrapping, so keep the beginning anchored and clip any
+    // reflow overflow at the bottom. Genuinely short histories also stay
+    // top-aligned; a full canonical viewport can use the bottom-anchored path.
+    const topAligned = preserveTop || viewStart === 0;
+    if (topAligned || endLineIndex - viewStart < messageAreaHeight) {
+      const rows = composeRows(
+        allLines, lineAnchors, { lineIndex: viewStart }, endLineIndex, panelHeight, narrowWidth, fullWidth, messageAreaHeight + 1,
+      );
+      if (topAligned || rows.length <= messageAreaHeight) return alignShiftedImageRows(rows.slice(0, messageAreaHeight), lineAnchors);
     }
-  }
-
-  const narrowRowCount = Math.min(panelHeight, messageAreaHeight);
-  const fullRowCount = Math.max(0, messageAreaHeight - narrowRowCount);
-
-  // Preserve the newest canonical full-width rows. Narrow wrapping above this
-  // boundary is presentation-only and cannot displace the tail near the prompt.
-  const panelEdgeIndex = Math.max(viewStart, endLineIndex - fullRowCount);
-  const narrowSourceStartIndex = Math.max(viewStart, panelEdgeIndex - narrowRowCount);
-  // A row the panel's bottom edge would part from its bubble row stays narrow with it.
-  const fullStartIndex = panelEdgeIndex > viewStart && panelEdgeIndex < endLineIndex && followsNarrowNeighbour(lineAnchors, panelEdgeIndex)
-    ? panelEdgeIndex + 1
-    : panelEdgeIndex;
-  const narrowRowsShown = narrowRowCount + (fullStartIndex - panelEdgeIndex);
-
-  const narrowProbe = narrowSourceStartIndex < fullStartIndex
-    ? composeFixedWidthRows(
-        allLines,
-        lineAnchors,
-        canonicalSourceState(allLines, narrowSourceStartIndex),
-        fullStartIndex,
-        narrowWidth,
-        fullWidth,
-      )
-    : [];
-  const narrowStart = narrowProbe[narrowProbe.length - narrowRowsShown];
-  const narrowRows = narrowStart
-    ? composeFixedWidthRows(
-        allLines,
-        lineAnchors,
-        rowSourceState(narrowStart),
-        fullStartIndex,
-        narrowWidth,
-        fullWidth,
-      ).slice(0, narrowRowsShown)
-    : narrowProbe;
-  const fullRows = composeFixedWidthRows(
-    allLines,
-    lineAnchors,
-    canonicalSourceState(allLines, fullStartIndex),
-    endLineIndex,
-    fullWidth,
-    fullWidth,
-  );
-  const visibleRows = alignShiftedImageRows([...narrowRows, ...fullRows].slice(-messageAreaHeight), lineAnchors);
+    return bottomAnchoredRows(allLines, lineAnchors, viewStart, endLineIndex, messageAreaHeight, panelHeight, narrowWidth, fullWidth);
+  };
+  const rows = layout();
   floatingHistoryViewportCache.set(allLines, {
     revision,
     lineAnchors,
@@ -1069,9 +824,60 @@ function composeFloatingHistoryViewport(
     narrowWidth,
     fullWidth,
     preserveTop,
-    rows: visibleRows,
+    rows,
   });
-  return visibleRows;
+  return rows;
+}
+
+/**
+ * Compose the task-panel float as two deterministic history regions.
+ *
+ * The newest rows below the card are fixed first at full width. The source rows
+ * before them are then laid out once at the narrow width and clipped from the
+ * top to the card's height. Wrapping beside the card never moves the full-width
+ * tail: a paragraph that runs from one region into the other keeps its last row
+ * where the history has it.
+ */
+function bottomAnchoredRows(
+  allLines: string[],
+  lineAnchors: BuildMessageLinesResult["lineAnchors"],
+  viewStart: number,
+  endLineIndex: number,
+  messageAreaHeight: number,
+  panelHeight: number,
+  narrowWidth: number,
+  fullWidth: number,
+): ViewportHistoryRow[] {
+  const panelEdge = Math.max(viewStart, endLineIndex - Math.max(0, messageAreaHeight - panelHeight));
+  // A row the panel's bottom edge would part from its bubble row stays narrow with it.
+  const fullStart = panelEdge > viewStart && panelEdge < endLineIndex && followsNarrowNeighbour(lineAnchors, panelEdge)
+    ? panelEdge + 1
+    : panelEdge;
+
+  let besideEnd = fullStart;
+  let tailStart = fullStart;
+  let beside: ViewportHistoryRow[] = [];
+  let below: ViewportHistoryRow[] = [];
+  if (continuesParagraph(lineAnchors[fullStart])) {
+    const paragraph = paragraphAt(allLines, lineAnchors, fullStart);
+    ({ beside, below } = composeStraddlingParagraph(paragraph, fullStart, narrowWidth, fullWidth));
+    besideEnd = paragraph.first;
+    tailStart = paragraph.end;
+    if (tailStart > endLineIndex) below = below.slice(0, endLineIndex - tailStart);
+  }
+  below.push(...composeRows(allLines, lineAnchors, { lineIndex: tailStart }, endLineIndex, 0, narrowWidth, fullWidth));
+
+  // The rows above, from far enough back to fill what is left of the pane.
+  const needed = messageAreaHeight - below.length - beside.length;
+  let above: ViewportHistoryRow[] = [];
+  for (let start = besideEnd; above.length < needed && start > 0;) {
+    start = Math.max(0, start - (needed - above.length));
+    above = composeRows(allLines, lineAnchors, { lineIndex: start }, besideEnd, Infinity, narrowWidth, fullWidth);
+  }
+  // A bubble cut off at the top is as wide as the rows left of it.
+  const top = above[above.length - needed];
+  if (top?.userFlow) above = composeRows(allLines, lineAnchors, top, besideEnd, Infinity, narrowWidth, fullWidth).slice(0, needed);
+  return alignShiftedImageRows([...above, ...beside, ...below].slice(-messageAreaHeight), lineAnchors);
 }
 
 /**
@@ -1135,6 +941,7 @@ function renderMessageArea(
         displayPrefixWidth,
         endCol: sourceEnd,
         ...(viewportRow.userText ? { userText: viewportRow.userText } : {}),
+        ...(viewportRow.spans ? { reflow: { plain, spans: viewportRow.spans } } : {}),
       });
       if (!historyFocused && !searchQuery) {
         appendRowWrite(ctx, row, chatCol, bgLine(line));
@@ -1185,6 +992,21 @@ function renderMessageArea(
           if (index >= 0) cursorCol = text.col + index;
           else if (text.length === 0 && lineIdx === vCursor.row) cursorCol = plain.length;
         }
+      } else if (viewportRow.spans) {
+        let first = -1;
+        let last = -1;
+        for (const span of viewportRow.spans) {
+          const range = selectedCols(span.lineIndex);
+          const start = range ? Math.max(range.start, span.col) : 0;
+          const end = range ? Math.min(range.end, span.col + span.length - 1) : -1;
+          if (start > end) continue;
+          if (first < 0) first = span.at + start - span.col;
+          last = span.at + end - span.col;
+        }
+        if (first >= 0) rendered = renderLineWithSelection(rendered, first, last);
+        const shown = historyFocused && viewportRow.spans.find(span => span.lineIndex === vCursor.row
+          && vCursor.col >= span.col && vCursor.col < span.col + span.length);
+        if (shown) cursorCol = shown.at + vCursor.col - shown.col;
       } else if (inVisual && lineIdx >= vStartRow && lineIdx <= vEndRow) {
         // This line is part of the visual selection — text-bound highlight
         const { start: startCol, end: endCol } = selectedCols(lineIdx)!;
@@ -1203,6 +1025,7 @@ function renderMessageArea(
       const cursorAtBlankLineEnd = historyFocused && lineIdx === vCursor.row
         && vCursor.col === sourceEnd && stripAnsi(allLines[lineIdx]).trim().length === 0;
       if (!viewportRow.userText
+        && !viewportRow.spans
         && historyFocused
         && lineIdx === vCursor.row
         && vCursor.col >= startCol
@@ -1766,12 +1589,11 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
       if (taskPanelFlowHeight <= 0 || historyWidth === chatW || totalLines - responseStart > messageAreaHeight) {
         return totalLines - responseStart;
       }
-      return composeViewportFrom(
+      return composeRows(
         allLines,
         lineAnchors,
-        canonicalSourceState(allLines, responseStart),
+        { lineIndex: responseStart },
         totalLines,
-        0,
         taskPanelFlowHeight,
         historyWidth,
         chatW,
@@ -2204,8 +2026,12 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
     scrollRegion,
     viewStart,
     topGlide,
-    // The rows beside the Tasks panel re-wrap as the history moves under it.
-    reflowRows: panelFlowHeight > 0 ? { start: messageAreaStart, end: messageAreaStart + panelFlowHeight - 1 } : null,
+    // The rows beside the Tasks panel re-wrap as the history moves under it,
+    // and so do those of a paragraph that goes on below it.
+    reflowRows: panelFlowHeight > 0
+      ? { start: messageAreaStart, end: messageAreaStart + Math.max(panelFlowHeight, viewportRows.findLastIndex(row => row?.reflowed) + 1) - 1 }
+      : null,
+    reflowsBelowPanel: viewportRows.some(row => row?.reflowed),
     liveFrom: liveTurnScreenRow(state, messageBounds, lineAnchors, viewportRows, messageAreaStart),
     graphics,
   });

@@ -81,8 +81,9 @@ row the region scroll moved above the live turn arrived intact (the two rows
 above the newly exposed ones aside, for the previous message's footer). The
 live turn's own rows (its Working row, newest step and streamed text) may
 change as they move. Beside the Tasks panel the rows re-wrap narrower as they
-move, so they are left out of finding the move (`RenderFrame.reflowRows`) and
-drawn in full, as in a key scroll; before, every change of the live block's
+move, and so do the rows below it of a paragraph that starts beside it
+(`tui/src/historyflow.ts`), so they are left out of finding the move
+(`RenderFrame.reflowRows`) and drawn in full, as in a key scroll; before, every change of the live block's
 height with the panel open was a full repaint without a glide. Such a frame
 is laid out where the content ends up, and the row next to the glide is due
 at once: the TUI lays it out in the same tick and writes both frames

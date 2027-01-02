@@ -25,10 +25,30 @@ export interface WrapResult {
    * not include those display-only markers.
    */
   copy?: Array<WrapCopyLine | null>;
+  /** How each row of prose joins its paragraph, so it can be wrapped again at another width. */
+  flow?: Array<RowFlow | undefined>;
   /** Rows covered by a terminal image (display math), and which of its rows each is. */
   images?: Array<WrapImageRow | undefined>;
   /** Some content rendered as text only because its image is not ready yet. */
   mathPending?: boolean;
+}
+
+/** A row of a paragraph (a list item, a quote…): absent on rows that keep their own shape, like code and tables. */
+export interface RowFlow {
+  /** What is drawn before the paragraph's wrapped rows (every row but its first); the first row's own lead is as wide. */
+  readonly prefix: string;
+  /** What the wrap took out before this row; null on the paragraph's first row. */
+  readonly join: string | null;
+}
+
+const rowFlows = new Map<string, RowFlow>();
+
+/** The same few prefixes repeat over a whole history: one object for each. */
+export function rowFlow(prefix: string, join: string | null): RowFlow {
+  const key = `${join ?? "\n"}|${prefix}`;
+  let flow = rowFlows.get(key);
+  if (!flow) rowFlows.set(key, flow = { prefix, join });
+  return flow;
 }
 
 /** An image drawn over blank rows of a wrap result; presentation data only. */

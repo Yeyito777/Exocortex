@@ -85,7 +85,8 @@ interface AnsiRowTake {
 }
 
 const SGR_RE = /\x1b\[[0-9;]*m/y;
-const WHITESPACE_RE = /^\s+$/u;
+/** No-break spaces (inside rendered math) keep their words together. */
+const WHITESPACE_RE = /^[^\S\u00A0]+$/u;
 
 /**
  * Take one row starting at `start`. Works on offsets into the original line:
@@ -145,22 +146,80 @@ export function wrapAnsiLine(line: string, width: number): { lines: string[]; jo
   }
   const lines: string[] = [];
   const joins: string[] = [];
-  let start = 0;
-  // A row reopens the SGR state active where the previous row broke; parsing
-  // that prefix again would yield the same state, so it seeds the scan.
-  let carriedSgr = "";
-  let pendingJoin = "";
-
-  for (;;) {
-    const taken = takeAnsiRow(line, start, Math.max(1, width), carriedSgr);
-    const text = carriedSgr + line.slice(start, taken.lineEnd);
-    lines.push(taken.restStart !== -1 && taken.activeSgr ? text + ANSI_RESET : text);
-    joins.push(pendingJoin);
-    if (taken.restStart === -1) break;
-    carriedSgr = compactSgr(taken.activeSgr);
-    start = taken.restStart;
-    pendingJoin = taken.join;
+  let row: AnsiRow = { text: "", next: 0, sgr: "", join: "" };
+  while (row.next >= 0) {
+    joins.push(row.join);
+    row = ansiRowAt(line, row.next, Math.max(1, width), row.sgr);
+    lines.push(row.text);
   }
-
   return { lines, joins };
+}
+
+/** One wrapped row of a longer line. */
+export interface AnsiRow {
+  /** Complete by itself: it opens with the styling in force and closes it. */
+  text: string;
+  /** Where the next row starts in the line, or -1 after the last one. */
+  next: number;
+  /** The styling the next row opens with. */
+  sgr: string;
+  /** The space the break took out. */
+  join: string;
+}
+
+/**
+ * The row of `line` that starts at `start`, with `sgr` in force there. A row
+ * opens with the state active where the previous one broke; parsing that
+ * prefix again would yield the same state, so it seeds the scan.
+ */
+export function ansiRowAt(line: string, start: number, width: number, sgr: string): AnsiRow {
+  const taken = takeAnsiRow(line, start, width, sgr);
+  const text = sgr + line.slice(start, taken.lineEnd);
+  return {
+    text: taken.restStart !== -1 && taken.activeSgr ? text + ANSI_RESET : text,
+    next: taken.restStart,
+    sgr: compactSgr(taken.activeSgr),
+    join: taken.join,
+  };
+}
+
+/** The styling sequences `line` has at `start`, before any text. */
+export function leadingSgr(line: string, start = 0): string {
+  let end = start;
+  for (;;) {
+    SGR_RE.lastIndex = end;
+    const match = SGR_RE.exec(line);
+    if (!match) return line.slice(start, end);
+    end += match[0].length;
+  }
+}
+
+/** The styling sequences `line` ends with, after all its text. */
+export function trailingSgr(line: string): string {
+  return /(?:\x1b\[[0-9;]*m)+$/.exec(line)?.[0] ?? "";
+}
+
+/** What the styling in `text` adds up to: two pieces of text drawn alike give the same string. */
+export function sgrAttributes(text: string): string {
+  const on = new Map<string, string>();
+  for (const [, body] of text.matchAll(/\x1b\[([0-9;]*)m/g)) {
+    const params = body!.split(";");
+    for (let i = 0; i < params.length; i++) {
+      const n = Number(params[i]);
+      if (n === 38 || n === 48 || n === 58) {
+        const length = params[i + 1] === "5" ? 3 : params[i + 1] === "2" ? 5 : 1;
+        on.set(n === 38 ? "fg" : n === 48 ? "bg" : "underline color", params.slice(i, i + length).join(";"));
+        i += length - 1;
+      } else if (n === 0) on.clear();
+      else if (n === 39) on.delete("fg");
+      else if (n === 49) on.delete("bg");
+      else if (n === 59) on.delete("underline color");
+      else if (n === 22) { on.delete("1"); on.delete("2"); }
+      else if (n >= 23 && n <= 29) on.delete(String(n - 20));
+      else if ((n >= 30 && n <= 37) || (n >= 90 && n <= 97)) on.set("fg", String(n));
+      else if ((n >= 40 && n <= 47) || (n >= 100 && n <= 107)) on.set("bg", String(n));
+      else on.set(params[i]!, "");
+    }
+  }
+  return [...on].sort(([a], [b]) => a < b ? -1 : 1).map(([key, value]) => `${key}=${value}`).join(" ");
 }

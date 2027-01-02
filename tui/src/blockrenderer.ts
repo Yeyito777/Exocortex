@@ -16,7 +16,7 @@ import { theme } from "./theme";
 import { wrapAnsiLine } from "./ansiwrap";
 import { sanitizeUntrustedText, sanitizeUntrustedTextKeepingSgr } from "./terminaltext";
 import { fitWrappedRow, termWidth, truncateToWidth } from "./textwidth";
-import { wordWrap, type WrapCopyLine, type WrapImage, type WrapResult } from "./textwrap";
+import { rowFlow, wordWrap, type WrapCopyLine, type WrapImage, type WrapResult } from "./textwrap";
 import { createDisplayMathImageRenderer, mathImageCacheKey, mathImageGeneration, type DisplayMathImageRenderer } from "./mathimages";
 import { renderToolCallLogicalLines, type ToolCallLogicalLine } from "./toolcalllogical";
 import { resolveToolDisplay } from "./toolstyles";
@@ -584,6 +584,7 @@ function renderBlock(
   const join: string[] = [];
   const copy: WrapResult["copy"] = [];
   const links: NonNullable<WrapResult["links"]> = [];
+  const flow: NonNullable<WrapResult["flow"]> = [];
   const images: NonNullable<WrapResult["images"]> = [];
 
   switch (block.type) {
@@ -595,6 +596,7 @@ function renderBlock(
       const w = wordWrap(text, contentWidth);
       for (let i = 0; i < w.lines.length; i++) {
         lines.push(`  ${theme.dim}${theme.italic}${w.lines[i]}${theme.reset}`);
+        flow.push(rowFlow("  ", w.cont[i] ? w.join[i] : null));
         cont.push(w.cont[i]);
         join.push(w.join[i]);
         copy.push(null);
@@ -610,6 +612,7 @@ function renderBlock(
         const w = wordWrap(text, contentWidth);
         for (let i = 0; i < w.lines.length; i++) {
           lines.push(`  ${theme.dim}${w.lines[i]}${theme.reset}`);
+          flow.push(rowFlow("  ", w.cont[i] ? w.join[i] : null));
           cont.push(w.cont[i]);
           join.push(w.join[i]);
           copy.push(null);
@@ -641,6 +644,7 @@ function renderBlock(
             join.push(prior.join[row]);
             copy.push(prior.copy?.[row] ?? null);
             links.push(prior.links?.[row] ?? []);
+            flow.push(prior.flow?.[row]);
           }
         }
         const indented = new Map<WrapImage, WrapImage>();
@@ -652,6 +656,8 @@ function renderBlock(
             images[lines.length] = { image, row: imageRow.row };
           }
           links[lines.length] = (md.links?.[i] ?? []).map(span => ({ ...span, start: span.start + 2, end: span.end + 2 }));
+          const rowInParagraph = md.flow[i];
+          flow[lines.length] = rowInParagraph && rowFlow(`  ${rowInParagraph.prefix}`, rowInParagraph.join);
           lines.push(`  ${md.lines[i]}`);
           cont.push(md.cont[i]);
           join.push(md.join[i]);
@@ -776,7 +782,7 @@ function renderBlock(
   }
 
   return {
-    lines, cont, join, copy, links,
+    lines, cont, join, copy, links, flow,
     ...(images.length > 0 ? { images } : {}),
     ...(math?.pending ? { mathPending: true } : {}),
   };

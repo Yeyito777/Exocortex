@@ -160,7 +160,7 @@ export function compactionFinishedDivider(availableWidth: number): string {
   return prefix + "─".repeat(dividerWidth - prefix.length);
 }
 import { termWidth, truncateToWidth, visibleLength } from "./textwidth";
-import type { WrapCopyLine, WrapImage, WrapResult } from "./textwrap";
+import type { RowFlow, WrapCopyLine, WrapImage, WrapResult } from "./textwrap";
 import { mathImageLayout, type HistoryImageLayout } from "./historyimages";
 import { mathImageGeneration } from "./mathimages";
 import type { LinkSpan } from "./links";
@@ -400,6 +400,8 @@ export interface RenderLineAnchor {
   index: number;
   /** Wrapped visual row within that logical line (0 for the first row). */
   subIndex: number;
+  /** How a row of prose joins its paragraph, which beside the side cards is wrapped again (historyflow.ts). */
+  flow?: RowFlow;
   /** A queued row drawn dimmed (still waiting): a re-wrapped copy keeps the dim. */
   muted?: true;
   /** Width-independent source range for semantic user/queued text rows. */
@@ -739,6 +741,8 @@ const HIS_SIDE_SEGMENTS: ReadonlySet<RenderLineSegment> = new Set<RenderLineSegm
   "user_content", "queued_content", "user_image", "reply_quote", "reaction_chip", "automation_label", "queued_label",
 ]);
 const ASSISTANT_IMAGE_INDENT = 2;
+/** Columns an assistant block leaves free at the right edge of the history. */
+export const PROSE_RIGHT_MARGIN = 2;
 
 export interface BuildMessageLinesResult {
   referencedTitles?: ChatTitles;
@@ -1028,7 +1032,7 @@ export function buildMessageLines(
   availableWidth: number,
   options: BuildMessageLinesOptions = {},
 ): BuildMessageLinesResult {
-  const contentWidth = availableWidth - 4;
+  const contentWidth = availableWidth - 2 - PROSE_RIGHT_MARGIN;
   const metadataOptions = { width: availableWidth, diagnostics: state.showDiagnostics, clock: state.clock, showDuration: options.showDuration };
   /** The chat view's metadata row (renderChatMetadata): no throughput or token counts. */
   const chatMetadataOptions = { width: availableWidth, clock: state.clock };
@@ -1178,6 +1182,7 @@ export function buildMessageLines(
         subIndex++;
       }
       pushAnchoredLine(br.lines[i], br.cont[i], br.join[i], owner, segment, logicalIndex, subIndex, br.copy?.[i] ?? null);
+      if (br.flow?.[i]) lineAnchors[lineAnchors.length - 1].flow = br.flow[i];
       if (br.links?.[i]?.length) lineAnchors[lineAnchors.length - 1].links = br.links[i];
       const imageRow = br.images?.[i];
       if (imageRow) {

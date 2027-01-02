@@ -70,6 +70,8 @@ export interface RenderFrame {
    * moved intact, looks only at the other rows; they are drawn in full.
    */
   reflowRows?: ScrollRegion | null;
+  /** A paragraph beside the panel goes on below it: `reflowRows` reaches down to its last row. */
+  reflowsBelowPanel?: boolean;
   /**
    * First screen row (1-based) of the live turn: its Working row, newest step
    * and streamed text change as they move (a new step replaces the last one),
@@ -272,6 +274,8 @@ function detectRegionScroll(
     && viewportShift > 0 && viewportShift <= maxShift) return viewportShift;
   let bestShift = 0;
   let bestMatches = 0;
+  /** Rows that could show whether the content moved as far as the viewport did. */
+  let comparable = 0;
 
   for (let shift = Math.abs(viewportShift); shift <= maxShift; shift++) {
     let matches = 0;
@@ -283,6 +287,7 @@ function detectRegionScroll(
       if (same(prevIndex, nextIndex)) matches++;
     }
 
+    comparable = Math.max(comparable, comparableRows);
     const threshold = Math.max(3, Math.floor(comparableRows * 0.6));
     if (matches >= threshold && matches > bestMatches) {
       bestShift = shift;
@@ -290,6 +295,10 @@ function detectRegionScroll(
     }
   }
 
+  // A paragraph that runs down to the end of the pane from beside the panel
+  // leaves nothing to compare, but its rows below the panel move with the viewport.
+  if (!bestShift && comparable < 3 && Math.abs(viewportShift) <= maxShift
+    && (prevFrame.reflowsBelowPanel || nextFrame.reflowsBelowPanel)) return viewportShift;
   return bestShift * direction;
 }
 

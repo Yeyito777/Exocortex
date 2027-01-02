@@ -4,7 +4,7 @@ import { formatMarkdownChunks, independentText, stripMarkdown, termWidth, wrapLo
 import { FENCE_OPEN_RE, isFenceClose, renderCodeBlockWrapped, stripFenceIndent, type StreamingFence } from "./codeblocks";
 import { isTableLine, renderTableBlock, type StreamingTable } from "./tables";
 import { DISPLAY_PLACEHOLDER, extractDisplayMath, mathFenceTex, renderDisplayMath, renderInlineMathLines, type ExtractedDisplayMath, type InlineMathCache } from "./math";
-import type { WrapCopyLine, WrapImage, WrapImageRow } from "../textwrap";
+import { rowFlow, type RowFlow, type WrapCopyLine, type WrapImage, type WrapImageRow } from "../textwrap";
 import type { LinkSpan } from "../links";
 import { wrapLinkedParagraphs, type LinkedLine } from "./linkwrap";
 
@@ -39,6 +39,8 @@ export interface MarkdownWrapResult {
   join: string[];
   /** Optional per-row plain source projection for vim yanks/copies. */
   copy?: Array<WrapCopyLine | null>;
+  /** How each paragraph row joins its paragraph (see WrapResult.flow). */
+  flow: Array<RowFlow | undefined>;
   /** Rows covered by a display-math image (see MarkdownWrapOptions.displayMath). */
   images?: Array<WrapImageRow | undefined>;
   /** When streaming, the caller prepends these rows from the previous result. */
@@ -114,7 +116,7 @@ function pushStandaloneLines(result: string[], cont: boolean[], join: string[], 
  * @returns Wrapped, formatted lines plus continuation flags
  */
 export function markdownWordWrap(text: string, width: number, bgRestore?: string, options: MarkdownWrapOptions = {}): MarkdownWrapResult {
-  if (width < 1) return { lines: [text], cont: [false], join: [""] };
+  if (width < 1) return { lines: [text], cont: [false], join: [""], flow: [] };
 
   // Display math becomes placeholder lines first, so a display expression in
   // the middle of a paragraph (or list item, or blockquote) renders as a block.
@@ -146,6 +148,7 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
   const join: string[] = [];
   const copy: Array<WrapCopyLine | null> = [];
   const links: LinkSpan[][] = [];
+  const flow: Array<RowFlow | undefined> = [];
   const images: Array<WrapImageRow | undefined> = [];
   /** One display block: an image when options.displayMath provides one, else Unicode rows. */
   const pushDisplayMath = (block: ExtractedDisplayMath["blocks"][number]) => {
@@ -252,7 +255,7 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
       const tableLinks: LinkSpan[][] = [];
       const rendered = renderTableBlock(tableLines, width, bgRestore, tableLinks, options.previousTable, options.onStreamingTable);
       if (!rendered) {
-        wrapParagraphBlock(tableLines, width, result, cont, join, copy, formulas, bgRestore, links, options.titles);
+        wrapParagraphBlock(tableLines, width, result, cont, join, copy, flow, formulas, bgRestore, links, options.titles);
         continue;
       }
       for (let row = 0; row < rendered.length; row++) links[result.length + row] = tableLinks[row] ?? [];
@@ -292,11 +295,11 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
       // A hard newline can still continue this paragraph. Blank lines
       // and complete block separators already settle its rows.
       const stream = i + 1 >= inputLines.length && options.onStreamingParagraph ? options : undefined;
-      wrapParagraphBlock(paragraphLines, width, result, cont, join, copy, formulas, bgRestore, links, options.titles, stream);
+      wrapParagraphBlock(paragraphLines, width, result, cont, join, copy, flow, formulas, bgRestore, links, options.titles, stream);
       continue;
     }
 
-    wrapParagraphBlock([inputLines[i]], width, result, cont, join, copy, formulas, bgRestore, links, options.titles);
+    wrapParagraphBlock([inputLines[i]], width, result, cont, join, copy, flow, formulas, bgRestore, links, options.titles);
     i++;
     settle();
   }
@@ -315,7 +318,7 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
     prefix = { text: input.slice(0, offset), rows: reusedRows + stableRows, nextLine, blocks };
   }
   return {
-    lines: result, cont, join, copy, links,
+    lines: result, cont, join, copy, links, flow,
     ...(images.length > 0 ? { images } : {}),
     ...(prefix ? { prefix, reusedRows } : {}),
   };
@@ -459,6 +462,7 @@ function wrapParagraphBlock(
   cont: boolean[],
   join: string[],
   copy: Array<WrapCopyLine | null>,
+  flow: Array<RowFlow | undefined>,
   formulas: InlineMathCache,
   bgRestore?: string,
   links: LinkSpan[][] = [],
@@ -480,6 +484,9 @@ function wrapParagraphBlock(
   /** The paragraph of each pushed row, and whether it opens it. */
   const rowParagraph: number[] = [];
   const rowOpens: boolean[] = [];
+  const pushFlow = (row: number, paragraph: number, join: string | null) => {
+    if (bgRestore != null) flow[row] = rowFlow(shapes[paragraph]?.rest ?? "", join);
+  };
 
   if (bgRestore != null && (titles || sourceParagraphs.some(paragraph => /\]\(|https?:\/\//i.test(paragraph)))) {
     const inputs = sourceParagraphs.map(line => line.trim().replace(/\s+/g, " "));
@@ -495,6 +502,7 @@ function wrapParagraphBlock(
       rowParagraph.push(paragraph);
       rowOpens.push(!continued);
       links[result.length] = wrapped.links[row];
+      pushFlow(result.length, paragraph, continued ? wrapped.breaks[row] : null);
       result.push(wrapped.lines[row]);
       cont.push(continued);
       join.push(wrapped.join[row]);
@@ -535,6 +543,7 @@ function wrapParagraphBlock(
         join.push(i > 0 ? wrapped.join[i] : "");
         rowParagraph.push(p);
         rowOpens.push(i === 0);
+        pushFlow(from + rawLines.length - 1, p, i === 0 ? null : wrapped.join[i]);
       }
     }
 

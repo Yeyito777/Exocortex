@@ -43,6 +43,7 @@ import { imageAtHistoryPosition, openableTargetAtHistoryPosition } from "./histo
 import { nextGrapheme } from "./textwidth";
 import { userTextCanonicalCells, type UserTextSpan } from "./usertextcells";
 import { stripAnsi } from "./historymotions";
+import type { ReflowedText } from "./historyflow";
 import type { InlineImageTarget } from "./inlineimages";
 import { resourcesPanelClickable } from "./resourcespanel";
 
@@ -132,18 +133,45 @@ function screenToHistoryPos(
   // Map screen column to content column (account for sidebar offset)
   const contentCol = screenCol - layout.chatCol;
   if (viewportRow.userText) return userTextHistoryPos(contentCol, lineIdx, viewportRow.userText, state);
+  if (viewportRow.reflow) {
+    const { row, col } = reflowedCellAt(contentCol, viewportRow.reflow)!;
+    return { row, col: clampCol(col, lines, row) };
+  }
   const sourceCol = Math.max(0, contentCol - viewportRow.displayPrefixWidth);
   const plain = stripAnsi(lines[lineIdx]);
   let offset = viewportRow.startCol;
   let width = 0;
-  while (offset < plain.length) {
+  // Past the drawn text: its last cell, not text the next row shows.
+  const rowEnd = Math.min(plain.length, viewportRow.endCol ?? plain.length);
+  while (offset < rowEnd) {
     const [size, end] = nextGrapheme(plain, offset);
-    if (width + size > sourceCol) break;
+    if (width + size > sourceCol || (end >= rowEnd && rowEnd < plain.length)) break;
     width += size;
     offset = end;
   }
   const col = clampCol(offset, lines, lineIdx);
   return { row: lineIdx, col };
+}
+
+/**
+ * The history cell drawn at a column of a row wrapped from several history
+ * rows. Past its text that is its last cell, or none with `exact`.
+ */
+function reflowedCellAt(contentCol: number, { plain, spans }: ReflowedText, exact = false): { row: number; col: number } | null {
+  let offset = 0;
+  let width = 0;
+  while (offset < plain.length) {
+    const [size, end] = nextGrapheme(plain, offset);
+    if (width + size > contentCol) break;
+    width += size;
+    offset = end;
+  }
+  if (exact && offset >= plain.length) return null;
+  // The space between two history rows is in neither: it goes with the one before.
+  const span = spans.findLast(({ at }) => at <= offset) ?? spans[0]!;
+  const into = offset - span.at;
+  if (exact && (into < 0 || into >= span.length)) return null;
+  return { row: span.lineIndex, col: span.col + Math.max(0, Math.min(into, span.length - 1)) };
 }
 
 /** A column of a bubble row reflowed beside the Tasks panel, as the canonical position it shows. */
@@ -200,6 +228,17 @@ function linkAtScreen(col: number, row: number, state: RenderState): string | nu
   if (row < 3 || row >= layout.sepAbove || col < layout.chatCol || col > state.cols || isInsideTaskPanel(col, row, state)) return null;
   const viewport = layout.historyViewportRows[row - 3];
   if (!viewport) return null;
+  const surface = {
+    lines: state.historyLines,
+    wrapContinuation: state.historyWrapContinuation,
+    wrapJoiners: state.historyWrapJoiners,
+    copyLines: state.historyCopyLines,
+    lineAnchors: state.historyLineAnchors,
+  };
+  if (viewport.reflow) {
+    const cell = reflowedCellAt(col - layout.chatCol, viewport.reflow, true);
+    return cell && openableTargetAtHistoryPosition(surface, cell);
+  }
   const plain = stripAnsi(state.historyLines[viewport.lineIndex] ?? "");
   const column = col - layout.chatCol - viewport.displayPrefixWidth;
   if (column < 0) return null;
@@ -207,13 +246,7 @@ function linkAtScreen(col: number, row: number, state: RenderState): string | nu
   for (let offset = viewport.startCol; offset < Math.min(plain.length, viewport.endCol ?? plain.length);) {
     const [size, end] = nextGrapheme(plain, offset);
     if (column >= width && column < width + size) {
-      return openableTargetAtHistoryPosition({
-        lines: state.historyLines,
-        wrapContinuation: state.historyWrapContinuation,
-        wrapJoiners: state.historyWrapJoiners,
-        copyLines: state.historyCopyLines,
-        lineAnchors: state.historyLineAnchors,
-      }, { row: viewport.lineIndex, col: offset });
+      return openableTargetAtHistoryPosition(surface, { row: viewport.lineIndex, col: offset });
     }
     width += size;
     offset = end;

@@ -25,6 +25,8 @@ export function wrapLinkedParagraphs(
   const copy: Array<WrapCopyLine | null> = [];
   const cont: boolean[] = [];
   const join: string[] = [];
+  /** What each break took out of the drawn text; `join` leaves it out inside a chat title. */
+  const breaks: string[] = [];
   const links: LinkSpan[][] = [];
   const push = (wrapped: LinkedLine["wrapped"], paragraphLinks: LinkSpan[], paragraphRefs?: ChatRef[]) => {
     let offset = 0;
@@ -38,6 +40,7 @@ export function wrapLinkedParagraphs(
         .map(span => ({ target: span.target, start: Math.max(0, span.start - offset), end: Math.min(length, span.end - offset) })) : []);
       lines.push(wrapped.lines[row]);
       cont.push(row > 0);
+      breaks.push(wrapped.joins[row]);
       join.push((refs?.[0]?.start ?? 0) < 0 ? "" : wrapped.joins[row]);
       offset += length;
     }
@@ -63,5 +66,5 @@ export function wrapLinkedParagraphs(
   for (let i = 0; i < tail.length; i++) {
     push(wrapAnsiLine(formatted.lines[i], available(p + i)), formatted.links[i], formatted.refs[i]);
   }
-  return { lines, cont, join, links, copy };
+  return { lines, cont, join, breaks, links, copy };
 }

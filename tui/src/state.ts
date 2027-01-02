@@ -23,6 +23,7 @@ import { theme } from "./theme";
 import type { MessageBound, RenderLineAnchor } from "./conversation";
 import type { ModelLadderState } from "./modelladder";
 import type { WrapCopyLine } from "./textwrap";
+import type { ReflowedText } from "./historyflow";
 import type { PanelFocus } from "./focus";
 import type { ChatFocus } from "./chat";
 import type { SidebarState } from "./sidebar";
@@ -177,7 +178,7 @@ export interface LayoutCache {
   /** Screen rectangle of the status line's resources block; a click there opens or closes the resources breakdown. */
   resourcesBlockRect?: { top: number; bottom: number; left: number; right: number } | null;
   /** Canonical history row and source/display offsets rendered on each message-area row. */
-  historyViewportRows: Array<{ lineIndex: number; startCol: number; displayPrefixWidth: number; endCol?: number; userText?: UserTextSpan } | null>;
+  historyViewportRows: Array<{ lineIndex: number; startCol: number; displayPrefixWidth: number; endCol?: number; userText?: UserTextSpan; reflow?: ReflowedText } | null>;
   chatCol: number;         // 1-based column where chat area starts
   sepAbove: number;        // first row below the message area (search bar or separator)
   firstInputRow: number;   // row number of first input line
