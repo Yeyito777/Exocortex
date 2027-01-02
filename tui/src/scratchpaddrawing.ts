@@ -34,8 +34,8 @@ interface Cell {
 export interface Drawing {
   width: number;
   height: number;
-  /** By row, then column; holes were never written. */
-  rows: Cell[][];
+  /** By row, then column; what was never written, or erased, is undefined. */
+  rows: Array<Array<Cell | undefined> | undefined>;
 }
 
 const PLAIN: Style = { fg: "", bg: "", attrs: "" };
@@ -46,49 +46,72 @@ const ATTRS_OFF: Record<number, number[]> = { 22: [1, 2], 23: [3], 24: [4, 21], 
 
 const byte = (value: number | undefined) => Math.max(0, Math.min(255, value || 0));
 
-/** The color after a 38 or 48 at `params[at]`, and the last parameter it used. */
-function extendedColor(params: readonly number[], at: number): [color: string, last: number] {
-  const kind = params[at];
-  if (params[at + 1] === 5) return [`${kind};5;${byte(params[at + 2])}`, at + 2];
-  if (params[at + 1] === 2) return [`${kind};2;${byte(params[at + 2])};${byte(params[at + 3])};${byte(params[at + 4])}`, at + 4];
-  return ["", params.length];
+function withAttrs(attrs: string, on: number, off: readonly number[]): string {
+  const set = new Set(attrs ? attrs.split(";").map(Number) : []);
+  if (on) set.add(on);
+  for (const code of off) set.delete(code);
+  return [...set].sort((a, b) => a - b).join(";");
+}
+
+/** SGR parameters as numbers. A field may hold its own list (38:2::r:g:b, 4:3); only those two kinds are known. */
+function sgrParams(source: string): number[] {
+  const params: number[] = [];
+  if (!source.includes(":")) {
+    let value = 0;
+    for (let i = 0; i < source.length; i++) {
+      const code = source.charCodeAt(i);
+      if (code === 0x3b) {
+        params.push(value);
+        value = 0;
+      } else value = value * 10 + code - 0x30;
+    }
+    params.push(value);
+    return params;
+  }
+  for (const field of source.split(";")) {
+    const parts = field.split(":");
+    if (parts.length === 1) params.push(Number(field) || 0);
+    else if (parts[0] === "4") params.push(Number(parts[1]) === 0 ? 24 : 4);
+    else if (["38", "48", "58"].includes(parts[0])) {
+      if (parts[1] === "2" && parts.length > 5) parts.splice(2, 1);  // the color space
+      params.push(...parts.map(part => Number(part) || 0));
+    }
+  }
+  return params;
 }
 
 function withSgr(style: Style, source: string): Style {
-  let { fg, bg } = style;
-  let attrs = new Set(style.attrs ? style.attrs.split(";").map(Number) : []);
-  const fields = (source || "0").split(";");
-  // A field may hold its own list (38:2::r:g:b, 4:3); only these two kinds are known.
-  const params = fields.flatMap(field => {
-    if (!field.includes(":")) return [Number(field) || 0];
-    const parts = field.split(":");
-    if (parts[0] === "4") return [Number(parts[1]) === 0 ? 24 : 4];
-    if (parts[1] === "2" && parts.length > 5) parts.splice(2, 1);  // the color space
-    return ["38", "48", "58"].includes(parts[0]) ? parts.map(part => Number(part) || 0) : [];
-  });
+  let { fg, bg, attrs } = style;
+  const params = sgrParams(source);
   for (let i = 0; i < params.length; i++) {
     const code = params[i];
-    if (code === 0) {
-      fg = bg = "";
-      attrs = new Set();
-    } else if (code === 38) [fg, i] = extendedColor(params, i);
-    else if (code === 48) [bg, i] = extendedColor(params, i);
-    else if (code === 58) i = extendedColor(params, i)[1];  // underline colors aren't drawn
+    if (code === 38 || code === 48 || code === 58) {
+      let color = "";
+      if (params[i + 1] === 5) {
+        color = `${code};5;${byte(params[i + 2])}`;
+        i += 2;
+      } else if (params[i + 1] === 2) {
+        color = `${code};2;${byte(params[i + 2])};${byte(params[i + 3])};${byte(params[i + 4])}`;
+        i += 4;
+      } else break;
+      if (code === 38) fg = color;
+      else if (code === 48) bg = color;  // underline colors (58) aren't drawn
+    } else if (code === 0) fg = bg = attrs = "";
     else if (code === 39) fg = "";
     else if (code === 49) bg = "";
     else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) fg = String(code);
     else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) bg = String(code);
-    else if (ATTRS.includes(code)) attrs.add(code);
-    else for (const off of ATTRS_OFF[code] ?? []) attrs.delete(off);
+    else if (ATTRS.includes(code)) attrs = withAttrs(attrs, code, []);
+    else if (ATTRS_OFF[code]) attrs = withAttrs(attrs, 0, ATTRS_OFF[code]);
   }
-  return { fg, bg, attrs: [...attrs].sort((a, b) => a - b).join(";") };
+  return { fg, bg, attrs };
 }
 
 /** Escape sequences: CSI, then strings (OSC, DCS, SOS, PM, APC) up to their end, then the short ones. */
 const ESCAPE_RE = /\x1b(?:\[([0-?]*)([ -/]*)([@-~])|[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)?|([ -/]*[0-~]))/y;
 
 export function parseDrawing(content: string): Drawing {
-  const rows: Cell[][] = [];
+  const rows: Drawing["rows"] = [];
   let height = 0;
   let style = PLAIN;
   let row = 0;
@@ -100,12 +123,12 @@ export function parseDrawing(content: string): Drawing {
     col = Math.max(0, Math.min(MAX_COLS, toCol));
   };
   /** Empty columns `from` up to `to`, with any wide character they cut through. */
-  const erase = (cells: Cell[] | undefined, from: number, to: number) => {
-    if (!cells) return;
-    if (cells[from]?.width === 0) delete cells[from - 1];
-    if (cells[to]?.width === 0) delete cells[to];
-    if (to >= cells.length) cells.length = Math.min(cells.length, from);
-    else for (let at = from; at < to; at++) delete cells[at];
+  const erase = (cells: Array<Cell | undefined> | undefined, from: number, to: number) => {
+    if (!cells || from >= cells.length) return;
+    if (cells[from]?.width === 0) cells[from - 1] = undefined;
+    if (cells[to]?.width === 0) cells[to] = undefined;
+    if (to >= cells.length) cells.length = from;
+    else cells.fill(undefined, from, to);
   };
   const csi = (params: string, final: string) => {
     const [first, second] = params.split(";").map(part => Number(part) || 0);
@@ -128,7 +151,7 @@ export function parseDrawing(content: string): Drawing {
           return;
         }
         erase(rows[row], first === 0 ? col : 0, first === 1 ? col + 1 : MAX_COLS + 2);
-        if (first === 1) for (let at = 0; at < row; at++) delete rows[at];
+        if (first === 1) rows.fill(undefined, 0, Math.min(row, rows.length));
         else {
           rows.length = Math.min(rows.length, row + 1);
           height = Math.min(height, row + 1);
@@ -172,8 +195,10 @@ export function parseDrawing(content: string): Drawing {
     const text = content.slice(i, end);
     i = end;
     if (width === 0 || col + width > MAX_COLS) continue;
+    while (rows.length <= row) rows.push(undefined);
     const cells = rows[row] ??= [];
     erase(cells, col, col + width);
+    while (cells.length < col) cells.push(undefined);
     cells[col] = { text, width: width as 1 | 2, style };
     if (width === 2) cells[col + 1] = { text: "", width: 0, style };
     col += width;
