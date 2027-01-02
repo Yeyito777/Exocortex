@@ -78,6 +78,7 @@ import { applyMachineResources, machineResourcesBootstrapped } from "./machine-r
 import { handleResourcesBreakdownEvent, isResourcesBreakdownError } from "./resourcespanel";
 import { conversationById } from "./sidebar/state";
 import { isDrawingHash, scratchpadHash } from "@exocortex/shared/scratchpad";
+import { receiveAttachedDrawing } from "./attacheddrawings";
 import { releaseLadderOnError } from "./modelladder";
 
 export type { DaemonActions } from "./events/types";
@@ -359,6 +360,10 @@ export function handleEvent(
         state.scratchpads.put(hash, event.content);
         if (isDrawingHash(hash)) showDrawing(state, event.convId, hash);
       }
+      break;
+
+    case "attached_drawing":
+      receiveAttachedDrawing(event);
       break;
 
     case "scratchpads":

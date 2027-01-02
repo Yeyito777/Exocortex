@@ -1,12 +1,15 @@
 import { linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import type { ImageRef, VideoRef } from "@exocortex/shared/messages";
-import { attachmentsDir, findStoredImage, findStoredVideo, imageIdForBytes, isImageId, sniffImage, storedVideoPath } from "./attachments";
+import type { DrawingRef, ImageRef, VideoRef } from "@exocortex/shared/messages";
+import { attachmentsDir, findStoredDrawing, findStoredImage, findStoredVideo, imageIdForBytes, isImageId, sniffImage, storedDrawingPath, storedVideoPath } from "./attachments";
 import { sniffAudioContainer, sniffVideoContainer } from "./video-attachments";
 
 export type ChatMedia = Record<string, string>;
 
-type Attachment = { playable: false; ref: ImageRef } | { playable: true; ref: VideoRef };
+const DRAWING_TYPE = "text/x-ansi";
+
+type Attachment = { kind: "image"; ref: ImageRef } | { kind: "playable"; ref: VideoRef }
+  | { kind: "drawing"; ref: Pick<DrawingRef, "id" | "sizeBytes"> & { mediaType: typeof DRAWING_TYPE } };
 
 function attachments(refs: readonly ImageRef[]) {
   const files = new Map<string, Attachment>();
@@ -15,14 +18,15 @@ function attachments(refs: readonly ImageRef[]) {
     if (!isImageId(ref?.id)) throw new Error("Invalid attachment ID");
     const previous = files.get(ref.id);
     if (previous && (previous.ref.mediaType !== ref.mediaType || previous.ref.sizeBytes !== ref.sizeBytes ||
-      (previous.playable !== file.playable && ref.mediaType !== "image/gif"))) {
+      (previous.kind !== file.kind && ref.mediaType !== "image/gif"))) {
       throw new Error(`Conflicting references to attachment ${ref.id}`);
     }
     files.set(ref.id, file);
   }
   for (const ref of refs) {
-    add({ playable: false, ref });
-    if (ref.video !== undefined) add({ playable: true, ref: ref.video });
+    add({ kind: "image", ref });
+    if (ref.video !== undefined) add({ kind: "playable", ref: ref.video });
+    if (ref.drawing !== undefined) add({ kind: "drawing", ref: { id: ref.drawing?.id, sizeBytes: ref.drawing?.sizeBytes, mediaType: DRAWING_TYPE } });
   }
   const dir = files.size && lstatSync(attachmentsDir(), { throwIfNoEntry: false });
   if (dir && !dir.isDirectory()) throw new Error("Unsafe attachment directory");
@@ -42,7 +46,7 @@ function matchesPlayable(bytes: Buffer, type: VideoRef["mediaType"]): boolean {
 function validate(file: Attachment, bytes: Buffer) {
   const { id, sizeBytes, mediaType } = file.ref;
   if (bytes.length !== sizeBytes || imageIdForBytes(bytes) !== id) throw new Error(`Corrupt attachment ${id}`);
-  const matches = file.playable ? matchesPlayable(bytes, file.ref.mediaType) : sniffImage(bytes)?.mediaType === mediaType;
+  const matches = file.kind === "drawing" || (file.kind === "playable" ? matchesPlayable(bytes, file.ref.mediaType) : sniffImage(bytes)?.mediaType === mediaType);
   if (typeof mediaType !== "string" || !matches) {
     throw new Error(`Invalid media type for attachment ${id}`);
   }
@@ -50,7 +54,8 @@ function validate(file: Attachment, bytes: Buffer) {
 
 function stored(file: Attachment, destination?: string): Buffer | undefined {
   const { id, mediaType } = file.ref;
-  const source = file.playable ? findStoredVideo(id) : findStoredImage(id);
+  const drawing = file.kind === "drawing" && findStoredDrawing(id);
+  const source = drawing ? { path: drawing, mediaType } : file.kind === "playable" ? findStoredVideo(id) : file.kind === "image" ? findStoredImage(id) : null;
   if (source && source.mediaType !== mediaType) throw new Error(`Wrong stored media type for attachment ${id}`);
   // On restore check even a dangling symlink, which the store's lookup skips.
   const path = source?.path ?? destination;
@@ -84,7 +89,8 @@ export function restoreChatMedia(refs: readonly ImageRef[], media: ChatMedia): v
     const bytes = Buffer.from(data, "base64");
     if (bytes.toString("base64") !== data) throw new Error(`Invalid base64 for attachment ${id}`);
     validate(file, bytes);
-    const path = file.playable ? storedVideoPath(id, file.ref.mediaType)
+    const path = file.kind === "playable" ? storedVideoPath(id, file.ref.mediaType)
+      : file.kind === "drawing" ? storedDrawingPath(id)
       : join(attachmentsDir(), `${id}.${file.ref.mediaType === "image/jpeg" ? "jpg" : file.ref.mediaType.slice(6)}`);
     const existing = stored(file, path);
     if (!existing) pending.set(path, bytes);
@@ -102,5 +108,9 @@ export function restoreChatMedia(refs: readonly ImageRef[], media: ChatMedia): v
       rmSync(stage, { recursive: true, force: true });
     }
   }
-  for (const { video } of refs) if (video) video.path = storedVideoPath(video.id, video.mediaType);
+  for (const { video, drawing } of refs) {
+    if (video) video.path = storedVideoPath(video.id, video.mediaType);
+    // A file of that name here would be another one: an imported chat shows the copy.
+    if (drawing) drawing.path = "";
+  }
 }

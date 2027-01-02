@@ -14,7 +14,7 @@ import { randomUUID } from "crypto";
 import { StringDecoder } from "node:string_decoder";
 import { homedir, hostname, userInfo } from "os";
 import type { SidebarViewHint } from "@exocortex/shared/sidebar-first-page";
-import type { ClientCapability, ClientHostInfo, Command, DaemonShutdownMode, Event, GoalAction, HistoryViewport, MoveSidebarItemsOptions, OpenAILoginMethod, ProviderProxyCommand, QueuedCommandInvocation, QueueTiming, QueueWaitTarget, TrimMode, SidebarItemRef, GetImageCommand, ImageDataEvent, ToolInstructionsEdit, UserMacro } from "./protocol";
+import type { ClientCapability, ClientHostInfo, Command, DaemonShutdownMode, Event, GoalAction, HistoryViewport, MoveSidebarItemsOptions, OpenAILoginMethod, ProviderProxyCommand, QueuedCommandInvocation, QueueTiming, QueueWaitTarget, TrimMode, SidebarItemRef, GetImageCommand, ImageDataEvent, ToolInstructionsEdit, UserMacro, WatchedDrawing } from "./protocol";
 import type { ProviderId, ModelId, EffortLevel, ImageAttachment, TokenUsageSource } from "./messages";
 import { socketPath, isWindows } from "@exocortex/shared/paths";
 import { PERFORMANCE_PROFILING_ENABLED } from "@exocortex/shared/performance-profiling";
@@ -182,6 +182,8 @@ export class DaemonClient {
   private readonly viewCaches = new Map<string, ViewCache>();
   private handler: EventHandler;
   private _connected = false;
+  /** Keys of the attached drawings this connection's daemon was asked for. */
+  private watchedDrawingKeys = "";
   /** Belongs to the live transport, even when a probe has already selected the next route. */
   private connectedViewCache: ViewCache | null = null;
   private socketPath: string;
@@ -364,6 +366,7 @@ export class DaemonClient {
         const ready = opening;
         opening = null;
         this._connected = true;
+        this.watchedDrawingKeys = "";
         resolved = true;
         const sidebarView = this.sidebarViewHint?.(null);
         this.writeCommand({ type: "client_capabilities", capabilities: CLIENT_CAPABILITIES, localTerminal: true, ...(sidebarView ? { sidebarView } : {}), ...this.scratchpadHashesField() });
@@ -616,6 +619,7 @@ export class DaemonClient {
           return;
         }
         this._connected = true;
+        this.watchedDrawingKeys = "";
         this.loggedProbeFailure = null;
         this.handler(this.connectedRouteStatus(false, true));
         this.writeCommand({ type: "client_capabilities", capabilities: CLIENT_CAPABILITIES, clientHost: this.clientHostInfo() });
@@ -1544,9 +1548,17 @@ export class DaemonClient {
     return reqId;
   }
 
-  /** The scratchpad drawings dealt with since the last call, by conversation: the daemon then sends newer ones. */
-  drawingsShown(convIds: string[]): void {
-    this.send({ type: "drawings_shown", convIds });
+  /** The drawings dealt with since the last call, scratchpads by conversation and attached ones by key: the daemon then sends newer ones. */
+  drawingsShown(convIds: string[], keys: string[] = []): void {
+    this.send({ type: "drawings_shown", convIds, ...(keys.length > 0 ? { keys } : {}) });
+  }
+
+  /** The attached drawings on screen now; the daemon hears of it when that changes. */
+  watchDrawings(drawings: readonly WatchedDrawing[]): void {
+    const keys = drawings.map(drawing => drawing.key).join("\n");
+    if (!this._connected || keys === this.watchedDrawingKeys) return;
+    this.watchedDrawingKeys = keys;
+    this.send({ type: "watch_drawings", drawings: [...drawings] });
   }
 
   /** The resources breakdown; `watch` keeps it coming while the card is open. Returns the request id. */

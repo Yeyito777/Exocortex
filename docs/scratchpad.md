@@ -129,7 +129,7 @@ file), on a fresh TUI start and when switching conversations:
   Other clients and the summary follow at most once a second. A drawing is sent
   again on every subscribe, as big ones push each other out of what a TUI holds.
 - **Drawings** are read onto a grid and drawn back from it
-  (`tui/src/scratchpaddrawing.ts`), so none can reach outside its own cells.
+  (`tui/src/drawing.ts`), so none can reach outside its own cells.
 
 Measured on whale's daemon (Nov 7): 3884 conversations, a 1.97 MB sidebar
 list; the 5 scratchpads add 140 bytes to it (28 per conversation that has

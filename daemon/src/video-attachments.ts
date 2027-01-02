@@ -18,6 +18,7 @@ import { basename } from "node:path";
 import { audioWaveform } from "./audio-waveform";
 import type { AudioMediaType, ImageRef, VideoMediaType, VideoRef } from "./messages";
 import { refuseLiveDatabase } from "./live-database";
+import { isDrawingPath, storeDrawing } from "./drawing-attachments";
 import { attachmentsDir, runMagick, sniffImage, storeImageBytes, storeImageFile, storedVideoPath } from "./attachments";
 
 /** Largest video the attach tool copies. */
@@ -288,11 +289,12 @@ async function storePlayable(path: string, container: VideoRef["mediaType"]): Pr
 }
 
 /**
- * Recognize playable media before falling back to the image loader.
+ * Recognize drawings and playable media before falling back to the image loader.
  */
 export async function storeAttachmentFile(path: string): Promise<ImageRef> {
   if (!statSync(path).isFile()) throw new Error("not a regular file");
   await refuseLiveDatabase(path);
+  if (isDrawingPath(path)) return storeDrawing(path);
   const head = readHead(path, 64);
   const container = sniffVideoContainer(head) ?? sniffAudioContainer(head);
   if (container === "image/gif") {
@@ -308,7 +310,7 @@ export async function storeAttachmentFile(path: string): Promise<ImageRef> {
     return await storeImageFile(path);
   } catch (error) {
     if (error instanceof Error && error.message.startsWith("not a PNG")) {
-      throw new Error("not an image (PNG, JPEG, GIF, WebP), video (MP4, MOV, WebM, MKV) or audio file (MP3, WAV, M4A, FLAC, Ogg, AAC, AIFF, WebM)");
+      throw new Error("not an image (PNG, JPEG, GIF, WebP), video (MP4, MOV, WebM, MKV), audio file (MP3, WAV, M4A, FLAC, Ogg, AAC, AIFF, WebM) or .ansi drawing");
     }
     throw error;
   }

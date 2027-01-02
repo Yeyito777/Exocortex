@@ -159,6 +159,22 @@ export function planCodexPrompt(messages: ApiMessage[], cwd: string, fingerprint
   return { resume: null, pending: messages };
 }
 
+/** Before attach took .ansi drawings. */
+function beforeDrawings(tools: readonly ToolDef[]): ToolDef[] {
+  return tools.map(tool => {
+    if (tool.name !== "attach" && tool.name !== "send_user_message") return tool;
+    const old = structuredClone(tool);
+    const properties = old.input_schema.properties as Record<string, { description?: string }> | undefined;
+    const paths = properties?.[tool.name === "attach" ? "paths" : "attachments"];
+    if (paths?.description) paths.description = paths.description.replace("Image, audio, video or .ansi", "Image, audio or video");
+    if (tool.name === "attach") {
+      old.description = old.description.replace(" or .ansi drawings to", " to")
+        .replace(" An .ansi file is shown as drawn, in character cells, and live: rewriting it changes what the user sees.", "");
+    }
+    return old;
+  });
+}
+
 /** Only the descriptions changed when attach gained audio. Reconstruct
  * the old wording for the exact fingerprint check of existing threads. */
 function beforeAudioAttachments(tools: readonly ToolDef[]): ToolDef[] {
@@ -209,7 +225,7 @@ function editExoArgs(tools: readonly ToolDef[], edit: (args: ExoArgs) => void): 
  */
 function matchesPastWording(fingerprint: string, system: string, tools: readonly ToolDef[], scope?: string | null): boolean {
   let past = [...tools];
-  for (const undo of [beforeOpus56Example, beforeAudioAttachments, beforePersistentEffort]) {
+  for (const undo of [beforeDrawings, beforeOpus56Example, beforeAudioAttachments, beforePersistentEffort]) {
     past = undo(past);
     if (fingerprint === codexFingerprint(system, past, scope)) return true;
   }

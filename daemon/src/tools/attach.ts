@@ -1,11 +1,13 @@
 /**
- * attach — show local image, audio and video files to the user at the end of the
- * current assistant message.
+ * attach — show local image, audio and video files and .ansi drawings to the
+ * user at the end of the current assistant message.
  *
  * Files are copied into daemon-managed, content-addressed storage (see
  * attachments.ts and video-attachments.ts), so history keeps showing them
  * after the source file changes or disappears. A video is kept with a poster
- * frame the user can play in their terminal. The model receives a text
+ * frame the user can play in their terminal, and an .ansi drawing with a
+ * picture of it (drawing-attachments.ts); the chat shows the file itself while
+ * it is there. The model receives a text
  * receipt only: it chose or rendered the file, and can Read an image if it
  * needs to look; it can't watch a video, so the receipt describes it.
  */
@@ -15,7 +17,8 @@ import { basename, isAbsolute, resolve } from "node:path";
 import type { Tool } from "./types";
 import type { ImageRef } from "../messages";
 import { storeAttachmentFile } from "../video-attachments";
-import { findStoredImage } from "../attachments";
+import { findStoredImage, storedImagePath } from "../attachments";
+import { describeDrawing } from "@exocortex/shared/drawing";
 import { describeVideo } from "@exocortex/shared/video";
 import { toolTextSource } from "./tool-text";
 
@@ -31,6 +34,7 @@ function formatSize(bytes: number): string {
 }
 
 function describe(ref: ImageRef): string {
+  if (ref.drawing) return `${ref.name} (drawing: ${describeDrawing(ref.drawing)}); a picture of it: ${storedImagePath(ref)}`;
   if (ref.video) {
     if (ref.video.mediaType.startsWith("audio/")) {
       return `${ref.name ?? ref.video.id.slice(0, 12)} (audio: ${describeVideo(ref.video)})`;
@@ -43,19 +47,20 @@ function describe(ref: ImageRef): string {
 }
 
 /** "1 image", "2 videos", "1 image and 1 video". */
-function countNoun(attachments: readonly ImageRef[]): string {
+function countNoun(all: readonly ImageRef[]): string {
+  const attachments = all.filter(ref => !ref.drawing);
   const audio = attachments.filter(ref => ref.video?.mediaType.startsWith("audio/")).length;
   const videos = attachments.filter(ref => ref.video).length - audio;
   const images = attachments.length - videos - audio;
   const part = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`;
   const parts = [images ? part(images, "image") : "", videos ? part(videos, "video") : "",
-    audio ? part(audio, "audio file") : ""].filter(Boolean);
+    audio ? part(audio, "audio file") : "", all.length > attachments.length ? part(all.length - attachments.length, "drawing") : ""].filter(Boolean);
   return new Intl.ListFormat("en").format(parts);
 }
 
 function pathsFromInput(input: Record<string, unknown>): string[] | string {
   const raw = input.paths;
-  if (!Array.isArray(raw) || raw.length === 0) return "paths must be a non-empty array of image, audio or video file paths.";
+  if (!Array.isArray(raw) || raw.length === 0) return "paths must be a non-empty array of image, audio, video or .ansi file paths.";
   if (raw.length > MAX_ATTACH_IMAGES) return `At most ${MAX_ATTACH_IMAGES} files can be attached per call.`;
   if (raw.some(path => typeof path !== "string" || !path.trim())) return "Every path must be a non-empty string.";
   return raw.map(path => (path as string).trim());
@@ -75,7 +80,7 @@ export const attach: Tool = {
         items: { type: "string" },
         minItems: 1,
         maxItems: MAX_ATTACH_IMAGES,
-        description: "Image, audio or video file paths on this machine; relative paths resolve against the working directory.",
+        description: "Image, audio, video or .ansi file paths on this machine; relative paths resolve against the working directory.",
       },
     },
     required: ["paths"],
@@ -115,8 +120,9 @@ export const attach: Tool = {
     const videos = attachments.some(ref => ref.video && !ref.video.mediaType.startsWith("audio/"))
       ? `\nA video shows as its poster frame, which the user can play in their terminal; you can't watch it.`
       : "";
+    const drawings = attachments.some(ref => ref.drawing) ? `\nA drawing follows its file: write it again and what the user sees changes.` : "";
     return {
-      output: `Attached ${countNoun(attachments)}; the user sees ${attachments.length === 1 ? "it" : "them"} after your message:\n${attachments.map(ref => `- ${describe(ref)}`).join("\n")}${videos}`,
+      output: `Attached ${countNoun(attachments)}; the user sees ${attachments.length === 1 ? "it" : "them"} after your message:\n${attachments.map(ref => `- ${describe(ref)}`).join("\n")}${videos}${drawings}`,
       isError: false,
       attachments,
     };

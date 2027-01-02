@@ -4523,6 +4523,7 @@ export class SqliteConversationStore implements ConversationRepository {
           for (const image of block.attachments ?? []) {
             imageIds.add(image.id);
             if (image.video) imageIds.add(image.video.id);
+            if (image.drawing) imageIds.add(image.drawing.id);
           }
         }
       }

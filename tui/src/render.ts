@@ -89,6 +89,7 @@ import { renderAccountsScreen } from "./accountsscreen";
 import { renderResourcesPanel } from "./resourcespanel";
 import { prefetchViewerImage, renderImageModal } from "./imagemodal";
 import { imageHitAt } from "./inlineimages";
+import { paintDrawings } from "./attacheddrawings";
 import { inlineVideoImage, reconcileVideoPlayback, videoCaptionWrites } from "./videoview";
 import {
   collectHistoryImages,
@@ -517,7 +518,7 @@ function composeViewportFrom(
       });
 
       // Image rows are pictures, not text: clip instead of wrapping.
-      if (wrapped.lines.length <= 1 || lineAnchors[lineIndex]?.images) break;
+      if (wrapped.lines.length <= 1 || lineAnchors[lineIndex]?.images || lineAnchors[lineIndex]?.drawing) break;
       startCol += Math.max(0, stripAnsi(line).length - displayPrefix.length)
         + (wrapped.joins[1]?.length ?? 0);
       remainder = wrapped.lines.slice(1)
@@ -643,7 +644,7 @@ function composeFixedWidthRows(
       displayPrefixWidth: firstPrefix.length,
       sourceRemainder: sourceLine,
     });
-    if (firstWrap.lines.length <= 1 || anchor?.images) continue;
+    if (firstWrap.lines.length <= 1 || anchor?.images || anchor?.drawing) continue;
 
     sourceCol += stripAnsi(firstLine).length + (firstWrap.joins[1]?.length ?? 0);
     const remainder = firstWrap.lines.slice(1)
@@ -1873,6 +1874,12 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   if (state.historyHasOlder && viewStart === 0 && totalLines > 0 && viewportRows.length < messageAreaHeight) {
     viewportRows = bottomAlignedViewportRows(allLines, lineAnchors, viewportRows, messageAreaHeight, panelFlowHeight, column ? historyWidth : chatW, chatW);
   }
+
+  viewportRows = paintDrawings(
+    { lines: allLines, copyLines: state.historyCopyLines, lineAnchors }, viewportRows,
+    index => column && index < panelFlowHeight ? historyWidth : chatW,
+    state.imageModal?.images[state.imageModal.index]?.drawing,
+  );
 
   // Compute visual selection range if in visual mode
   const inVisual = historyFocused

@@ -4,7 +4,7 @@ import { handleEvent } from "./events";
 import { stripAnsi } from "./historycursor";
 import { handleMouseEvent } from "./mouse";
 import { render as renderToTerminal } from "./render";
-import { drawingRow, parseDrawing } from "./scratchpaddrawing";
+import { drawingRow, parseDrawing } from "./drawing";
 import { layoutSidePanels } from "./scratchpadpanel";
 import { applyFoldedCards, captureFoldedCards, parseFoldedCards } from "./sidecards";
 import { createInitialState, type RenderState } from "./state";

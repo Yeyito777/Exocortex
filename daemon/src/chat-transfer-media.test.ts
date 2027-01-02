@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, wri
 import { join } from "node:path";
 import type { ImageRef, VideoRef } from "@exocortex/shared/messages";
 import { configDir } from "@exocortex/shared/paths";
-import { attachmentsDir, imageIdForBytes, putImageBytes, storedVideoPath } from "./attachments";
+import { attachmentsDir, imageIdForBytes, putImageBytes, storedDrawingPath, storedVideoPath } from "./attachments";
 import { packChatMedia, restoreChatMedia } from "./chat-transfer-media";
 
 // The daemon test preload provides an isolated config. Only touch our fixture files.
@@ -44,6 +44,21 @@ test("posters, audio and video round-trip once per digest, ignoring filenames an
   const inode = statSync(videoPath).ino;
   restoreChatMedia(refs, packed);
   expect(statSync(videoPath).ino).toBe(inode);
+});
+
+test("a drawing's copy travels with its picture and no longer follows a file", () => {
+  const ansi = Buffer.from("\x1b[31mred");
+  const path = storedDrawingPath(imageIdForBytes(ansi));
+  paths.add(path);
+  const ref: ImageRef = { ...poster, drawing: { id: imageIdForBytes(ansi), sizeBytes: ansi.length, width: 3, height: 1, path: outside, attachedAt: 1 } };
+  putImageBytes(png, poster.mediaType);
+  writeFileSync(path, ansi);
+  const packed = packChatMedia([ref]);
+  expect(packed).toEqual({ [poster.id]: media[poster.id], [ref.drawing!.id]: ansi.toString("base64") });
+  rmSync(path);
+  restoreChatMedia([ref], packed);
+  expect(readFileSync(path)).toEqual(ansi);
+  expect(ref.drawing!.path).toBe("");
 });
 
 test("export reports missing or corrupt stored media and never reads the original path", () => {

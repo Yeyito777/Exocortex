@@ -33,7 +33,7 @@ selects another daemon without moving client-side UI operations to that host.
   Tasks panel
 - [Delegation models](delegation-models.md)
 - [Local links](local-links.md)
-- [Inline images](inline-images.md)
+- [Inline images](inline-images.md), and attached `.ansi` drawings
 - [Video attachments](video-attachments.md): attach videos, play them inline in st
 - [Macros](macros.md)
 - [Update status](update-status.md)

@@ -1,7 +1,8 @@
 # Inline images
 
 Conversation history shows two kinds of images inline: images a model attaches
-to its message with the `attach` tool, and images the user pasted.
+to its message with the `attach` tool, and images the user pasted. The tool also
+attaches `.ansi` [drawings](#drawings), shown as text.
 
 ## Availability
 
@@ -65,6 +66,35 @@ what it covered. In st the thumbnail under the history cursor is tinted
 (`V=1`), also while the viewer is open. The history projection adds `imageId`
 (sha256), `width`, and `height` to pasted `ImageAttachment`s so they stay
 fetchable after the payload is compacted.
+
+## Drawings
+
+`attach` and `send_user_message` also take `.ansi` files (up to 256 KB):
+terminal output, read as a [scratchpad.ansi](scratchpad.md) is. The chat shows
+one as drawn, in character cells at its own size, cut to the chat's width; any
+terminal can show it. Enter or a click opens it in the viewer.
+
+It **follows its file**: writing the file again changes what the chat shows, so
+a script can animate it. A file attached again in the same chat is followed by
+its newest message only; the earlier ones, and any whose file is gone, show the
+copy made when they were attached.
+
+- **Stored** (`daemon/src/drawing-attachments.ts`): the copy
+  (`<sha256>.ansi`) and a PNG of it. The `ImageRef` is that PNG's, with
+  `drawing: DrawingRef` (the copy, the size in cells, the file), so the phone
+  app and older clients show the picture. A push to the owner's phone carries
+  the picture too, and the model's receipt names it. ImageMagick draws it; without
+  it the picture has colors and blocks but a bar for each character.
+- **Sent** (`daemon/src/drawing-files.ts`): a client names the drawings on
+  screen (`watch_drawings`), and gets each as `attached_drawing`, again
+  whenever its file changes. As with scratchpads there is no set rate: the
+  client answers each with `drawings_shown` once it is on screen, and two
+  unanswered ones hold back the next.
+- **Shown** (`tui/src/attacheddrawings.ts`): history keeps its rows, and the
+  frame writes what the drawing holds now into the ones on screen, so an
+  animation never lays history out again. A drawing that gets taller gets its
+  rows at once; one that stays shorter for a second gives them back. Its rows
+  are text: the cursor, selections, search and yanks work on them.
 
 ## Pasting images
 

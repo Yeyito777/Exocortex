@@ -247,6 +247,22 @@ export interface ImageRef {
    * Older clients still see the preview.
    */
   video?: VideoRef;
+  /** Picture of an .ansi drawing. Clients that can draw character cells show the drawing itself. */
+  drawing?: DrawingRef;
+}
+
+/** An attached .ansi file (docs/inline-images.md). */
+export interface DrawingRef {
+  /** sha256 (hex) of the copy stored when it was attached. */
+  id: string;
+  sizeBytes: number;
+  /** Size in character cells when it was attached. */
+  width: number;
+  height: number;
+  /** The file itself on the daemon's host: the chat shows what it holds now, while it is there. Empty in an imported chat. */
+  path: string;
+  /** When it was attached: only a file's newest attachment in a chat follows it. */
+  attachedAt: number;
 }
 
 /** Containers the attach tool keeps as videos; an animated GIF plays as one. */

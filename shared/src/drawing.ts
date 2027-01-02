@@ -1,22 +1,20 @@
 /**
- * A scratchpad.ansi (docs/scratchpad.md): read as a terminal would show it,
- * onto a grid that grows with what is written, then drawn back row by row.
+ * An .ansi drawing (a scratchpad.ansi, docs/scratchpad.md, or an attached one,
+ * docs/inline-images.md): read as a terminal would show it, onto a grid that
+ * grows with what is written.
  *
  * Characters, colors, text styles and cursor moves work; a line never wraps.
  * Whatever could reach past the grid (titles, links, images, modes) is
- * dropped, so a drawing only ever fills its own cells. Cells and colors left
- * alone take the app's own text color and background.
+ * dropped, so a drawing only ever fills its own cells.
  */
 
-import { terminalColorLevel, theme } from "./theme";
-import { adaptAnsiTruecolor } from "./terminalcolors";
 import { nextGrapheme } from "./textwidth";
 
 /** Cursor moves past these stop there. */
 const MAX_COLS = 1000;
 const MAX_ROWS = 2000;
 
-interface Style {
+export interface DrawingStyle {
   /** SGR parameters, "" for the default. */
   fg: string;
   bg: string;
@@ -24,22 +22,22 @@ interface Style {
   attrs: string;
 }
 
-interface Cell {
+export interface DrawingCell {
   text: string;
   /** 0 is the second column of a wide character. */
   width: 0 | 1 | 2;
-  style: Style;
+  style: DrawingStyle;
 }
 
 export interface Drawing {
   width: number;
   height: number;
   /** By row, then column; what was never written, or erased, is undefined. */
-  rows: Array<Array<Cell | undefined> | undefined>;
+  rows: Array<Array<DrawingCell | undefined> | undefined>;
 }
 
-const PLAIN: Style = { fg: "", bg: "", attrs: "" };
-const BLANK: Cell = { text: " ", width: 1, style: PLAIN };
+const PLAIN: DrawingStyle = { fg: "", bg: "", attrs: "" };
+export const BLANK_CELL: DrawingCell = { text: " ", width: 1, style: PLAIN };
 /** Text styles by the SGR parameter that turns them on, and the ones each "off" parameter ends. */
 const ATTRS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 21, 53];
 const ATTRS_OFF: Record<number, number[]> = { 22: [1, 2], 23: [3], 24: [4, 21], 25: [5, 6], 27: [7], 28: [8], 29: [9], 55: [53] };
@@ -80,7 +78,7 @@ function sgrParams(source: string): number[] {
   return params;
 }
 
-function withSgr(style: Style, source: string): Style {
+function withSgr(style: DrawingStyle, source: string): DrawingStyle {
   let { fg, bg, attrs } = style;
   const params = sgrParams(source);
   for (let i = 0; i < params.length; i++) {
@@ -123,7 +121,7 @@ export function parseDrawing(content: string): Drawing {
     col = Math.max(0, Math.min(MAX_COLS, toCol));
   };
   /** Empty columns `from` up to `to`, with any wide character they cut through. */
-  const erase = (cells: Array<Cell | undefined> | undefined, from: number, to: number) => {
+  const erase = (cells: Array<DrawingCell | undefined> | undefined, from: number, to: number) => {
     if (!cells || from >= cells.length) return;
     if (cells[from]?.width === 0) cells[from - 1] = undefined;
     if (cells[to]?.width === 0) cells[to] = undefined;
@@ -207,28 +205,7 @@ export function parseDrawing(content: string): Drawing {
   return { width: rows.reduce((widest, cells) => Math.max(widest, cells?.length ?? 0), 0), height, rows };
 }
 
-const sgr = (params: string) => params ? `\x1b[${params}m` : "";
-
-/** One row of the drawing, its first `width` columns, ending in the default style. */
-export function drawingRow(drawing: Drawing, row: number, width: number): string {
-  const cells = drawing.rows[row] ?? [];
-  const plainBg = theme.appBg || "\x1b[49m";
-  let out = "";
-  let on: Style | null = null;
-  for (let col = 0; col < width; col++) {
-    let cell = cells[col] ?? BLANK;
-    if (cell.width === 0) continue;
-    if (col + cell.width > width) cell = { ...BLANK, style: cell.style };  // half of a wide character
-    const { style } = cell;
-    if (style !== on) {
-      if (!on || style.attrs !== on.attrs) out += `${theme.reset}${sgr(style.attrs)}${sgr(style.fg) || theme.text}${sgr(style.bg) || plainBg}`;
-      else {
-        if (style.fg !== on.fg) out += sgr(style.fg) || theme.text;
-        if (style.bg !== on.bg) out += sgr(style.bg) || plainBg;
-      }
-      on = style;
-    }
-    out += cell.text;
-  }
-  return adaptAnsiTruecolor(out, terminalColorLevel) + theme.reset;
+/** `80×32 cells, 90 KB`: what a model or a caption says about an attached one. */
+export function describeDrawing(drawing: { width: number; height: number; sizeBytes: number }): string {
+  return `${drawing.width}×${drawing.height} cells, ${Math.max(1, Math.round(drawing.sizeBytes / 1024))} KB`;
 }

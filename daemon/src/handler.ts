@@ -142,6 +142,7 @@ import { shellRunnerOwners } from "./tools/shell-runner";
 import { currentCodexServer } from "./providers/openai/codex/server";
 import { isAppCommand, StartupGate } from "./startup-gate";
 import { isDrawingHash } from "@exocortex/shared/scratchpad";
+import { createDrawingFiles } from "./drawing-files";
 import { createScratchpadIndex, setActiveScratchpadIndex } from "./scratchpad";
 import { conversationWorkspacesDir } from "@exocortex/shared/paths";
 import { DISPLAY_BLOCKS_RESPONSE_BYTES, HISTORY_PAGE_BYTE_BUDGET, INITIAL_HISTORY_TURNS, MAX_DISPLAY_BLOCK_RANGES, MAX_HISTORY_REQUEST_TURNS, buildHistoryUpdatedEvents, isValidHistoryViewport, isValidInitialBackfill, compactHistoryImages, pageDisplayHistory, type HistoryViewport, type HistoryWindowOptions } from "./history-pagination";
@@ -278,7 +279,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     forgetClientPresence(client.id);
     copyRecords.get(client)?.clear();
     copyRecords.delete(client);
+    attachedDrawings.forget(client);
   }) : () => {};
+  /** The attached .ansi drawings each client has on screen. */
+  const attachedDrawings = createDrawingFiles<ConnectedClient>({ send: (client, event) => server.sendTo(client, event) });
   /** Until startup recovery is done (startQueueDelivery), queued messages, turns and app clients' commands wait. */
   const startup = new StartupGate();
   if (!options.holdQueueDeliveryUntilReady) startup.open();
@@ -5694,6 +5698,12 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
 
       case "drawings_shown":
         if (client.capabilities.has("drawings-shown") && Array.isArray(cmd.convIds)) drawingsShown(client, cmd.convIds);
+        if (Array.isArray(cmd.keys)) attachedDrawings.shown(client, cmd.keys);
+        break;
+
+      case "watch_drawings":
+        // It names files: for the owner's own clients only.
+        if (!client.app && !client.providerProxyLink && Array.isArray(cmd.drawings)) attachedDrawings.watch(client, cmd.drawings);
         break;
 
       case "resources_breakdown":
@@ -5913,6 +5923,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       for (const { timer } of drawingsTold.values()) if (timer) clearTimeout(timer);
       drawingsTold.clear();
       scratchpads.stop();
+      attachedDrawings.stop();
       setActiveScratchpadIndex(null);
       unsubscribeConnectivity();
       setApiKeyUsageRecordedListener(null);

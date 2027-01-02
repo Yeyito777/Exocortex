@@ -1544,12 +1544,35 @@ export interface ResourcesBreakdownCommand {
 
 /**
  * From drawings-shown clients: the conversation of each scratchpad_updated
- * with `ack` now dealt with. A few unanswered ones hold back the next, so a
- * script's drawings come as fast as the client shows them and never pile up.
+ * with `ack`, and the key of each attached_drawing, now dealt with. A few
+ * unanswered ones hold back the next, so a script's drawings come as fast as
+ * the client shows them and never pile up.
  */
 export interface DrawingsShownCommand {
   type: "drawings_shown";
   convIds: string[];
+  keys?: string[];
+}
+
+/**
+ * The attached .ansi drawings (DrawingRef) a client wants now, replacing the
+ * ones it named before: each comes as `attached_drawing`, again whenever its
+ * file changes, until the client no longer names it.
+ */
+export interface WatchDrawingsCommand {
+  type: "watch_drawings";
+  drawings: WatchedDrawing[];
+}
+
+export interface WatchedDrawing {
+  /** The client's own name for it. */
+  key: string;
+  /** `DrawingRef.id`: the stored copy, shown while there is no file. */
+  id: string;
+  /** `DrawingRef.path`, to follow the file. */
+  path?: string;
+  /** The hash of what the client already has. */
+  have?: string;
 }
 
 export type ClaudeAccountState =
@@ -1939,6 +1962,7 @@ export type Command =
   | AccountsCommand
   | ResourcesBreakdownCommand
   | DrawingsShownCommand
+  | WatchDrawingsCommand
   | ConsumeUsageResetCommand
   | AnnounceResetCommand
   | LogoutCommand
@@ -2434,6 +2458,15 @@ export interface ScratchpadUpdatedEvent {
   hash?: string;
   /** To drawings-shown clients: answer with `drawings_shown` once this is on screen (or won't be). */
   ack?: true;
+}
+
+/** Answer to `watch_drawings`, and again when the file changes; `drawings_shown` answers it once it is on screen. */
+export interface AttachedDrawingEvent {
+  type: "attached_drawing";
+  key: string;
+  /** Null when neither the file nor the stored copy is there. */
+  content: string | null;
+  hash: string;
 }
 
 /**
@@ -3515,6 +3548,7 @@ export type Event =
   | MachineResourcesEvent
   | ResourcesBreakdownEvent
   | ScratchpadUpdatedEvent
+  | AttachedDrawingEvent
   | ScratchpadsEvent
   | AccountsEvent
   | UsageResetResultEvent

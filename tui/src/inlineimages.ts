@@ -25,7 +25,7 @@
 import { fitImageBox, INLINE_IMAGE_MAX_COLUMNS, INLINE_IMAGE_MAX_ROWS, type CellSize, type InlineImageBox } from "@exocortex/shared/history-images";
 export { fitImageBox, historyImageLimits, INLINE_IMAGE_MAX_COLUMNS, INLINE_IMAGE_MAX_ROWS, type CellSize, type InlineImageBox } from "@exocortex/shared/history-images";
 
-import type { ImageAttachment, ImageMediaType, ImageRef, VideoRef } from "./messages";
+import type { DrawingRef, ImageAttachment, ImageMediaType, ImageRef, VideoRef } from "./messages";
 import type { KittyImageData } from "./kittyimages";
 import type { TerminalImageMode, TerminalVideoSupport } from "./terminalgraphics";
 import { formatVideoDuration } from "@exocortex/shared/video";
@@ -54,6 +54,8 @@ export interface InlineImageSource {
   localBase64?: string;
   /** The image is this video's poster. */
   video?: VideoRef;
+  /** The image is a picture of this drawing, which is shown instead (attacheddrawings.ts). */
+  drawing?: DrawingRef;
 }
 
 /**
@@ -70,6 +72,7 @@ export function sourceFromRef(ref: ImageRef): InlineImageSource {
     sizeBytes: ref.sizeBytes,
     ...(ref.name ? { name: ref.name } : {}),
     ...(ref.video ? { video: ref.video } : {}),
+    ...(ref.drawing ? { drawing: ref.drawing } : {}),
   };
 }
 
@@ -162,6 +165,11 @@ export function inlineImageGeneration(): number {
 function changed(): void {
   generation++;
   onChange();
+}
+
+/** An attachment takes another number of history rows now. */
+export function inlineImageLayoutChanged(): void {
+  changed();
 }
 
 /**
@@ -615,7 +623,8 @@ function formatSize(bytes: number): string {
 
 /** Name (or type), size, and bytes: the viewer's title and what a yank of the image copies. */
 export function imageCaption(source: InlineImageSource): string {
-  const video = source.video;
+  const { video, drawing } = source;
+  if (drawing) return [source.name ?? "drawing", `${drawing.width}×${drawing.height}`].join(" · ");
   if (video) {
     const length = video.durationMs !== undefined ? formatVideoDuration(video.durationMs) : "--:--";
     if (video.mediaType.startsWith("audio/")) {

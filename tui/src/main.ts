@@ -75,6 +75,7 @@ import { createMessageMetadata, createPendingAI, type ImageAttachment, type Mess
 import { takeReplyTarget } from "./chatreply";
 import { bindWaitingDraft, keepRefusedDraft, showLoginRequired, takePendingAuthSend, takeSignedInBackgroundDraft, waitForSignIn } from "./pendingauth";
 import { handleEvent } from "./events";
+import { wantedDrawings } from "./attacheddrawings";
 import { queueIdFromRequestId, unqueueRequestId } from "./request-ids";
 import { ignoreStoppedStream, showStoppedLocally } from "./localstop";
 import { acceptChatPreview, currentChatPreview } from "./chatpreview";
@@ -531,13 +532,16 @@ const wasStopped = (wallMs: number, usedMs: number) => wallMs >= 10_000 && usedM
 
 /** Conversations of the scratchpad drawings that came since the last frame and want an answer. */
 const drawingsToShow: string[] = [];
+/** The same for attached drawings, by key. */
+const attachedDrawingsToShow: string[] = [];
 
 function performRender(): number {
   scheduleInstructionsPrefetch();
   const cpuBefore = PERFORMANCE_PROFILING_ENABLED ? cpuMs() : 0;
   const renderStartedAt = performance.now();
   const framePresented = stallSpan("render", renderFrames);
-  if (drawingsToShow.length > 0) daemon?.drawingsShown(drawingsToShow.splice(0));
+  if (drawingsToShow.length > 0 || attachedDrawingsToShow.length > 0) daemon?.drawingsShown(drawingsToShow.splice(0), attachedDrawingsToShow.splice(0));
+  daemon?.watchDrawings(wantedDrawings());
   switchedDrafts.observePrompt(promptDrafts, state);
   const renderMs = performance.now() - renderStartedAt;
   // A page that landed before the history had a layout keeps paging from its first frame.
@@ -653,6 +657,7 @@ function renderDelayForEvent(event: Event): number {
     case "tool_outputs_loaded":
     // A script's drawing: the daemon sends the next once this frame is out.
     case "scratchpad_updated":
+    case "attached_drawing":
       return 0;
     default:
       return FRAME_DELAY_MS;
@@ -881,6 +886,7 @@ const requestedVoice = new Set<string>();
 function onDaemonEvent(event: Event): void {
   const eventStartedAt = PERFORMANCE_PROFILING_ENABLED ? performance.now() : 0;
   if (event.type === "scratchpad_updated" && event.ack) drawingsToShow.push(event.convId);
+  if (event.type === "attached_drawing") attachedDrawingsToShow.push(event.key);
   let interruptedDictation = false;
   if (event.type === "ssh_status" && event.state === "connected" && event.switched) {
     voiceTranscripts.clear();

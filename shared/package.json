@@ -14,6 +14,8 @@
     "./messages": "./src/messages.ts",
     "./voice-audio": "./src/voice-audio.ts",
     "./scratchpad": "./src/scratchpad.ts",
+    "./drawing": "./src/drawing.ts",
+    "./textwidth": "./src/textwidth.ts",
     "./generation-throughput": "./src/generation-throughput.ts",
     "./daybreak": "./src/daybreak.ts",
     "./goals": "./src/goals.ts",

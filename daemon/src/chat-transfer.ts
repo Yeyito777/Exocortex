@@ -50,7 +50,10 @@ function chatEntry(message: StoredMessage, source: Conversation): ChatEntry | nu
     return { ...base, type: "reaction", reaction: metadata.reaction };
   }
   const sent: SentMessageInfo = metadata?.sent ? structuredClone(metadata.sent) : { route: "chat" };
-  for (const image of sent.images ?? []) if (image.video) image.video.path = "";
+  for (const image of sent.images ?? []) {
+    if (image.video) image.video.path = "";
+    if (image.drawing) image.drawing.path = "";
+  }
   return { ...base, type: "sent", sent };
 }
 

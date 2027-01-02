@@ -5,7 +5,7 @@
  * drawn read-only at the bottom of the right-hand column, below the Tasks and
  * Subscriptions cards (or at its top without them).
  *
- * A scratchpad.ansi is shown in the card as drawn (scratchpaddrawing.ts), at
+ * A scratchpad.ansi is shown in the card as drawn (drawing.ts), at
  * its own size, cut to the space there is; the wheel scrolls one taller than
  * that. A click shrinks it to the height of a collapsed card, and again shows all
  * of it; each conversation keeps that like a fold (sidecards.ts).
@@ -41,7 +41,7 @@ import {
   type TaskPanelRender,
 } from "./activitypanel";
 import { isDrawingHash } from "@exocortex/shared/scratchpad";
-import { drawingRow, parseDrawing, type Drawing } from "./scratchpaddrawing";
+import { drawingRow, parseDrawing, type Drawing } from "./drawing";
 import { collapseOtherExpansions, isCardFolded, isDrawingShrunk, toggleDrawingShrunk } from "./sidecards";
 import { focusedConversation, type RenderState } from "./state";
 import { sliceByWidth, termWidth } from "./textwidth";

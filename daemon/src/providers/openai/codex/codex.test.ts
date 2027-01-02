@@ -422,8 +422,10 @@ describe("Codex prompt planning", () => {
     const named = (key: string) => [{ name: "t", description: "", input_schema: { type: "object", properties: { [key]: { type: "string" } } } }] as unknown as typeof tools;
     expect(codexShape("system", named("description"))).not.toBe(codexShape("system", named("other")));
 
-    // Dec 21 2026: marks without a shape, whose exo tool named Opus 5.5 as its example.
-    const before = JSON.parse(JSON.stringify(tools).replace("claude-opus-5-6", "claude-opus-5-5")) as typeof tools;
+    // Dec 21 2026: marks without a shape, whose exo tool named Opus 5.5 as its example (and attach took no drawings).
+    const before = JSON.parse(JSON.stringify(tools).replace("claude-opus-5-6", "claude-opus-5-5")
+      .replace(" or .ansi drawings to", " to").replaceAll("Image, audio, video or .ansi", "Image, audio or video")
+      .replace(" An .ansi file is shown as drawn, in character cells, and live: rewriting it changes what the user sees.", "")) as typeof tools;
     expect(before).not.toEqual(tools);
     const plan = planCodexThread(at(before), cwd, "system", tools);
     expect(plan.resume?.threadId).toBe("worded");
@@ -473,7 +475,7 @@ describe("Codex prompt planning", () => {
     for (const tool of previous) {
       const props = tool.input_schema.properties as Record<string, { description: string }>;
       const field = props.paths ?? props.attachments;
-      field.description = field.description.replace("Image, audio or video", "Image or video");
+      field.description = field.description.replace("Image, audio, video or .ansi", "Image or video");
     }
     const fp = codexFingerprint("system", previous);
     setThreadHead("earlier", "head");

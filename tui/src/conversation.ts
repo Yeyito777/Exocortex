@@ -23,6 +23,7 @@ import {
   type InlineImageSource,
   type VideoCaptionSlot,
 } from "./inlineimages";
+import { drawingHistoryRow, drawingSize, placeDrawing, type DrawingRowAnchor } from "./attacheddrawings";
 import { chatViewActive, focusedConversation, isActiveConversationLoading, isStreaming, type RenderState } from "./state";
 import { conversationById } from "./sidebar/state";
 import { voiceText } from "./messages";
@@ -411,6 +412,8 @@ export interface RenderLineAnchor {
   images?: Array<{ layout: HistoryImageLayout; row: number }>;
   /** Columns where Enter or a click on this row (a thumbnail, a strip's `› +N`) opens an image. */
   openImages?: InlineImageHit[];
+  /** An attached drawing's row, which the frame keeps up to date (attacheddrawings.ts). */
+  drawing?: DrawingRowAnchor;
   /** A videos' caption row: where each caption sits. */
   videoCaptions?: VideoCaptionSlot[];
   /** A day divider's date: used to clip the rule beside the Tasks panel (dayDivider). */
@@ -1210,7 +1213,37 @@ export function buildMessageLines(
    * There is no caption row; the viewer shows each image's name and size.
    */
   const pushImages = (images: readonly HistoryImage[], segment: "assistant_image" | "user_image") => {
-    if (!inlineImagesActive() || images.length === 0) return;
+    if (!inlineImagesActive()) return;
+    for (let from = 0; from < images.length;) {
+      if (images[from].source.drawing) {
+        pushDrawing(images[from++]);
+        continue;
+      }
+      const next = images.findIndex((image, index) => index > from && image.source.drawing);
+      const to = next < 0 ? images.length : next;
+      pushPictures(images.slice(from, to), segment);
+      from = to;
+    }
+  };
+
+  /** An attached .ansi drawing after a blank row, at its own size up to the chat's width. */
+  const pushDrawing = ({ source, owner, index }: HistoryImage) => {
+    const ref = source.drawing!;
+    const cols = Math.max(1, availableWidth - ASSISTANT_IMAGE_INDENT);
+    const rows = placeDrawing(ref, state.convId);
+    const hits = [{ start: ASSISTANT_IMAGE_INDENT, end: ASSISTANT_IMAGE_INDENT + Math.min(cols, drawingSize(ref).width), target: { images: [source], index: 0 } }];
+    pushLine("", owner, "assistant_image", index);
+    for (let row = 0; row < rows; row++) {
+      const drawing = { ref, row, col: ASSISTANT_IMAGE_INDENT, cols };
+      const { line, copy } = drawingHistoryRow(drawing);
+      pushAnchoredLine(line, false, "", owner, "assistant_image", index, row, copy);
+      const anchor = lineAnchors[lineAnchors.length - 1];
+      anchor.drawing = drawing;
+      anchor.openImages = hits;
+    }
+  };
+
+  const pushPictures = (images: readonly HistoryImage[], segment: "assistant_image" | "user_image") => {
     const owner = images[0].owner;
     const placeAt = (width: number) => segment === "user_image"
       ? bubbleSide === "left" ? USER_BUBBLE_MARGIN : Math.max(0, availableWidth - USER_IMAGE_RIGHT_MARGIN - width)
@@ -1256,7 +1289,7 @@ export function buildMessageLines(
 
   const pushAgentMargin = (msg: Message) => {
     // An inline image occupies its rows even when the terminal cells are blank.
-    if (lines.length && ((chatView && lineAnchors.at(-1)?.images) || !isVisuallyBlankLine(lines.at(-1)!))) {
+    if (lines.length && ((chatView && (lineAnchors.at(-1)?.images || lineAnchors.at(-1)?.drawing)) || !isVisuallyBlankLine(lines.at(-1)!))) {
       pushLine("", msg, "sent_margin_top");
     }
   };

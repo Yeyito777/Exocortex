@@ -135,6 +135,16 @@ export function findStoredVideo(id: string): { path: string; mediaType: VideoRef
   return null;
 }
 
+/** Where the copy of an attached .ansi drawing lives (drawing-attachments.ts puts it there). */
+export function storedDrawingPath(id: string): string {
+  return join(attachmentsDir(), `${id}.ansi`);
+}
+
+export function findStoredDrawing(id: string): string | null {
+  const path = isImageId(id) ? storedDrawingPath(id) : null;
+  return path && existsSync(path) ? path : null;
+}
+
 /** Locate a stored image by id. */
 export function findStoredImage(id: string): StoredImage | null {
   if (!isImageId(id)) return null;
@@ -225,16 +235,21 @@ export async function storeImageFile(path: string, name = basename(path)): Promi
   };
 }
 
+/** Where the stored image of a picture is, whatever it is a picture of. */
+export function storedImagePath(ref: ImageRef): string {
+  return storedPath(ref.id, ref.mediaType);
+}
+
 /** Copy stored attachments referenced by an export into `destination`. */
 export function copyStoredImages(ids: Iterable<string>, destination: string): string[] {
   const copied: string[] = [];
   for (const id of new Set(ids)) {
-    const stored = findStoredImage(id) ?? findStoredVideo(id);
+    const stored = findStoredImage(id)?.path ?? findStoredVideo(id)?.path ?? findStoredDrawing(id);
     if (!stored) continue;
     mkdirSync(destination, { recursive: true, mode: 0o700 });
-    const target = join(destination, basename(stored.path));
-    copyFileSync(stored.path, target);
-    copied.push(basename(stored.path));
+    const target = join(destination, basename(stored));
+    copyFileSync(stored, target);
+    copied.push(basename(stored));
   }
   return copied;
 }

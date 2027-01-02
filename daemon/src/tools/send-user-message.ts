@@ -13,6 +13,7 @@
 
 import type { ImageRef } from "../messages";
 import { SEND_USER_MESSAGE_TOOL } from "@exocortex/shared/messages";
+import { storedImagePath } from "../attachments";
 import { storeAttachmentFile } from "../video-attachments";
 import { MAX_ATTACH_IMAGES, resolveAttachPath } from "./attach";
 import { toolTextSource } from "./tool-text";
@@ -56,7 +57,7 @@ export const sendUserMessage: Tool = {
         type: "array",
         items: { type: "string" },
         maxItems: MAX_ATTACH_IMAGES,
-        description: "Image, audio or video file paths to show with it.",
+        description: "Image, audio, video or .ansi file paths to show with it.",
       },
       reply_to: {
         type: "string",
@@ -91,7 +92,7 @@ export const sendUserMessage: Tool = {
     if (raw !== undefined && (!Array.isArray(raw) || raw.some(path => typeof path !== "string" || !path.trim()))) {
       return { output: "attachments must be an array of file paths.", isError: true };
     }
-    const paths = (raw as string[] | undefined ?? []).map(path => resolveAttachPath(path.trim(), context.cwd));
+    let paths = (raw as string[] | undefined ?? []).map(path => resolveAttachPath(path.trim(), context.cwd));
     if (paths.length > MAX_ATTACH_IMAGES) return { output: `At most ${MAX_ATTACH_IMAGES} attachments per message.`, isError: true };
     const images: ImageRef[] = [];
     const failures: string[] = [];
@@ -106,6 +107,8 @@ export const sendUserMessage: Tool = {
     }
     if (failures.length > 0) return { output: `Nothing was sent.\n${failures.map(line => `- ${line}`).join("\n")}`, isError: true };
     if (signal?.aborted) return { output: "Interrupted; nothing was sent.", isError: true };
+    // A phone gets the picture of a drawing.
+    paths = paths.map((path, i) => images[i].drawing ? storedImagePath(images[i]) : path);
     const sent = await context.sendUserMessage({
       text,
       images,

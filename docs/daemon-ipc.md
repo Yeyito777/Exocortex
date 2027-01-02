@@ -368,6 +368,12 @@ answers each with `drawings_shown` (`convIds`, one entry per drawing) once it is
 on screen; without answers it gets one a second. See
 [Scratchpad](scratchpad.md).
 
+`watch_drawings` names the attached `.ansi` drawings a client has on screen,
+replacing the ones it named before (a `key` of its own, `id` and `path` from
+`ImageRef.drawing`, and the hash it has). Each comes as `attached_drawing`, again whenever its file
+changes, and the client answers with its key in `drawings_shown.keys`. Apps
+can't use it. See [Inline images](inline-images.md#drawings).
+
 ## Sending a prompt exactly once
 
 A `send_message` can be lost with its connection: a daemon restart or a dropped

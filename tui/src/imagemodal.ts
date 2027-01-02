@@ -13,9 +13,12 @@
  * stays placed under the video (z=2 and 3), so nothing flashes until the
  * first frame, and a transport row under it shows time, progress and keys.
  * Elsewhere the poster shows with a line saying how to open the file.
+ *
+ * An .ansi drawing shows as itself, cut to the screen.
  */
 
 import type { KeyEvent } from "./input";
+import { attachedDrawingRow, drawingSize } from "./attacheddrawings";
 import { moveTo } from "./frame";
 import {
   fitImageBox,
@@ -34,7 +37,7 @@ import type { KittyPlacement } from "./kittyimages";
 import type { TerminalImageMode } from "./terminalgraphics";
 import { placementIdFor, type ScreenRect } from "./historyimages";
 import { theme } from "./theme";
-import { termWidth, truncateToWidth } from "./textwidth";
+import { termWidth, truncateToWidth, visibleLength } from "./textwidth";
 import { videoCaptionText, videoFor, videoImageFor } from "./videoplayer";
 
 const MARGIN_COLUMNS = 2;
@@ -75,7 +78,7 @@ export function handleImageModalKey(key: Readonly<KeyEvent>, state?: ImageModalS
  * after the cursor stays a moment, so passing over images fetches nothing.
  */
 export function prefetchViewerImage(source: InlineImageSource | null, totalRows: number, totalCols: number, cell: CellSize, mode: TerminalImageMode): void {
-  const key = source && mode === "kitty" ? `viewer:${source.imageId}:${totalRows}x${totalCols}:${cell.width}x${cell.height}` : null;
+  const key = source && !source.drawing && mode === "kitty" ? `viewer:${source.imageId}:${totalRows}x${totalCols}:${cell.width}x${cell.height}` : null;
   fetchWhenResting(key, () => {
     const layout = source ? imageModalLayout(source, totalRows, totalCols, cell, mode) : null;
     if (source && layout) kittyPreview(source, layout.box);
@@ -91,7 +94,7 @@ export interface ImageModalLayout {
 }
 
 export function imageModalLayout(
-  source: Pick<InlineImageSource, "width" | "height"> & Partial<Pick<InlineImageSource, "video">>,
+  source: Pick<InlineImageSource, "width" | "height"> & Partial<Pick<InlineImageSource, "video" | "drawing">>,
   totalRows: number,
   totalCols: number,
   cell: CellSize,
@@ -103,7 +106,8 @@ export function imageModalLayout(
   let maxRows = totalRows - MARGIN_ROWS * 2 - extraRows;
   if (maxColumns < 1 || maxRows < 1) return null;
   if (mode !== "kitty") maxRows = Math.min(maxRows, Math.floor(MAX_HALFBLOCK_CELLS / maxColumns));
-  const box = fitImageBox(source, maxColumns, maxRows, cell);
+  const drawing = source.drawing && drawingSize(source.drawing);
+  const box = drawing ? { cols: Math.min(maxColumns, drawing.width), rows: Math.min(maxRows, drawing.height) } : fitImageBox(source, maxColumns, maxRows, cell);
   const width = box.cols + EXTRA_COLUMNS;
   const height = box.rows + extraRows;
   return {
@@ -158,7 +162,12 @@ export function renderImageModal(
   let body: string[] = Array.from({ length: box.rows }, () => "");
   const placements: KittyPlacement[] = [];
   let status = "";
-  if (mode === "kitty") {
+  if (source.drawing) {
+    body = body.map((_, index) => {
+      const line = attachedDrawingRow(source.drawing!, index, box.cols);
+      return line + theme.sidebarBg + " ".repeat(Math.max(0, box.cols - visibleLength(line)));
+    });
+  } else if (mode === "kitty") {
     let preview = kittyPreview(source, box, { urgent: true });
     // Until the full-size preview arrives (a round trip over SSH), stretch the
     // thumbnail the terminal already holds over the box.
@@ -203,7 +212,7 @@ export function renderImageModal(
 
   // Once this image has loaded, fetch the next one so paging is instant (also over SSH).
   const next = state.images[state.index + 1];
-  const nextLayout = !status && next ? imageModalLayout(next, totalRows, totalCols, cell, mode) : null;
+  const nextLayout = !status && next && !next.drawing ? imageModalLayout(next, totalRows, totalCols, cell, mode) : null;
   if (nextLayout && mode === "kitty") kittyPreview(next, nextLayout.box);
   else if (nextLayout && mode === "halfblock") rgbaPreview(next, nextLayout.box);
 
