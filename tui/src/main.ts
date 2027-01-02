@@ -1395,12 +1395,10 @@ function openConversation(convId: string, input: "keyboard" | "mouse"): void {
   if (state.convId && state.convId !== convId) viewCache.left(state.convId);
   // A conversation opened before paints from its copy; the open still goes
   // out, and its answer confirms or replaces the copy.
-  let cached = state.convId !== convId ? viewCache.view(convId, openingViewport(state).folded === true) : null;
+  const cached = state.convId !== convId ? viewCache.view(convId, openingViewport(state).folded === true) : null;
   const current = cached ? viewCache.isCurrent(cached) : false;
-  // The local daemon's answer is a few ms away: a stale copy would only flash.
-  if (!daemon.remoteAlias && !current) cached = null;
-  // Local loads land within a frame. Remote ones cross the network, so open
-  // the chat now and let its spinner cover the round trip.
+  // A local load without a copy usually lands within a frame or two. Remote
+  // ones cross the network, so open the chat now and let its spinner cover the round trip.
   if (daemon.remoteAlias && !cached) beginConversationLoad(state, convId, daemon);
   maybePrewarmOpenAI();
   const backfillTurns = copyBackfillTurns(state, convId, cached, current || !daemon.remoteAlias);

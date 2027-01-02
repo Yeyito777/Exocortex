@@ -26,7 +26,7 @@ import { shownPage } from "./shownentries";
 import { HistoryCache, type AnchorFill } from "./history-cache";
 import { btwRequestId, queueRequestId, restoreRequestId, turnRequestId, unqueueRequestId } from "./request-ids";
 import { SidebarCache } from "./sidebar-cache";
-import { ViewCache, ViewCacheStore, viewCacheDir } from "./viewcache";
+import { LOCAL_TIMING, ViewCache, ViewCacheStore, viewCacheDir } from "./viewcache";
 import { transcribeLocally } from "./local-transcription";
 import { ClientExecutor, clientInstallId } from "@exocortex/shared/command-exec";
 import {
@@ -175,8 +175,8 @@ export class DaemonClient {
   private queueImages = new Map<string, string[]>();
   private queueResyncSettlements: Set<string> | null = null;
   private readonly sidebarCache = new SidebarCache(alias => `${viewCacheDir(alias)}.sidebar`);
-  /** The local daemon's opened conversations, in memory. */
-  private readonly localViewCache = new ViewCache(new ViewCacheStore(null), undefined, undefined, false);
+  /** The local daemon's opened conversations. */
+  private readonly localViewCache: ViewCache;
   /** Opened conversations kept on disk, per SSH alias (see viewcache.ts). */
   private readonly viewCaches = new Map<string, ViewCache>();
   private handler: EventHandler;
@@ -271,6 +271,8 @@ export class DaemonClient {
   ) {
     this.handler = handler;
     this.socketPath = overrideSocketPath ?? socketPath();
+    // Another daemon's conversations do not belong in this instance's directory.
+    this.localViewCache = new ViewCache(new ViewCacheStore(overrideSocketPath === undefined ? viewCacheDir(null) : null), LOCAL_TIMING);
     this.spawnSshProcess = transportOptions.spawnSshProcess ?? spawnSshProxy;
     this.sshProbeFallback = transportOptions.sshProbeFallback;
     this.dropSshMaster = transportOptions.dropSshMaster;
@@ -304,7 +306,7 @@ export class DaemonClient {
 
   /** On exit: copies kept current by pushes are written lazily; write them now. */
   flushViewCaches(): void {
-    for (const cache of this.viewCaches.values()) cache.store.flushSync();
+    for (const cache of [this.localViewCache, ...this.viewCaches.values()]) cache.store.flushSync();
     this.sidebarCache.flushSync();
   }
 
@@ -365,7 +367,7 @@ export class DaemonClient {
         const sidebarView = this.sidebarViewHint?.(null);
         this.writeCommand({ type: "client_capabilities", capabilities: CLIENT_CAPABILITIES, localTerminal: true, ...(sidebarView ? { sidebarView } : {}), ...this.scratchpadHashesField() });
         this.connectedViewCache = this.localViewCache;
-        this.connectedViewCache.connected(command => this.writeCommand(command));
+        this.connectedViewCache.connected(command => this.writeCommand(command), id => this.historyCache.release(id));
         // Report the queue state atomically with the flush. Input can enqueue a
         // command while the socket attempt is still in flight, so a pre-connect
         // queue snapshot would already be stale here.
@@ -1737,12 +1739,11 @@ export class DaemonClient {
       const pending = this.unresolvedTranscriptionCommands.get(command.reqId);
       if (pending) pending.attempts++;
     }
-    if (!this.sshAlias) this.localViewCache.sent(command);
-    else if (command.type === "load_conversation") {
-      const cache = this.viewCacheFor(this.sshAlias);
+    if (command.type === "load_conversation") {
+      const cache = this.viewCache;
       command = cache.prepare(command);
-      // A TUI that just started has no pages in memory: the kept ones still make it a delta.
-      const view = cache.view(command.convId, command.viewport?.folded === true);
+      // A TUI that just started has no pages in memory: the kept ones still make it a delta (over a link; locally the page is cheaper than its hashes).
+      const view = this.sshAlias ? cache.view(command.convId, command.viewport?.folded === true) : null;
       if (view && command.baseCopy === undefined) this.historyCache.seed(command, view.loaded, view.backfill);
       cache.sent(command);
     }

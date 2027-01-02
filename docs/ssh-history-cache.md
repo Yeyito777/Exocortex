@@ -1,17 +1,17 @@
-# SSH conversation history cache
+# Conversation history cache
 
-Over `/ssh` the TUI keeps two caches of conversation history: the opened
-conversations on disk, which make an open paint at once, and an in-memory
-transport cache, which makes the open's request cheap. Both are content-checked:
+The TUI keeps two caches of conversation history: the opened conversations on
+disk, which make an open paint at once, and, over `/ssh`, an in-memory transport
+cache, which makes the open's request cheap. Both are content-checked:
 neither can leave a stale transcript on screen.
 
 ## Opened conversations on disk
 
-`tui/src/viewcache.ts` keeps, per SSH alias, the opening page, initial
+`tui/src/viewcache.ts` keeps, per SSH alias and for the local daemon, the opening page, initial
 backfill and a running turn's live part (its pendingAI, without tool output)
 of the 256 most recently opened conversations (64 MiB at most, 8 MiB per
 conversation, least recently opened out first) in
-`config/runtime/ssh-view-cache/<alias>/`, as the daemon last sent them, with
+`config/runtime/ssh-view-cache/<alias>/` (`config/runtime/local-view-cache/`), as the daemon last sent them, with
 the history revision they were built at. The directory is the index: a file's
 name carries its conversation, revision and fold, its mtime the last open.
 Recent copies are also held parsed in memory (24 MiB; the 32 most recent are
@@ -25,9 +25,15 @@ same entry is shown, so the renderer's per-block caches still hit on a reopen;
 an answer is compared with the copy by identity first, by content only where
 the objects differ.
 
-A local TUI keeps copies too, in memory only: nothing is fetched ahead or kept
-current by the daemon for it, and only a copy known to be current is painted
-(the local answer is a few ms away).
+**A local TUI** does the same. Its daemon answers in 10–50 ms while the chat's
+pages are in the system's file cache, but one not read for hours comes off the
+disk in 150–400 ms (the owner's opens, Jan 2 2027), at which a switch does not
+feel instant. With no link to spare it fetches sooner (`LOCAL_TIMING`): a row on
+screen gets its copy 30 ms after the last one, the selection after 20 ms, a
+changed copy after 250 ms. Its loads name a watched copy but no entry hashes,
+which would cost more than the page. An open without a copy leaves the chat
+before it up until the answer.
+
 Older pages scrolled to are kept as well (the transport cache below, 8 MiB,
 without its deltas), so an unchanged chat left scrolled far up comes back
 whole on the first frame. Its open asks for the pages the copy has: with one
@@ -94,11 +100,11 @@ The TUI logs every switch that took 100 ms or more to show its conversation
 (all of them with `diagnostics.performanceProfiling`): `perf:
 conversation_switch {convId, input, copy, paintMs, messages}`, `copy` being
 what painted it: `current` or `stale` copy, one `prefetched` after the click,
-`none` (the answer) or `local`.
+`none` (the answer) or `local` (the answer of the local daemon).
 
 **Rows on screen.** With the recent copies fresh and nothing being fetched,
 the other conversations on the sidebar's screen get copies too: missing ones,
-and stale ones whose turn has ended. One at a time, 500 ms apart, unwatched,
+and stale ones whose turn has ended. One at a time, 500 ms apart (30 locally), unwatched,
 each once per revision. They count as last used a day ago, so chats opened
 since outlive them. On the owner's Mac 23 of 29 logged slow switches had no
 copy when they were clicked (Dec 23).
@@ -130,6 +136,19 @@ the answer confirms or replaces it. A daemon without `history-push` ignores
 the new fields and get the whole live part, with tool output, as before.
 
 ### Numbers
+
+Local, `perfbench/run-tui` `switch agents`, 211x45, two back-to-back pairs (p50 / worst ms
+from the press to the chat's first frame; the fixture's pages are all in memory, so this
+leaves out the disk, which is most of a cold open on the live database):
+
+| Open | Before | After |
+| --- | ---: | ---: |
+| Typical chat, first time | 12.7 / 25.7, 12.1 / 34.7 | 5.2 / 8.9, 4.7 / 12.4 |
+| Huge chat, first time | 23.2 / 41.9, 23.7 / 40.6 | 5.6 / 6.7, 5.8 / 11.1 |
+| Again | 3.4 / 8.9, 3.9 / 13.3 | 2.8 / 4.6, 3.4 / 5.3 |
+| Again, 10 agents at work | 3.7 / 6.9, 3.0 / 8.3 | 4.1 / 14.0, 3.4 / 10.9 |
+
+Over SSH:
 
 Real TUI (`scripts/dev/tui-stall-profile.ts --ssh --st`, 200x60) over the 100
 ms fake SSH link, against a worktree daemon with four synthetic 40-turn tool

@@ -46,6 +46,41 @@ describe("DaemonClient request-scoped events", () => {
     expect(writes).toHaveLength(sent);
   });
 
+  test("the local daemon's chats on screen are fetched ahead and its opened ones kept current", async () => {
+    const writes: any[] = [], events: any[] = [];
+    const client = new DaemonClient(event => events.push(event), "/tmp/local-copies.sock");
+    const internal = client as any;
+    internal.socket = { write: (value: string) => writes.push(JSON.parse(value)) };
+    internal._connected = true;
+    client.setViewCacheContext(() => ({
+      openConvId: "open", onScreen: () => ["open", "row"],
+      request: () => ({ turns: 5, backfillTurns: 0 }),
+      summary: () => ({ streaming: false }),
+    }));
+    const answer = (event: object) => internal.onData(JSON.stringify(event) + "\n");
+    const page = (convId: string, reqId: string, text: string, rest = {}) => answer({
+      type: "conversation_loaded", reqId, convId, historyRev: "e.1", entries: [{ type: "user", text, metadata: null }], ...rest });
+    internal.localViewCache.connected((command: Command) => internal.writeCommand(command));
+    expect(writes.at(-1)).toMatchObject({ type: "get_history_revisions" });
+    answer({ type: "history_revisions", reqId: writes.at(-1).reqId, revs: { row: "e.1" } });
+    await Bun.sleep(350);
+    expect(writes.at(-1)).toMatchObject({ type: "load_conversation", convId: "row", peek: true });
+    expect(writes.at(-1).watch).toBeUndefined();
+    page("row", writes.at(-1).reqId, "hello");
+    expect(events).toEqual([]);
+    const row = client.viewCache.view("row", false)!;
+    expect(client.viewCache.isCurrent(row)).toBe(true);
+    // Opening it has the daemon keep the copy current; the next open names that copy.
+    const reqId = client.loadConversation("row");
+    expect(writes.at(-1)).toMatchObject({ type: "load_conversation", convId: "row", watch: true });
+    expect(writes.at(-1)).not.toHaveProperty("cachedEntryHashes");
+    page("row", reqId, "hello", { copySeq: 3 });
+    expect(events.at(-1)).toMatchObject({ type: "conversation_loaded", reqId });
+    client.loadConversation("row");
+    expect(writes.at(-1)).toMatchObject({ baseCopy: 3 });
+    internal.localViewCache.disconnected();
+  });
+
   test("queue image reuse restores all bytes before editing and resyncs on a missing base", () => {
     const events: any[] = [];
     const client = new DaemonClient(event => events.push(event));

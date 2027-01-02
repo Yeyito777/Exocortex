@@ -1,5 +1,5 @@
 /**
- * Opening a conversation from its on-disk copy (viewcache.ts) over /ssh.
+ * Opening a conversation from its kept copy (viewcache.ts).
  *
  * The copy paints at once, as if the daemon had answered, a running turn's
  * live part included, and the open's real request goes out as before. Its

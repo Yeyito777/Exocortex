@@ -1,5 +1,5 @@
 /**
- * Opened conversations kept on disk over /ssh, so opening one paints at once.
+ * Opened conversations kept on disk, so opening one paints at once.
  * See docs/ssh-history-cache.md.
  *
  * Each file holds the canonical opening page of one conversation, its
@@ -76,8 +76,9 @@ interface StoredEntry {
   prefetchedOnly?: boolean;
 }
 
-/** The cache directory for one SSH alias. */
-export function viewCacheDir(alias: string): string {
+/** The cache directory for one SSH alias, or the local daemon's (null). */
+export function viewCacheDir(alias: string | null): string {
+  if (alias === null) return join(runtimeDir(), "local-view-cache");
   return join(runtimeDir(), "ssh-view-cache", encodeURIComponent(alias));
 }
 
@@ -121,7 +122,7 @@ export class ViewCacheStore {
   private bytes = 0;
 
   constructor(
-    /** Null keeps the views in memory alone (the local daemon's). */
+    /** Null keeps the views in memory alone. */
     readonly dir: string | null,
     private readonly limits: ViewCacheLimits = DEFAULT_VIEW_CACHE_LIMITS,
     private readonly writeDelayMs = WRITE_DELAY_MS,
@@ -553,6 +554,15 @@ const PEEK_TIMEOUT_MS = 30_000;
 /** How long the sidebar selection rests on a conversation before its copy is fetched: passing over rows fetches nothing. */
 const PREFETCH_DWELL_MS = 60;
 
+export interface ViewCacheTiming {
+  refreshDelayMs: number;
+  prefetchDwellMs: number;
+  onScreenDelayMs: number;
+}
+const REMOTE_TIMING: ViewCacheTiming = { refreshDelayMs: REFRESH_DELAY_MS, prefetchDwellMs: PREFETCH_DWELL_MS, onScreenDelayMs: ON_SCREEN_DELAY_MS };
+/** The local daemon has no link to spare: a copy costs it some milliseconds of a worker, so every row on screen has one within a second or two. */
+export const LOCAL_TIMING: ViewCacheTiming = { refreshDelayMs: 250, prefetchDwellMs: 20, onScreenDelayMs: 30 };
+
 interface TrackedLoad {
   convId: string;
   folded: boolean;
@@ -579,7 +589,7 @@ function compactLive(live: AIMessagePayload): AIMessagePayload {
 }
 
 /**
- * The session side of the cache for one remote route: which revisions are
+ * The session side of the cache for one route: which revisions are
  * current, which loads to record, the pushes that keep watched copies
  * current, and the background refreshes.
  */
@@ -618,17 +628,14 @@ export class ViewCache {
   private context: (() => ViewCacheContext) | null = null;
   private send: ((command: Command) => void) | null = null;
   private releaseHistory?: (reqId: string) => void;
+  private readonly timing: ViewCacheTiming;
 
   constructor(
     readonly store: ViewCacheStore,
-    private readonly refreshDelayMs = REFRESH_DELAY_MS,
-    private readonly prefetchDwellMs = PREFETCH_DWELL_MS,
-    /**
-     * Fetch copies ahead and have the daemon keep them current. Off for the
-     * local daemon: its answer is a few ms away, and that work would be its own.
-     */
-    private readonly ahead = true,
-  ) {}
+    timing: Partial<ViewCacheTiming> = {},
+  ) {
+    this.timing = { ...REMOTE_TIMING, ...timing };
+  }
 
   setContext(context: (() => ViewCacheContext) | null): void {
     this.context = context;
@@ -644,7 +651,6 @@ export class ViewCache {
     this.releaseHistory = releaseHistory;
     if (this.store.dir !== null) void this.store.warm(READ_AHEAD);
     const ids = this.store.ids();
-    if (ids.length === 0 && !this.ahead) return;
     this.revisionsReqId = `view_revs_${++this.nextReqId}_${Date.now()}`;
     this.revisionsAsked = new Set(ids.slice(0, 512));
     send({ type: "get_history_revisions", reqId: this.revisionsReqId, convIds: [...this.revisionsAsked] });
@@ -690,7 +696,7 @@ export class ViewCache {
    */
   selected(convId: string | null, folded?: boolean): void {
     // Ctrl-I can invalidate the selected copy without moving the pointer.
-    if (!this.ahead || (convId === this.prefetchWanted && (!convId || folded === this.prefetchFolded))) return;
+    if (convId === this.prefetchWanted && (!convId || folded === this.prefetchFolded)) return;
     this.prefetchWanted = convId;
     this.prefetchFolded = folded;
     if (this.prefetchTimer) clearTimeout(this.prefetchTimer);
@@ -700,7 +706,7 @@ export class ViewCache {
     this.prefetchTimer = setTimeout(() => {
       this.prefetchTimer = null;
       this.prefetch();
-    }, this.prefetchDwellMs);
+    }, this.timing.prefetchDwellMs);
     this.prefetchTimer.unref?.();
   }
 
@@ -795,7 +801,6 @@ export class ViewCache {
    * (its record needs no description), else the live part by content.
    */
   prepare(command: LoadCommand): LoadCommand {
-    if (!this.ahead) return command;
     const view = this.view(command.convId, command.viewport?.folded === true);
     const copySeq = view ? this.copySeqs.get(command.convId) : undefined;
     const { baseCopy: _base, liveBase: _live, ...plain } = command;
@@ -1105,11 +1110,11 @@ export class ViewCache {
     // same selection would loop on errors and oversized answers.
     const foldChanged = this.prefetchFolded !== undefined && this.prefetchFolded !== peek?.folded;
     if (this.prefetchWanted === convId ? foldChanged : selectedPeek) this.prefetch();
-    this.schedule(onScreen ? Math.min(ON_SCREEN_DELAY_MS, this.refreshDelayMs) : this.refreshDelayMs);
+    this.schedule(onScreen ? Math.min(this.timing.onScreenDelayMs, this.timing.refreshDelayMs) : undefined);
   }
 
-  private schedule(delayMs = this.refreshDelayMs): void {
-    if (!this.ahead || this.timer || !this.send || this.supported !== true) return;
+  private schedule(delayMs = this.timing.refreshDelayMs): void {
+    if (this.timer || !this.send || this.supported !== true) return;
     this.timer = setTimeout(() => {
       this.timer = null;
       this.refresh();

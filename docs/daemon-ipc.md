@@ -308,7 +308,7 @@ Ctrl+I and Ctrl+Shift+I at the bottom need no round trip. Other clients
 (the phone app, older TUIs) are unaffected.
 
 Every page carries `historyRev`, the conversation's history revision when it
-was built (see [SSH conversation history cache](ssh-history-cache.md)). A
+was built (see [conversation history cache](ssh-history-cache.md)). A
 client with the `history-revisions` capability gets `history_revisions`
 (`revs` by conversation id) whenever revisions change, coalesced to at most
 one push every 250 ms; `get_history_revisions { convIds }` answers the same
@@ -334,7 +334,7 @@ every 500 ms, each naming the `base` copy it applies to. A later load can name
 that copy with `baseCopy` instead of `cachedEntryHashes`/`liveBase`; its pages
 then come against the daemon's record of it, marked `baseCopy`. Running
 rounds' tool output comes from `load_tool_outputs`. See
-[SSH conversation history cache](ssh-history-cache.md).
+[conversation history cache](ssh-history-cache.md).
 
 With the `machine-resources` capability, the client gets `machine_resources`
 every 2 s while it is connected: the daemon's own machine's CPU %, RAM, GPU %

@@ -216,7 +216,7 @@ describe("on-disk view store", () => {
 
 function session(options: { summaries?: Record<string, { streaming: boolean }>; openConvId?: string | null; prefetchDwellMs?: number } = {}) {
   const store = new ViewCacheStore(tempDir());
-  const cache = new ViewCache(store, 1, options.prefetchDwellMs);
+  const cache = new ViewCache(store, { refreshDelayMs: 1, prefetchDwellMs: options.prefetchDwellMs ?? 60 });
   const sent: Command[] = [];
   const context: ViewCacheContext = {
     openConvId: options.openConvId ?? null,
@@ -480,7 +480,7 @@ describe("view cache session", () => {
   for (const reason of ["too large", "failed"] as const) {
     test(`a selected row's ${reason} prefetch waits for a new selection before retrying`, async () => {
       const store = new ViewCacheStore(null, { maxEntries: 2, maxBytes: 2048, maxEntryBytes: 1024 });
-      const cache = new ViewCache(store, 1, 1);
+      const cache = new ViewCache(store, { refreshDelayMs: 1, prefetchDwellMs: 1 });
       const loads: Extract<Command, { type: "load_conversation" }>[] = [];
       cache.setContext(() => ({
         openConvId: "open", request: () => ({ turns: 5, backfillTurns: 0 }), summary: () => ({ streaming: false }),
@@ -507,7 +507,7 @@ describe("view cache session", () => {
 
   test("fetches the copy of the conversation the sidebar selection rests on: once it rests, one at a time, unwatched, kept as used", async () => {
     const store = new ViewCacheStore(tempDir(), { maxEntries: 2, maxBytes: 64 * 1024 * 1024, maxEntryBytes: 8 * 1024 * 1024 });
-    const cache = new ViewCache(store, 1, 5);
+    const cache = new ViewCache(store, { refreshDelayMs: 1, prefetchDwellMs: 5 });
     const sent: Command[] = [];
     const prefetched: string[] = [];
     cache.setContext(() => ({
@@ -556,7 +556,7 @@ describe("view cache session", () => {
 
   test("while idle, fetches copies of the sidebar rows on screen: missing or stale ones, one at a time, once each", async () => {
     const store = new ViewCacheStore(tempDir());
-    const cache = new ViewCache(store, 1, 5);
+    const cache = new ViewCache(store, { refreshDelayMs: 1, prefetchDwellMs: 5 });
     const sent: Command[] = [];
     const landed: string[] = [];
     const streaming = new Set(["running"]);
@@ -644,7 +644,7 @@ describe("view cache session", () => {
   }
 
   test("a first start, with no copies at all, fetches ahead too", async () => {
-    const cache = new ViewCache(new ViewCacheStore(tempDir()), 1, 5);
+    const cache = new ViewCache(new ViewCacheStore(tempDir()), { refreshDelayMs: 1, prefetchDwellMs: 5 });
     const sent: Command[] = [];
     cache.setContext(() => ({
       openConvId: null, request: () => ({ turns: 5, viewport: { rows: 40, cols: 100, folded: true }, backfillTurns: 0 }),
@@ -875,7 +875,7 @@ describe("copies kept current by pushes", () => {
   async function sharedDirectory() {
     const dir = tempDir();
     const tui = (copySeq: number, pageEntries: DisplayEntry[], backfillEntries: DisplayEntry[]) => {
-      const cache = new ViewCache(new ViewCacheStore(dir, undefined, 60_000, 0), 1);
+      const cache = new ViewCache(new ViewCacheStore(dir, undefined, 60_000, 0), { refreshDelayMs: 1 });
       cache.setContext(() => ({ openConvId: null, request: () => ({ turns: 5, backfillTurns: 10 }), summary: () => ({ streaming: false }) }));
       cache.connected(() => {});
       cache.sent(cache.prepare(open("c", `${copySeq}`)));
