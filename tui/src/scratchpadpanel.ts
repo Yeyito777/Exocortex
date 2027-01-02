@@ -5,9 +5,10 @@
  * drawn read-only at the bottom of the right-hand column, below the Tasks and
  * Subscriptions cards (or at its top without them).
  *
- * A scratchpad.ansi is shown as drawn (scratchpaddrawing.ts), at its own size
- * and with nothing around it, cut to the space there is; the wheel scrolls one
- * taller than that, and Shift+click anywhere on it folds it.
+ * A scratchpad.ansi is shown in the card as drawn (scratchpaddrawing.ts), at
+ * its own size, cut to the space there is; the wheel scrolls one taller than
+ * that. A click shrinks it to the size of a collapsed card, and again shows all
+ * of it; each conversation keeps that like a fold (sidecards.ts).
  *
  * A scratchpad.md is a small markdown subset: `#` headings, `- [ ]` and `- [x]` to-dos, `-`
  * bullets and plain notes, with `**text**` in the warning colour and
@@ -41,7 +42,7 @@ import {
 } from "./activitypanel";
 import { isDrawingHash } from "@exocortex/shared/scratchpad";
 import { drawingRow, parseDrawing, type Drawing } from "./scratchpaddrawing";
-import { collapseOtherExpansions, isCardFolded } from "./sidecards";
+import { collapseOtherExpansions, isCardFolded, isDrawingShrunk, toggleDrawingShrunk } from "./sidecards";
 import { focusedConversation, type RenderState } from "./state";
 import { sliceByWidth, termWidth } from "./textwidth";
 import { hexToAnsi, theme } from "./theme";
@@ -78,8 +79,6 @@ export interface ScratchpadRender {
   maxScroll: number;
   /** A click changes the card: it is expanded, or collapsed with a line or part of one left out. */
   toggleable: boolean;
-  /** A scratchpad.ansi, unfolded: every cell is the drawing's own. */
-  drawn?: boolean;
 }
 
 /**
@@ -221,6 +220,10 @@ export function isScratchpadExpanded(state: RenderState): boolean {
 
 /** Expand the focused conversation's Scratchpad card (collapsing any other card), or collapse it. */
 export function toggleScratchpadExpansion(state: RenderState): void {
+  if (focusedDrawing(state)) {
+    toggleDrawingShrunk(state);
+    return;
+  }
   state.scratchpadExpansion = isScratchpadExpanded(state) || !state.convId
     ? null
     : { convId: state.convId, scroll: 0 };
@@ -229,7 +232,7 @@ export function toggleScratchpadExpansion(state: RenderState): void {
 
 /** Scroll the expanded card, or a drawing, by `delta` rows within what the last frame could show; true when it moved. */
 export function scrollScratchpad(state: RenderState, delta: number): boolean {
-  // A drawing has nothing to expand: this only holds its scroll.
+  // A drawing is all there unless shrunk: this only holds its scroll.
   if (state.convId && !isScratchpadExpanded(state) && focusedDrawing(state)) state.scratchpadExpansion = { convId: state.convId, scroll: 0 };
   const expansion = state.scratchpadExpansion;
   if (!expansion || !isScratchpadExpanded(state)) return false;
@@ -353,7 +356,7 @@ const scratchpadPanelCache = new WeakMap<RenderState, { key: unknown[]; panel: S
 export function renderScratchpadPanel(state: RenderState, chatWidth: number, maxHeight: number): ScratchpadRender | null {
   const key: unknown[] = [
     focusedDrawing(state) ?? focusedScratchpadLines(state), chatWidth, maxHeight, isScratchpadExpanded(state), state.scratchpadExpansion?.scroll,
-    isCardFolded(state, "scratchpad"), state.externalToolStyles, state.toolRegistry, theme.name,
+    isCardFolded(state, "scratchpad"), isDrawingShrunk(state), state.externalToolStyles, state.toolRegistry, theme.name,
   ];
   const cached = scratchpadPanelCache.get(state);
   if (cached && cached.key.every((value, index) => value === key[index])) return cached.panel;
@@ -362,14 +365,43 @@ export function renderScratchpadPanel(state: RenderState, chatWidth: number, max
   return panel;
 }
 
+/** A collapsed card's last row: how many lines it leaves out. */
+function moreRow(palette: PanelPalette, innerWidth: number, hidden: number): string {
+  const more = `▸ ${hidden} more`;
+  return palette.withPanelBg(
+    `${palette.outline}│${theme.reset} ${theme.muted}${more}${" ".repeat(Math.max(0, innerWidth - 2 - termWidth(more)))}${theme.reset} ${palette.outline}│`,
+  );
+}
+
+const bottomBorder = (palette: PanelPalette, innerWidth: number) => palette.withPanelBg(`${palette.outline}╰${"─".repeat(innerWidth)}╯`);
+
+/** The narrowest card its title fits on. */
+const MIN_DRAWING_CARD_WIDTH = termWidth(SCRATCHPAD_TITLE) + 6;
+
+/** The card around a drawing: a border and a blank column each side, and every cell inside the drawing's. */
 function buildDrawing(state: RenderState, drawing: Drawing, chatWidth: number, maxHeight: number): ScratchpadRender | null {
-  const width = Math.min(drawing.width, chatWidth);
-  const height = Math.min(drawing.height, maxHeight);
-  if (width < 1 || height < 1) return null;
-  const maxScroll = drawing.height - height;
+  const shrunk = isDrawingShrunk(state);
+  const fullWidth = Math.max(MIN_DRAWING_CARD_WIDTH, drawing.width + 4);
+  const width = Math.min(fullWidth, chatWidth, shrunk ? MAX_PANEL_WIDTH : Infinity);
+  const height = Math.min(drawing.height + 2, maxHeight, shrunk ? MAX_SCRATCHPAD_PANEL_HEIGHT : Infinity);
+  if (width < MIN_DRAWING_CARD_WIDTH || height < 3) return null;
+
+  const palette = panelPalette(state);
+  const innerWidth = width - 2;
+  const left = palette.withPanelBg(`${palette.outline}│${theme.reset} `);
+  const right = palette.withPanelBg(` ${palette.outline}│`);
+  const rows = (from: number, count: number) => Array.from({ length: count }, (_, row) => left + drawingRow(drawing, from + row, innerWidth - 2) + right);
+  const header = cardHeader(palette, innerWidth, SCRATCHPAD_TITLE, "");
+  const toggleable = fullWidth > MAX_PANEL_WIDTH || drawing.height + 2 > MAX_SCRATCHPAD_PANEL_HEIGHT;
+  const maxScroll = drawing.height + 2 - height;
+  if (shrunk) {
+    const shown = maxScroll > 0 ? height - 3 : height - 2;
+    const more = maxScroll > 0 ? [moreRow(palette, innerWidth, drawing.height - shown)] : [];
+    return { width, lines: [header, ...rows(0, shown), ...more, bottomBorder(palette, innerWidth)], scroll: 0, maxScroll: 0, toggleable };
+  }
   const scroll = Math.max(0, Math.min(maxScroll, state.scratchpadExpansion?.scroll ?? 0));
-  const lines = Array.from({ length: height }, (_, row) => drawingRow(drawing, scroll + row, width));
-  return { width, lines, scroll, maxScroll, toggleable: false, drawn: true };
+  const footer = expandedPanelFooter(palette, innerWidth, scroll, maxScroll - scroll, false);
+  return { width, lines: [header, ...rows(scroll, height - 2), footer], scroll, maxScroll, toggleable };
 }
 
 function buildScratchpadPanel(state: RenderState, chatWidth: number, maxHeight: number): ScratchpadRender | null {
@@ -412,13 +444,8 @@ function buildScratchpadPanel(state: RenderState, chatWidth: number, maxHeight: 
   const visibleCount = lines.length <= maxContentRows ? lines.length : Math.max(0, maxContentRows - 1);
   const hidden = lines.length - visibleCount;
   const out = [header, ...lines.slice(0, visibleCount).flatMap(line => lineRows(palette, line, innerWidth, false))];
-  if (hidden > 0) {
-    const more = `▸ ${hidden} more`;
-    out.push(palette.withPanelBg(
-      `${palette.outline}│${theme.reset} ${theme.muted}${more}${" ".repeat(Math.max(0, innerWidth - 2 - termWidth(more)))}${theme.reset} ${palette.outline}│`,
-    ));
-  }
-  out.push(palette.withPanelBg(`${palette.outline}╰${"─".repeat(innerWidth)}╯`));
+  if (hidden > 0) out.push(moreRow(palette, innerWidth, hidden));
+  out.push(bottomBorder(palette, innerWidth));
   return { width: panelWidth, lines: out, scroll: 0, maxScroll: 0, toggleable: hidden > 0 || widestLine > panelWidth };
 }
 

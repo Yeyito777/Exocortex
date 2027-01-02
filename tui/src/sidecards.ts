@@ -12,31 +12,46 @@ export type SideCard = "tasks" | "subscriptions" | "scratchpad";
 
 export const SIDE_CARDS: readonly SideCard[] = ["tasks", "subscriptions", "scratchpad"];
 
-/** Folded cards by conversation id, as saved: only conversations with a folded card appear. */
-export type SerializedFoldedCards = Record<string, SideCard[]>;
+/** What a conversation keeps small: a card folded to its header, or its drawn scratchpad shrunk to the size of the other cards. */
+export type CardFold = SideCard | "drawing";
 
-function isSideCard(value: unknown): value is SideCard {
-  return typeof value === "string" && (SIDE_CARDS as readonly string[]).includes(value);
-}
+const CARD_FOLDS: readonly CardFold[] = [...SIDE_CARDS, "drawing"];
+
+/** Folds by conversation id, as saved: only conversations with one appear. */
+export type SerializedFoldedCards = Record<string, CardFold[]>;
 
 export function isCardFolded(state: RenderState, card: SideCard): boolean {
   return state.convId !== null && (state.foldedCards.get(state.convId)?.has(card) ?? false);
 }
 
+/** Add the focused conversation's fold or remove it; true when it is now there. */
+function toggleFold(state: RenderState, fold: CardFold): boolean {
+  const convId = state.convId;
+  if (!convId) return false;
+  const folds = state.foldedCards.get(convId) ?? new Set<CardFold>();
+  const added = !folds.delete(fold);
+  if (added) folds.add(fold);
+  if (folds.size > 0) state.foldedCards.set(convId, folds);
+  else state.foldedCards.delete(convId);
+  return added;
+}
+
 /** Fold the focused conversation's card to its header, or unfold it; a folded card is never expanded. */
 export function toggleCardFold(state: RenderState, card: SideCard): void {
-  const convId = state.convId;
-  if (!convId) return;
-  const folded = state.foldedCards.get(convId) ?? new Set<SideCard>();
-  if (folded.has(card)) folded.delete(card);
-  else {
-    folded.add(card);
-    if (card === "tasks") state.taskPanelExpansion = null;
-    if (card === "subscriptions") state.subscriptionsExpansion = null;
-    if (card === "scratchpad") state.scratchpadExpansion = null;
-  }
-  if (folded.size > 0) state.foldedCards.set(convId, folded);
-  else state.foldedCards.delete(convId);
+  if (!toggleFold(state, card)) return;
+  if (card === "tasks") state.taskPanelExpansion = null;
+  if (card === "subscriptions") state.subscriptionsExpansion = null;
+  if (card === "scratchpad") state.scratchpadExpansion = null;
+}
+
+export function isDrawingShrunk(state: RenderState): boolean {
+  return state.convId !== null && (state.foldedCards.get(state.convId)?.has("drawing") ?? false);
+}
+
+/** Shrink the focused conversation's drawn scratchpad, or show all of it again (collapsing any other card). */
+export function toggleDrawingShrunk(state: RenderState): void {
+  if (toggleFold(state, "drawing")) state.scratchpadExpansion = null;
+  else collapseOtherExpansions(state, "scratchpad");
 }
 
 /** At most one card is expanded: expanding `card` collapses the others. */
@@ -58,7 +73,7 @@ export function captureFoldedCards(state: RenderState): SerializedFoldedCards {
   return Object.fromEntries([...state.foldedCards]
     .filter(([, cards]) => cards.size > 0)
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([convId, cards]) => [convId, SIDE_CARDS.filter(card => cards.has(card))]));
+    .map(([convId, cards]) => [convId, CARD_FOLDS.filter(card => cards.has(card))]));
 }
 
 export function applyFoldedCards(state: RenderState, folded: SerializedFoldedCards): void {
@@ -71,7 +86,7 @@ export function parseFoldedCards(value: unknown): SerializedFoldedCards {
   const parsed: SerializedFoldedCards = {};
   for (const [convId, cards] of Object.entries(value)) {
     if (!convId || !Array.isArray(cards)) continue;
-    const valid = SIDE_CARDS.filter(card => cards.some(entry => isSideCard(entry) && entry === card));
+    const valid = CARD_FOLDS.filter(card => cards.includes(card));
     if (valid.length > 0) parsed[convId] = valid;
   }
   return parsed;

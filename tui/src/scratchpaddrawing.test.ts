@@ -6,6 +6,7 @@ import { handleMouseEvent } from "./mouse";
 import { render as renderToTerminal } from "./render";
 import { drawingRow, parseDrawing } from "./scratchpaddrawing";
 import { layoutSidePanels } from "./scratchpadpanel";
+import { applyFoldedCards, captureFoldedCards, parseFoldedCards } from "./sidecards";
 import { createInitialState, type RenderState } from "./state";
 import { termWidth, visibleLength } from "./textwidth";
 import { adaptAnsiTruecolor } from "./terminalcolors";
@@ -91,23 +92,45 @@ function stateWith(content: string, other = "a"): RenderState {
   return state;
 }
 
+/** The drawing's rows inside the card, its borders checked. */
+function inside(lines: string[]): string[] {
+  const rows = lines.map(stripAnsi);
+  expect(rows[0]).toMatch(/^╭─ Scratchpad ─+╮$/);
+  expect(rows.at(-1)).toMatch(/^╰.*╯$/);
+  expect(new Set(rows.map(termWidth)).size).toBe(1);
+  return rows.slice(1, -1).map(row => {
+    expect(row).toMatch(/^│ .* │$/);
+    return row.slice(2, -2);
+  });
+}
+
 describe("a drawing in the column", () => {
-  test("is its own size, with nothing around it", () => {
-    const pad = layoutSidePanels(stateWith("ab\n  cd\n"), 100, 30).scratchpad!;
-    expect(pad.width).toBe(4);
-    expect(pad.lines.map(stripAnsi)).toEqual(["ab  ", "  cd"]);
+  test("is its own size inside the card, never too narrow for the title", () => {
+    const wide = layoutSidePanels(stateWith(`${"ab".repeat(30)}\n  cd\n`), 100, 30).scratchpad!;
+    expect(wide.width).toBe(64);
+    expect(inside(wide.lines)).toEqual(["ab".repeat(30), `  cd${" ".repeat(56)}`]);
+    const small = layoutSidePanels(stateWith("ab"), 100, 30).scratchpad!;
+    expect(small.width).toBe(16);
+    expect(inside(small.lines)).toEqual(["ab".padEnd(12)]);
+  });
+
+  test("the border keeps its colors whatever the drawing leaves on", () => {
+    const row = layoutSidePanels(stateWith("\x1b[7;41mab"), 100, 30).scratchpad!.lines[1];
+    expect(row.slice(row.lastIndexOf(" "))).not.toContain("\x1b[41m");
+    expect(row.slice(0, row.lastIndexOf(" ")).endsWith(`${theme.reset}${BG}`)).toBe(true);
   });
 
   test("never leaves its place: one too wide is cut, one too tall scrolls with the wheel", () => {
     const wide = layoutSidePanels(stateWith("日".repeat(300)), 100, 30);
-    expect(wide.scratchpad!.lines.map(visibleLength)).toEqual([100 - 31]);
+    expect(wide.scratchpad!.lines.map(visibleLength)).toEqual([69, 69, 69]);
     expect(wide.historyWidth).toBe(30);
 
     const state = stateWith(Array.from({ length: 100 }, (_, row) => `row ${row}`).join("\n"));
     render(state);
     const rect = { ...state.layout.scratchpadRect! };
-    const top = () => stripAnsi(layoutSidePanels(state, state.layout.chatWidth, state.layout.messageAreaHeight).scratchpad!.lines[0]).trim();
+    const top = () => stripAnsi(layoutSidePanels(state, state.layout.chatWidth, state.layout.messageAreaHeight).scratchpad!.lines[1]).slice(2, -2).trim();
     expect(rect.bottom - rect.top + 1).toBe(state.layout.messageAreaHeight);
+    expect(stripAnsi(layoutSidePanels(state, state.layout.chatWidth, state.layout.messageAreaHeight).scratchpad!.lines.at(-1)!)).toContain(`↓ ${102 - state.layout.messageAreaHeight} below`);
     expect(top()).toBe("row 0");
     const wheel = (button: number) => handleMouseEvent({ type: "mouse", button, col: rect.left, row: rect.top + 2, action: "press", shift: false } as never, state);
     wheel(65);
@@ -115,32 +138,59 @@ describe("a drawing in the column", () => {
     expect(top()).not.toBe("row 0");
     for (let i = 0; i < 100; i++) wheel(65);
     render(state);
-    expect(top()).toBe(`row ${100 - state.layout.messageAreaHeight}`);
+    expect(top()).toBe(`row ${102 - state.layout.messageAreaHeight}`);
     for (let i = 0; i < 100; i++) wheel(64);
     expect(top()).toBe("row 0");
   });
 
-  test("Shift+click anywhere on it folds it, and a click on it does nothing", () => {
-    const state = stateWith("ab\ncd\nef");
+  test("a click shrinks it to the size of a collapsed card and another shows all of it; Shift+click on the header folds it", () => {
+    const rows = Array.from({ length: 30 }, (_, row) => `row ${row}`.padEnd(70, "."));
+    const state = stateWith(rows.join("\n"));
     render(state);
     const click = (shift: boolean, rowOffset: number) => {
       const rect = state.layout.scratchpadRect!;
       handleMouseEvent({ type: "mouse", button: 0, col: rect.left + 1, row: rect.top + rowOffset, action: "press", shift } as never, state);
       render(state);
     };
-    const height = () => state.layout.scratchpadRect!.bottom - state.layout.scratchpadRect!.top + 1;
-    click(false, 1);
-    expect(height()).toBe(3);
-    click(true, 2);
-    expect(height()).toBe(1);
-    expect(stripAnsi(layoutSidePanels(state, 100, 30).scratchpad!.lines[0])).toContain("Scratchpad");
+    const size = () => {
+      const rect = state.layout.scratchpadRect!;
+      return [rect.right - rect.left + 1, rect.bottom - rect.top + 1];
+    };
+    const shown = () => inside(layoutSidePanels(state, state.layout.chatWidth, state.layout.messageAreaHeight).scratchpad!.lines);
+    expect(size()).toEqual([74, 32]);
+    click(false, 5);
+    expect(size()).toEqual([50, 12]);
+    expect(shown()).toEqual([...rows.slice(0, 9).map(row => row.slice(0, 46)), "▸ 21 more".padEnd(46)]);
+
+    // Kept per conversation, and across restarts.
+    const restarted = stateWith(rows.join("\n"));
+    applyFoldedCards(restarted, parseFoldedCards(JSON.parse(JSON.stringify(captureFoldedCards(state)))));
+    expect(layoutSidePanels(restarted, 110, 40).scratchpad!.lines).toHaveLength(12);
+    restarted.convId = "other";
+    expect(layoutSidePanels(restarted, 110, 40).scratchpad!.lines).toHaveLength(3);
+
     click(true, 0);
-    expect(height()).toBe(3);
+    expect(size()).toEqual([50, 1]);
+    click(true, 0);
+    expect(size()).toEqual([50, 12]);
+    click(false, 0);
+    expect(size()).toEqual([74, 32]);
+    expect(shown()).toEqual(rows);
+  });
+
+  test("a click does nothing on one that is no bigger shrunk", () => {
+    const state = stateWith("ab\ncd");
+    render(state);
+    const rect = { ...state.layout.scratchpadRect! };
+    handleMouseEvent({ type: "mouse", button: 0, col: rect.left, row: rect.top + 1, action: "press", shift: false } as never, state);
+    render(state);
+    expect(state.layout.scratchpadRect).toEqual(rect);
+    expect(state.foldedCards.size).toBe(0);
   });
 
   test("a new one shows as it arrives, before its summary, and the one it replaces is let go", () => {
     const state = stateWith("one");
-    const shown = () => layoutSidePanels(state, 100, 30).scratchpad!.lines.map(stripAnsi);
+    const shown = () => inside(layoutSidePanels(state, 100, 30).scratchpad!.lines).map(row => row.trim());
     const arrive = (convId: string, content: string) => handleEvent({ type: "scratchpad_updated", convId, content, hash: drawingHash(content) }, state, {} as never);
     arrive("conv", "two");
     expect(shown()).toEqual(["two"]);
@@ -153,7 +203,10 @@ describe("a drawing in the column", () => {
 
   test("the last one stays while the summary names a newer one that isn't here yet, in its own conversation only", () => {
     const state = stateWith("one");
-    const shown = () => layoutSidePanels(state, 100, 30).scratchpad?.lines.map(stripAnsi);
+    const shown = () => {
+      const pad = layoutSidePanels(state, 100, 30).scratchpad;
+      return pad ? inside(pad.lines).map(row => row.trim()) : undefined;
+    };
     expect(shown()).toEqual(["one"]);
     for (const row of state.sidebar.conversations) row.scratchpad = drawingHash("newer");
     expect(shown()).toEqual(["one"]);
@@ -165,8 +218,8 @@ describe("a drawing in the column", () => {
     const row = `${"\x1b[38;2;100;100;100;48;2;200;200;200m▀".repeat(60)}\n`;
     const state = stateWith(row.repeat(Math.floor(DRAWING_MAX_BYTES / Buffer.byteLength(row))));
     const pad = layoutSidePanels(state, 160, 50).scratchpad!;
-    expect(pad.width).toBe(60);
-    expect(pad.lines.every(line => termWidth(stripAnsi(line)) === 60)).toBe(true);
+    expect(pad.width).toBe(64);
+    expect(pad.lines.every(line => termWidth(stripAnsi(line)) === 64)).toBe(true);
   });
 
   test("the same text as a drawing and as a list are two contents", () => {

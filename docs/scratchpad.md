@@ -8,9 +8,9 @@ workspace (its working directory,
 [Conversation workspaces](conversation-workspaces.md)), which agents and their
 scripts write like any other:
 
-- **`scratchpad.ansi`** is shown as drawn: the agent decides everything.
-- **`scratchpad.md`** is a plain list in Exocortex's own card, shown when there
-  is no `scratchpad.ansi`.
+- **`scratchpad.ansi`** is shown as drawn: the agent decides everything inside
+  the card.
+- **`scratchpad.md`** is a plain list, shown when there is no `scratchpad.ansi`.
 
 With both missing or blank nothing shows. The `/scratchpad` macro asks the agent
 to set one up; `/scratchpad update` and `/scratchpad clear` ask it to bring it up
@@ -18,8 +18,8 @@ to date or empty it.
 
 ## scratchpad.ansi
 
-What a terminal would show for the file, cell for cell, with nothing added
-around it:
+What a terminal would show for the file, cell for cell. Around it Exocortex
+draws only the card: a border with the title, and a blank column on each side.
 
 - Any characters, and any color and text style (SGR escapes: 16, 256 and 24-bit
   colors, text and background). Cells and colors left alone have the app's text
@@ -27,15 +27,19 @@ around it:
 - Every space and blank row counts. Lines never wrap.
 - Cursor moves and erases work. Titles, links, images and terminal modes are
   ignored.
-- Its widest row and its last row set its size. The chat beside it keeps at
-  least 30 columns; what is wider than the rest is cut, and one taller than the
-  message area scrolls with the wheel. The Tasks card is 50 columns wide.
+- Its widest row and its last row set the card's size. The chat beside it keeps
+  at least 30 columns; what is wider than the rest is cut, and one taller than
+  the message area scrolls with the wheel. 46 columns make the card as wide as
+  the Tasks card.
 - Rewriting the file redraws it at once, as often as it changes, while the
   conversation is open. A script that writes a temporary file and renames it
   over this one never shows half a drawing.
 - At most 256 KB.
 
-Shift+click anywhere on it folds it to a header row, and again unfolds it.
+A click shrinks it to the size of a collapsed card (46 columns, and 10 rows or 9
+and a `▸ N more` row), and another shows all of it again. Shift+click on the
+header folds it to that row, and again unfolds it. Each conversation remembers
+both across restarts.
 
 ## scratchpad.md
 

@@ -1934,7 +1934,6 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   state.layout.subscriptionsToggleable = subscriptions?.toggleable ?? false;
   state.layout.scratchpadMaxScroll = scratchpad?.maxScroll ?? 0;
   state.layout.scratchpadToggleable = scratchpad?.toggleable ?? false;
-  state.layout.scratchpadDrawn = scratchpad?.drawn ?? false;
   if (state.taskPanelExpansion && taskPanel) state.taskPanelExpansion.scroll = taskPanel.scroll;
   if (state.subscriptionsExpansion && subscriptions) state.subscriptionsExpansion.scroll = subscriptions.scroll;
   if (state.scratchpadExpansion && scratchpad) state.scratchpadExpansion.scroll = scratchpad.scroll;

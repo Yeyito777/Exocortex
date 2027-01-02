@@ -50,7 +50,9 @@ const ELAPSED_WIDTH = 7;
 export const EXPANDED_SUBAGENT_TITLE_CHARS = 160;
 export const EXPANDED_SUBAGENT_TITLE_ROWS = 3;
 const INTEGRATION_STATE_WIDTH = 14;
+/** The cards sit on the app's background; this one where the theme leaves it to the terminal. */
 const PANEL_BG_HEX = "#00050f";
+const panelBackground = () => theme.appBg || hexToAnsiBg(PANEL_BG_HEX);
 const EXOCORTEX_FALLBACK_HEX = "#1d9bf0";
 const BASH_FALLBACK_HEX = "#d19a66";
 const GOAL_FALLBACK_HEX = "#c792ea";
@@ -99,11 +101,11 @@ export function taskPanelLinkAt(state: RenderState, col: number, row: number): s
   return state.layout.taskPanelLinks.find(link => link.row === row && col >= link.left && col <= link.right)?.convId ?? null;
 }
 
-/** The card whose header row (the Shift+click fold target) is at (col, row), as last drawn; null on a drawing (it has none) and under a modal overlay. */
+/** The card whose header row (the Shift+click fold target) is at (col, row), as last drawn; null under a modal overlay. */
 export function cardHeaderAt(state: RenderState, col: number, row: number): SideCard | null {
   if (sideCardsBlocked(state)) return null;
-  const { taskPanelRect, subscriptionsRect, scratchpadRect, scratchpadDrawn } = state.layout;
-  const cards: Array<[SideCard, typeof taskPanelRect]> = [["tasks", taskPanelRect], ["subscriptions", subscriptionsRect], ["scratchpad", scratchpadDrawn ? null : scratchpadRect]];
+  const { taskPanelRect, subscriptionsRect, scratchpadRect } = state.layout;
+  const cards: Array<[SideCard, typeof taskPanelRect]> = [["tasks", taskPanelRect], ["subscriptions", subscriptionsRect], ["scratchpad", scratchpadRect]];
   return cards.find(([, rect]) => rect && rect.top === row && col >= rect.left && col <= rect.right)?.[0] ?? null;
 }
 
@@ -131,7 +133,7 @@ export function taskPanelHoverChanged(state: RenderState): boolean {
 
 /** A card row drawn on the hover background (the highlighted subagent rows' colour) over the card's own. */
 export function highlightPanelRow(line: string): string {
-  const panelBg = hexToAnsiBg(PANEL_BG_HEX);
+  const panelBg = panelBackground();
   return line.replaceAll(panelBg, `${panelBg}${theme.sidebarSelBg}`);
 }
 
@@ -334,7 +336,7 @@ export interface PanelPalette {
 }
 
 export function panelPalette(state: RenderState): PanelPalette {
-  const panelBg = hexToAnsiBg(PANEL_BG_HEX);
+  const panelBg = panelBackground();
   return {
     outline: `${theme.dim}${theme.text}`,
     topOutline: `${theme.bold}${theme.muted}`,
