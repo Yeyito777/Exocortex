@@ -456,7 +456,8 @@ export function completeHistoryForNavigation(state: RenderState): void {
 
 /** For a daemon event, call before applying it so the previous sidebar summary is still available. */
 export function invalidateHistoryRenderCache(state: RenderState, event?: Event): void {
-  if (event?.type === "machine_resources") return;
+  // Drawings come many times a second: the frame draws them over the rows there are.
+  if (event?.type === "machine_resources" || event?.type === "attached_drawing" || event?.type === "scratchpad_updated") return;
   // Only appends to an existing hidden text/thinking block survive the
   // pending checks above. Structural changes still need a new plan.
   if ((event?.type === "text_chunk" || event?.type === "thinking_chunk" || event?.type === "tokens_update")

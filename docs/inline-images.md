@@ -94,7 +94,10 @@ copy made when they were attached.
   frame writes what the drawing holds now into the ones on screen, so an
   animation never lays history out again. A drawing that gets taller gets its
   rows at once; one that stays shorter for a second gives them back. Its rows
-  are text: the cursor, selections, search and yanks work on them.
+  are text: the cursor, selections, search and yanks work on them. Scrolling
+  past one that moves still [glides](scroll-regions.md): a frame says which row
+  of it each screen row shows (`RenderFrame.drawn`), and how far the history
+  moved is found from that, not from how the rows look.
 
 ## Pasting images
 

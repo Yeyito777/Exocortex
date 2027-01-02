@@ -37,7 +37,7 @@ import type { KittyPlacement } from "./kittyimages";
 import type { TerminalImageMode } from "./terminalgraphics";
 import { placementIdFor, type ScreenRect } from "./historyimages";
 import { theme } from "./theme";
-import { termWidth, truncateToWidth, visibleLength } from "./textwidth";
+import { termWidth, truncateToWidth } from "./textwidth";
 import { videoCaptionText, videoFor, videoImageFor } from "./videoplayer";
 
 const MARGIN_COLUMNS = 2;
@@ -164,8 +164,8 @@ export function renderImageModal(
   let status = "";
   if (source.drawing) {
     body = body.map((_, index) => {
-      const line = attachedDrawingRow(source.drawing!, index, box.cols);
-      return line + theme.sidebarBg + " ".repeat(Math.max(0, box.cols - visibleLength(line)));
+      const { line, plain } = attachedDrawingRow(source.drawing!, index, box.cols);
+      return line + theme.sidebarBg + " ".repeat(Math.max(0, box.cols - termWidth(plain)));
     });
   } else if (mode === "kitty") {
     let preview = kittyPreview(source, box, { urgent: true });

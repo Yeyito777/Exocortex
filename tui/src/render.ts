@@ -210,6 +210,8 @@ interface RenderCtx {
   frameRows: string[];
   /** Per-screen-row sidebar segment within `frameRows` (see RenderFrame.pinned). */
   pinnedRows: (PinnedSegment | undefined)[];
+  /** Per-screen-row place in an attached drawing (see RenderFrame.drawn). */
+  drawnRows: (string | undefined)[];
   /** Writes that fully cover the rest of the row, through its right edge. */
   tails: RowTail[];
   /** Whether the sidebar is currently open. */
@@ -267,6 +269,10 @@ interface ViewportHistoryRow {
    * cursor it starts at. Its columns are unrelated to the canonical line's.
    */
   userText?: UserTextSpan;
+  /** `line` without its styles, when it is known (an attached drawing's rows). */
+  plain?: string;
+  /** Which row of which attached drawing this is. */
+  drawn?: string;
 }
 
 /** Where a run of rows starts: a history row, or a point inside a reflowed user bubble. */
@@ -933,7 +939,8 @@ function renderMessageArea(
     if (viewportRow) {
       const { line, lineIndex: lineIdx, startCol, displayPrefixWidth } = viewportRow;
       // Build the hit map while painting so the plain line is measured once.
-      const plain = stripAnsi(line);
+      const plain = viewportRow.plain ?? stripAnsi(line);
+      ctx.drawnRows[row - 1] = viewportRow.drawn;
       const sourceEnd = startCol + plain.length - displayPrefixWidth;
       screenRows.push({
         lineIndex: lineIdx,
@@ -1408,6 +1415,7 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   const ctx: RenderCtx = {
     frameRows: createFrameRows(rows, cl),
     pinnedRows: [],
+    drawnRows: [],
     tails: [],
     sidebarOpen,
     sbRows,
@@ -2011,6 +2019,7 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
     afterScroll: smooth ? (regionShift, intact) => smooth.afterFlush(regionShift, smoothRects, intact, imageClips) : undefined,
     rows: ctx.frameRows,
     pinned: ctx.pinnedRows,
+    drawn: ctx.drawnRows,
     tails: ctx.tails,
     cursor: instructionsOverlay ? instructionsCursorPayload(instructionsOverlay) : buildCursorPayload(
       state,

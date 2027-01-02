@@ -11,6 +11,18 @@ export { parseDrawing, type Drawing };
 
 const sgr = (params: string) => params ? `\x1b[${params}m` : "";
 
+/** One row of the drawing, its first `width` columns, as plain text. */
+export function drawingText(drawing: Drawing, row: number, width: number): string {
+  const cells = drawing.rows[row];
+  let out = "";
+  for (let col = 0; col < width; col++) {
+    const cell = cells?.[col];
+    if (!cell) out += " ";
+    else if (cell.width !== 0) out += col + cell.width > width ? " " : cell.text;
+  }
+  return out;
+}
+
 /** One row of the drawing, its first `width` columns, ending in the default style. */
 export function drawingRow(drawing: Drawing, row: number, width: number): string {
   const cells = drawing.rows[row] ?? [];
@@ -23,10 +35,15 @@ export function drawingRow(drawing: Drawing, row: number, width: number): string
     if (col + cell.width > width) cell = { ...BLANK_CELL, style: cell.style };  // half of a wide character
     const { style } = cell;
     if (style !== on) {
-      if (!on || style.attrs !== on.attrs) out += `${theme.reset}${sgr(style.attrs)}${sgr(style.fg) || theme.text}${sgr(style.bg) || plainBg}`;
+      const fresh = !on || style.attrs !== on.attrs;
+      if (fresh) out += theme.reset + sgr(style.attrs);
+      const fg = fresh || style.fg !== on!.fg;
+      const bg = fresh || style.bg !== on!.bg;
+      // In one sequence where it stays as it is (adaptAnsiTruecolor).
+      if (fg && bg && style.fg && style.bg && terminalColorLevel === "truecolor") out += `\x1b[${style.fg};${style.bg}m`;
       else {
-        if (style.fg !== on.fg) out += sgr(style.fg) || theme.text;
-        if (style.bg !== on.bg) out += sgr(style.bg) || plainBg;
+        if (fg) out += sgr(style.fg) || theme.text;
+        if (bg) out += sgr(style.bg) || plainBg;
       }
       on = style;
     }

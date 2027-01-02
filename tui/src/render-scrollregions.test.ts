@@ -3,6 +3,7 @@ import { freeMessageBand, render } from "./render";
 import { createInitialState, type RenderState } from "./state";
 import { flushFrame, invalidateFrame, resolveScrollRegionsSetting, setScrollRegionsEnabled } from "./frame";
 import { configureInlineImages, inlineImagesInternalsForTest, setInlineImageMode } from "./inlineimages";
+import { receiveAttachedDrawing, resetAttachedDrawingsForTest } from "./attacheddrawings";
 import { invalidateHistoryImagePlacements } from "./historyimages";
 import { SIDEBAR_WIDTH } from "./sidebar";
 import { TerminalScreen } from "./testhelpers/terminalscreen";
@@ -403,6 +404,40 @@ describe("message-area region scrolls", () => {
 });
 
 describe("flushFrame", () => {
+  for (const sidebar of [false, true]) {
+    test(`a drawing redrawn while the history scrolls still scrolls the region (sidebar ${sidebar ? "open" : "closed"})`, () => {
+      const state = historyState({ sidebar, rows: 30 });
+      const ref = { id: "1".repeat(64), sizeBytes: 1, width: 20, height: 24, path: "/w/a.ansi", attachedAt: 1 };
+      state.messages.splice(50, 0, {
+        role: "assistant", metadata: null,
+        blocks: [{ type: "tool_result", toolCallId: "t", toolName: "attach", output: "", isError: false,
+          images: [{ id: "a".repeat(64), mediaType: "image/png", width: 10, height: 10, sizeBytes: 1, name: "a.ansi", drawing: ref }] }],
+      });
+      const draw = (frame: number) => receiveAttachedDrawing({
+        type: "attached_drawing", key: `/w/a.ansi#${ref.id}`, hash: String(frame),
+        content: Array.from({ length: 24 }, (_, row) => `\x1b[38;5;${16 + frame}m${frame}-${row}`).join("\n"),
+      });
+      setInlineImageMode("kitty");
+      try {
+        draw(0);
+        state.scrollOffset = 10;
+        capture(state);
+        const screen = fullRepaint(state);
+        for (const [frame, step] of [1, 1, -1, 2, 0, -3, 1].entries()) {
+          draw(frame + 1);
+          state.scrollOffset += step;
+          const out = capture(state);
+          expect(/\x1b\[3;\d+r/.test(out)).toBe(step !== 0);
+          screen.feed(out);
+          expect(screen.plainRows()).toEqual(fullRepaint(state).plainRows());
+        }
+      } finally {
+        inlineImagesInternalsForTest.reset();
+        resetAttachedDrawingsForTest();
+      }
+    });
+  }
+
   test("a changed style, later overlay, resize or chat switch rules out a card-only update", () => {
     const owner = {};
     const frame = (title: string, style = 31, left = 10, overlay = "", convId = "a") => {

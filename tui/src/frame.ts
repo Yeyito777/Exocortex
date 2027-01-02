@@ -55,6 +55,12 @@ export interface RenderFrame {
   pinned?: (PinnedSegment | undefined)[];
   /** A right-hand segment can repaint alone if it was the final write in both frames. */
   tails?: (RowTail | undefined)[];
+  /**
+   * Rows of an attached drawing, by which of its rows they show. Its file may
+   * redraw it in every frame, so how far the content moved is found from
+   * these, not from what the rows look like.
+   */
+  drawn?: (string | undefined)[];
   /** Cursor position/shape/visibility payload emitted after row updates. */
   cursor: string;
   /** Optional message-area region eligible for terminal scroll optimization. */
@@ -408,6 +414,10 @@ export function flushFrame(owner: object, nextFrame: RenderFrame): void {
     const key = contentKey(next, nextIndex);
     return key !== undefined && key === contentKey(prevFrame!, prevIndex);
   };
+  const movedContent = (prevIndex: number, nextIndex: number) => {
+    const drawn = next.drawn?.[nextIndex];
+    return drawn === undefined ? sameContent(prevIndex, nextIndex) : drawn === prevFrame!.drawn?.[prevIndex];
+  };
   // Rows that re-wrap as they move (beside the Tasks panel), in either frame.
   const inReflow = (frame: RenderFrame | undefined, index: number) => {
     const reflow = frame?.reflowRows;
@@ -419,7 +429,7 @@ export function flushFrame(owner: object, nextFrame: RenderFrame): void {
   // rows across chats costs a full region comparison on most switches and
   // can animate a clone as if the user had scrolled.
   const scrollShift = !prevFrame || prevFrame.convId !== next.convId ? 0 : regions
-    ? detectRegionScroll(prevFrame, next, sameContent, reflows) || detectContentScroll(prevFrame, next, sameContent, reflows)
+    ? detectRegionScroll(prevFrame, next, movedContent, reflows) || detectContentScroll(prevFrame, next, movedContent, reflows)
     : detectRegionScroll(prevFrame, next, (prevIndex, nextIndex) => sameRowContent(prevFrame.rows[prevIndex], next.rows[nextIndex]));
   const scrollRegion = scrollShift !== 0 ? nextFrame.scrollRegion : null;
   // In the same unobstructed band, a sidebar scroll or activity update
@@ -448,7 +458,7 @@ export function flushFrame(owner: object, nextFrame: RenderFrame): void {
       // footer of what was the last message, a streamed reply's live rows).
       if (update === nextRow && source >= scrollRegion.start - 1 && source <= scrollRegion.end - 1
         && i < scrollRegion.end - 1 - Math.abs(scrollShift) - 2 && !reflows(source, i)
-        && (nextFrame.liveFrom == null || i < nextFrame.liveFrom - 1)) scrolledIntact = false;
+        && (nextFrame.liveFrom == null || i < nextFrame.liveFrom - 1) && !movedContent(source, i)) scrolledIntact = false;
       if (update !== null) {
         out.push(update);
         hasDrawingUpdates = true;

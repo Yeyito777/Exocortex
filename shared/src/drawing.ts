@@ -51,49 +51,53 @@ function withAttrs(attrs: string, on: number, off: readonly number[]): string {
   return [...set].sort((a, b) => a - b).join(";");
 }
 
-/** SGR parameters as numbers. A field may hold its own list (38:2::r:g:b, 4:3); only those two kinds are known. */
-function sgrParams(source: string): number[] {
-  const params: number[] = [];
-  if (!source.includes(":")) {
-    let value = 0;
-    for (let i = 0; i < source.length; i++) {
-      const code = source.charCodeAt(i);
-      if (code === 0x3b) {
-        params.push(value);
-        value = 0;
-      } else value = value * 10 + code - 0x30;
-    }
-    params.push(value);
-    return params;
-  }
-  for (const field of source.split(";")) {
+/** Parameters that hold lists (38:2::r:g:b, 4:3) the other way, with semicolons. Only those two kinds are known. */
+function withoutLists(source: string): string {
+  return source.split(";").flatMap(field => {
     const parts = field.split(":");
-    if (parts.length === 1) params.push(Number(field) || 0);
-    else if (parts[0] === "4") params.push(Number(parts[1]) === 0 ? 24 : 4);
-    else if (["38", "48", "58"].includes(parts[0])) {
-      if (parts[1] === "2" && parts.length > 5) parts.splice(2, 1);  // the color space
-      params.push(...parts.map(part => Number(part) || 0));
-    }
-  }
-  return params;
+    if (parts.length === 1) return field;
+    if (parts[0] === "4") return Number(parts[1]) === 0 ? "24" : "4";
+    if (!["38", "48", "58"].includes(parts[0])) return [];
+    if (parts[1] === "2" && parts.length > 5) parts.splice(2, 1);  // the color space
+    return parts;
+  }).join(";");
 }
 
+/** The parameters of the SGR being read, and where each starts in it. */
+const values: number[] = [];
+const starts: number[] = [];
+
+/** `style` after the SGR with these parameters. Big drawings have thousands, so this takes few steps and makes few strings. */
 function withSgr(style: DrawingStyle, source: string): DrawingStyle {
+  let count = 0;
+  let value = 0;
+  starts[0] = 0;
+  for (let i = 0; i < source.length; i++) {
+    const code = source.charCodeAt(i);
+    if (code === 0x3b) {
+      values[count++] = value;
+      starts[count] = i + 1;
+      value = 0;
+    } else if (code === 0x3a) return withSgr(style, withoutLists(source));
+    else value = value * 10 + code - 0x30;
+  }
+  values[count++] = value;
+  starts[count] = source.length + 1;
+
   let { fg, bg, attrs } = style;
-  const params = sgrParams(source);
-  for (let i = 0; i < params.length; i++) {
-    const code = params[i];
+  for (let i = 0; i < count; i++) {
+    const code = values[i];
     if (code === 38 || code === 48 || code === 58) {
-      let color = "";
-      if (params[i + 1] === 5) {
-        color = `${code};5;${byte(params[i + 2])}`;
-        i += 2;
-      } else if (params[i + 1] === 2) {
-        color = `${code};2;${byte(params[i + 2])};${byte(params[i + 3])};${byte(params[i + 4])}`;
-        i += 4;
-      } else break;
+      const kind = i + 1 < count ? values[i + 1] : 0;
+      const size = kind === 5 ? 3 : kind === 2 ? 5 : 0;
+      if (!size) break;
+      let plain = i + size <= count;
+      for (let part = i + 2; plain && part < i + size; part++) plain = values[part] <= 255 && starts[part + 1] > starts[part] + 1;
+      const color = plain ? source.slice(starts[i], starts[i + size] - 1)
+        : [code, kind, ...Array.from({ length: size - 2 }, (_, part) => byte(i + 2 + part < count ? values[i + 2 + part] : 0))].join(";");
       if (code === 38) fg = color;
       else if (code === 48) bg = color;  // underline colors (58) aren't drawn
+      i += size - 1;
     } else if (code === 0) fg = bg = attrs = "";
     else if (code === 39) fg = "";
     else if (code === 49) bg = "";
@@ -163,6 +167,16 @@ export function parseDrawing(content: string): Drawing {
   for (let i = 0; i < content.length;) {
     const code = content.charCodeAt(i);
     if (code === 0x1b) {
+      // Nearly all are colors: these without the expression below.
+      if (content.charCodeAt(i + 1) === 0x5b) {
+        let end = i + 2;
+        for (let param = content.charCodeAt(end); param >= 0x30 && param <= 0x3b; param = content.charCodeAt(end)) end++;
+        if (content.charCodeAt(end) === 0x6d) {
+          style = withSgr(style, content.slice(i + 2, end));
+          i = end + 1;
+          continue;
+        }
+      }
       ESCAPE_RE.lastIndex = i;
       const match = ESCAPE_RE.exec(content);
       if (!match) { i++; continue; }

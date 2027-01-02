@@ -12,18 +12,22 @@
 
 import type { DrawingRef } from "@exocortex/shared/messages";
 import type { AttachedDrawingEvent, WatchedDrawing } from "@exocortex/shared/protocol";
-import { drawingRow, parseDrawing, type Drawing } from "./drawing";
+import { drawingRow, drawingText, parseDrawing, type Drawing } from "./drawing";
 import { inlineImageLayoutChanged } from "./inlineimages";
-import { stripAnsi } from "./historymotions";
 import { terminalColorLevel, theme } from "./theme";
 import type { WrapCopyLine } from "./textwrap";
+
+interface DrawnRow {
+  line: string;
+  plain: string;
+}
 
 interface Held {
   /** Null when the daemon has neither the file nor its copy. */
   drawing: Drawing | null;
   hash: string;
   /** Rows as drawn for `look` (width and colors), filled as they are needed. */
-  rows: string[];
+  rows: DrawnRow[];
   look: string;
 }
 
@@ -109,16 +113,22 @@ export function drawingSize(ref: DrawingRef): { width: number; height: number } 
   return held.get(keyOf(ref))?.drawing ?? ref;
 }
 
+const EMPTY: DrawnRow = { line: "", plain: "" };
+
 /** One row of the drawing, at most `width` columns. */
-export function attachedDrawingRow(ref: DrawingRef, row: number, width: number): string {
+export function attachedDrawingRow(ref: DrawingRef, row: number, width: number): DrawnRow {
   const entry = held.get(keyOf(ref));
-  if (!entry) return "";
+  if (!entry) return EMPTY;
   const { drawing } = entry;
-  if (!drawing) return row === 0 ? `${theme.dim}${"drawing unavailable".slice(0, width)}${theme.reset}` : "";
-  if (row >= drawing.height) return "";
+  if (!drawing) {
+    const plain = row === 0 ? "drawing unavailable".slice(0, width) : "";
+    return plain ? { line: `${theme.dim}${plain}${theme.reset}`, plain } : EMPTY;
+  }
+  if (row >= drawing.height) return EMPTY;
   const look = `${width} ${theme.name} ${terminalColorLevel}`;
   if (entry.look !== look) Object.assign(entry, { look, rows: [] });
-  return entry.rows[row] ??= drawingRow(drawing, row, Math.min(width, drawing.width));
+  const cols = Math.min(width, drawing.width);
+  return entry.rows[row] ??= { line: drawingRow(drawing, row, cols), plain: drawingText(drawing, row, cols) };
 }
 
 /** A place in history: `row` of the drawing `ref`, starting at `col`, in `cols` columns. */
@@ -129,9 +139,10 @@ export interface DrawingRowAnchor {
   cols: number;
 }
 
-export function drawingHistoryRow({ ref, row, col, cols }: DrawingRowAnchor): { line: string; copy: WrapCopyLine } {
-  const line = " ".repeat(col) + attachedDrawingRow(ref, row, cols);
-  return { line, copy: { text: stripAnsi(line).slice(col).trimEnd(), displayStart: col } };
+export function drawingHistoryRow({ ref, row, col, cols }: DrawingRowAnchor): DrawnRow & { copy: WrapCopyLine } {
+  const { line, plain } = attachedDrawingRow(ref, row, cols);
+  const indent = " ".repeat(col);
+  return { line: indent + line, plain: indent + plain, copy: { text: plain.trimEnd(), displayStart: col } };
 }
 
 interface HistoryRows {
@@ -151,20 +162,22 @@ export function paintDrawings<Row extends { line: string; lineIndex: number }>(
   viewport: Row[],
   widthAt: (index: number) => number,
   viewing?: DrawingRef,
-): Row[] {
+): Array<Row & { plain?: string; drawn?: string }> {
   const now = new Map<string, DrawingRef>();
   if (viewing) now.set(keyOf(viewing), viewing);
   const painted = viewport.map((row, index) => {
     const anchor = history.lineAnchors[row.lineIndex]?.drawing;
     if (!anchor) return row;
-    now.set(keyOf(anchor.ref), anchor.ref);
-    const { line, copy } = drawingHistoryRow(anchor);
+    const key = keyOf(anchor.ref);
+    now.set(key, anchor.ref);
+    const { line, plain, copy } = drawingHistoryRow(anchor);
     if (history.lines[row.lineIndex] !== line) {
       history.lines[row.lineIndex] = line;
       history.copyLines[row.lineIndex] = copy;
     }
     const room = Math.max(0, widthAt(index) - anchor.col);
-    return { ...row, line: room >= anchor.cols ? line : drawingHistoryRow({ ...anchor, cols: room }).line };
+    const cut = room < anchor.cols ? drawingHistoryRow({ ...anchor, cols: room }) : { line, plain };
+    return { ...row, line: cut.line, plain: cut.plain, drawn: `${anchor.row} ${key}` };
   });
   // What scrolling reaches next, once: it is followed when it gets here.
   const first = (viewport[0]?.lineIndex ?? 0) - viewport.length;
