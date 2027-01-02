@@ -509,8 +509,9 @@ for (const [provider, model] of [["deepseek", "deepseek-v4-pro"], ["openai", "gp
     const stored = conversations.get(id)!.messages.filter(m => m.metadata?.queueEntryId);
     expect(stored.map(m => splitOwnerMessageId(String(m.content)).text)).toEqual(markers);
     expect(conversations.getQueuedMessages(id)).toEqual([]);
+    const spoken = provider === "openai" ? "" : "[Voice message] ";
     expect(received.map(turn => turn.join(""))).toEqual([
-      "first\n\n[msg:" + stored[0].metadata!.messageId + "]second\n\n[msg:" + stored[1].metadata!.messageId + "]",
+      spoken + "first\n\n[msg:" + stored[0].metadata!.messageId + "]" + spoken + "second\n\n[msg:" + stored[1].metadata!.messageId + "]",
     ]);
   });
 }
@@ -599,7 +600,7 @@ test("a Claude queue receipt keeps the recording even if ASR fails and later tex
     speech.resolve("");
     await asr;
   }
-  expect(offers).toEqual([[], ["[Transcription unavailable]", "also this"]]);
+  expect(offers).toEqual([[], [expect.stringMatching(/^\[Voice message, saved at .+\. It could not be transcribed\]$/), "also this"]]);
   expect(userTexts(id)).toEqual(["continue", text, "also this"]);
   expect(conversations.getQueuedMessages(id)).toEqual([]);
 });

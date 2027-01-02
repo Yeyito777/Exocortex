@@ -192,6 +192,14 @@ export interface VoiceClip {
   transcript?: string;
 }
 
+/** What a client needs to draw a sent recording's player. The audio comes with get_voice_clip. */
+export interface VoiceNote {
+  id: string;
+  ms: number;
+  /** One base-36 digit per bar, the loudest `z`. */
+  levels: string;
+}
+
 export function supportsNativeAudio(provider: string, model: string): boolean {
   return provider === "openai" && model === "gpt-6.3-astra";
 }
@@ -911,6 +919,8 @@ export interface GenerationThroughput {
 export interface MessageMetadata {
   /** This user message was submitted as native audio. */
   audio?: true;
+  /** Display only, added to history pages: the message's saved recordings, in text order. */
+  voice?: VoiceNote[];
   /** Only in live assistant snapshots, for targeting Stop across daemon restarts. */
   streamTurnId?: string;
   /** When the client sent this message. Client-originated. */

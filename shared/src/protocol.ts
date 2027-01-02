@@ -1,4 +1,4 @@
-import type { FastMode, VoiceClip } from "./messages";
+import type { FastMode, VoiceClip, VoiceNote } from "./messages";
 import type { MessageQuote } from "./messages";
 import type { ConversationDefaults } from "./config";
 import type { ActiveTaskInfo } from "./messages";
@@ -1921,6 +1921,7 @@ export type Command =
   | ListTasksCommand
   | StopTaskCommand
   | { type: "get_voice_transcript"; id: string }
+  | { type: "get_voice_clip"; reqId?: string; id: string }
   | TranscribeAudioCommand
   | GenerateImageCommand
   | LoginCommand
@@ -1952,6 +1953,8 @@ export interface PongEvent {
   /** Supports distinguishing direct sends from clients with equal clocks. */
   directSendIds?: true;
   nativeAudio?: true;
+  /** Accepts voiceClips for every model, as PCM or IMA ADPCM WAV, and answers get_voice_clip. */
+  voiceMessages?: true;
   /** Identifies IDs minted during this daemon process, independent of client clocks. */
   deliveryEpoch?: string;
   /** Successful undo_delete and redo_delete requests receive an ack after their sidebar patch. */
@@ -3548,6 +3551,8 @@ export type Event =
   | TasksListEvent
   | TaskStoppedEvent
   | { type: "voice_transcript"; id: string; text: string }
+  /** A saved recording as a WAV, IMA ADPCM when that is smaller (shared/src/voice-audio.ts). */
+  | ({ type: "voice_clip"; reqId?: string; base64: string } & VoiceNote)
   | TranscriptionResultEvent
   | ImageGenerationResultEvent
   | ExternalToolDaemonResultEvent

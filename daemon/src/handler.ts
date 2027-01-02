@@ -49,8 +49,8 @@ import { EFFORT_LEVELS, SUBAGENTS_FOLDER_NAME, isProviderId, isQueuedObligation,
 import { describeSubagentPendingWork, subagentAwaitsWake } from "./subagent-pending-work";
 import { getDefaultProvider, getDefaultModel, getProvider, getProviders, isKnownModel, allowsCustomModels, refreshProviders, refreshProvidersAfterRouteChange, normalizeEffort, supportsEffort, getSupportedEfforts, supportsFastMode, supportsImageInputs } from "./providers/registry";
 import { transcribeRequest, voiceTranscript } from "./voice-transcription";
-import { saveVoiceClips, voiceHistory } from "./voice-clips";
-import { supportsNativeAudio, voiceIds, type VoiceClip } from "@exocortex/shared/messages";
+import { saveVoiceClips, voiceClip, voiceHistory } from "./voice-clips";
+import { voiceIds, type VoiceClip } from "@exocortex/shared/messages";
 import { generateImage } from "./providers/openai/image-generation";
 import { startTitleGeneration, isPendingTitle, PENDING_TITLE } from "./titlegen";
 import * as convStore from "./conversations";
@@ -289,7 +289,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     try {
       // Text pasted from a log must never reattach an old recording.
       if (!prompt.voiceClips) throw new Error("Missing voice attachment. Send the transcript as text.");
-      if (!target || !supportsNativeAudio(target.provider, target.model)) throw new Error("The destination model does not support native audio.");
+      if (!target) throw new Error("This conversation can't take a voice message.");
       saveVoiceClips(prompt.text, prompt.voiceClips);
       for (const { id } of prompt.voiceClips) {
         void voiceTranscript(id).then(text => server.sendTo(client, { type: "voice_transcript", id, text }))
@@ -2683,7 +2683,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           server.sendTo(client, { type: "pong", reqId: cmd.reqId, updateStatus: await getDaemonUpdateStatus() });
           break;
         }
-        server.sendTo(client, { type: "pong", reqId: cmd.reqId, nativeAudio: true, directSendIds: true, deliveryEpoch, sidebarUndoAck: true });
+        server.sendTo(client, { type: "pong", reqId: cmd.reqId, nativeAudio: true, voiceMessages: true, directSendIds: true, deliveryEpoch, sidebarUndoAck: true });
         // A client that opens its chat ahead of this shows it first, and has it before the megabytes below.
         await Promise.all(pagesUnderWay.get(client) ?? []);
         // Read before taking the sidebar snapshot so no changes can interleave
@@ -5454,6 +5454,14 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       case "get_voice_transcript": {
         void voiceTranscript(cmd.id).then(text => server.sendTo(client, { type: "voice_transcript", id: cmd.id, text }))
           .catch(() => server.sendTo(client, { type: "voice_transcript", id: cmd.id, text: "[Recording unavailable]" }));
+        break;
+      }
+      case "get_voice_clip": {
+        try {
+          server.sendTo(client, { type: "voice_clip", reqId: cmd.reqId, ...voiceClip(cmd.id) });
+        } catch {
+          server.sendTo(client, { type: "error", reqId: cmd.reqId, message: "This recording isn't available." });
+        }
         break;
       }
       case "transcribe_audio": {

@@ -44,7 +44,7 @@ import { goalRemainingMs } from "@exocortex/shared/goals";
 import { conversationWorkspaceDir } from "@exocortex/shared/paths";
 import { LONG_CHRONO_SLEEP_THRESHOLD_MS } from "@exocortex/shared/chrono";
 import { isDetachedTurnError, raceAbort } from "./abort";
-import { savedTranscript, voiceTextContent, voiceWords } from "./voice-clips";
+import { savedTranscript, voicePrompt, voiceTextContent } from "./voice-clips";
 import { voiceReadsForReplay, voiceTranscript } from "./voice-transcription";
 import { createProviderTurnSession, streamMessage } from "./api";
 import type { StreamingStopReason, UnwindConversationCommand } from "./protocol";
@@ -1245,7 +1245,7 @@ async function orchestrateAdmittedAssistantTurn(
         const text = ownerChatPrompt(convId, liveConv, entry.text, entry.automation, entry.id, {
           id: entry.replyTo, messages: () => transcriptSoFar(), older: olderTargets.get(entry.replyTo ?? ""),
         }).text;
-        const words = conv.provider !== "openai" && !entry.automation ? voiceWords(text) : text;
+        const words = conv.provider !== "openai" && !entry.automation ? voicePrompt(text) : text;
         pending.push({ id: entry.id, timing: inputTiming(entry), text: words, ...(words !== text ? { originalText: text } : {}),
           ...(entry.automation ? { automation: entry.automation } : {}), ...(entry.images ? { images: entry.images } : {}) });
       }

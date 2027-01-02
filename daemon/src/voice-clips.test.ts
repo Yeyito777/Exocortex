@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { createStoredUserMessage, voiceMarker } from "./messages";
-import { saveVoiceClips, voiceBytes, voiceParts, voiceHistory } from "./voice-clips";
+import { saveVoiceClips, voiceBytes, voiceClip, voiceParts, voiceHistory, voicePrompt } from "./voice-clips";
+import { adpcmVoiceWav, pcmVoiceWav, readVoiceWav } from "@exocortex/shared/voice-audio";
 import { voiceTranscript } from "./voice-transcription";
 import { createTranscriptionHandler } from "./transcription";
 import type { DisplayEntry } from "./protocol";
@@ -53,4 +54,37 @@ test("rejects invalid, missing, repeated and conflicting recordings, accepts ide
   const other = Buffer.concat([bytes, bytes]).toString("base64");
   expect(() => saveVoiceClips(text, [{ id, base64: other }])).toThrow();
   expect(voiceBytes(id)).toEqual(bytes);
+});
+
+test("a phone's compressed recording is kept as PCM and comes back with its player", async () => {
+  const id = crypto.randomUUID();
+  const text = voiceMarker(id);
+  const speech = { sampleRate: 16_000, samples: Int16Array.from({ length: 48_000 }, (_, i) => Math.round(Math.sin(i / 7) * 8_000)) };
+  const upload = Buffer.from(adpcmVoiceWav(speech).buffer).toString("base64");
+  for (let i = 0; i < 2; i++) saveVoiceClips(text, [{ id, base64: upload }]);
+  const kept = readVoiceWav(voiceBytes(id))!;
+  expect(voiceBytes(id).readUInt16LE(20)).toBe(1);
+  expect(kept.samples.length).toBe(48_000);
+  const message = createStoredUserMessage(text, "claude-opus-5-6", 5);
+  const page: DisplayEntry[] = [{ type: "user", text, metadata: message.metadata }];
+  // The player shows before the words are in, and stays with them.
+  expect(voiceHistory(page)[0]).toMatchObject({ text, metadata: { voice: [{ id, ms: 3000 }] } });
+  expect(voicePrompt("first " + text)).toMatch(/^first \[Voice message, saved at .+\.wav\]$/);
+  await voiceTranscript(id, async () => "hello there");
+  expect(voiceHistory(page)[0]).toMatchObject({ text: "hello there", metadata: { voice: [{ id, ms: 3000 }] } });
+  expect(page[0]).toMatchObject({ text, metadata: message.metadata });
+  expect(voicePrompt(text)).toBe("[Voice message] hello there");
+  expect(voicePrompt("first " + text)).toBe("first hello there");
+  const clip = voiceClip(id);
+  expect(clip).toMatchObject({ id, ms: 3000 });
+  expect(clip.levels).toHaveLength(40);
+  expect(readVoiceWav(Buffer.from(clip.base64, "base64"))?.samples.length).toBe(48_000);
+  expect(clip.base64.length).toBeLessThan(pcmVoiceWav(speech).length / 2);
+});
+
+test("a text model gets the file when there are no words", async () => {
+  const id = crypto.randomUUID();
+  saveVoiceClips(voiceMarker(id), [{ id, base64 }]);
+  await voiceTranscript(id, async () => { throw new Error("offline"); });
+  expect(voicePrompt(voiceMarker(id))).toMatch(/^\[Voice message, saved at .+\.wav\. It could not be transcribed\]$/);
 });

@@ -1,7 +1,7 @@
 import { voiceIds } from "@exocortex/shared/messages";
 import type { ApiMessage, Conversation, StoredMessage } from "./messages";
 import { createTranscriptionHandler } from "./transcription";
-import { saveVoiceTranscript, savedTranscript, voiceBytes } from "./voice-clips";
+import { NO_TRANSCRIPT, saveVoiceTranscript, savedTranscript, voiceBytes } from "./voice-clips";
 import { log } from "./log";
 
 export const transcribeRequest = createTranscriptionHandler();
@@ -17,7 +17,7 @@ export async function voiceTranscript(id: string, request = transcribeRequest): 
   const upload = voiceBytes(id);
   const job = request(upload, {
     type: "transcribe_audio", reqId: "voice:" + id, mimeType: "audio/wav", audioBase64: "",
-  }).then(text => text.trim() || "[No speech detected]", () => "[Transcription unavailable]")
+  }).then(text => text.trim() || "[No speech detected]", () => NO_TRANSCRIPT)
     .then(text => {
       try { saveVoiceTranscript(id, text); }
       catch { log("warn", "Could not save a voice transcript"); }

@@ -112,6 +112,15 @@ The sender gets `voice_transcript` with `id` and `text`. Other clients and
 cached pages can request it with `get_voice_transcript` and the same `id`.
 This display update never starts a turn.
 
+`voiceMessages: true` in the `pong` means clips are accepted for every model,
+as PCM or IMA ADPCM WAV (a quarter of the bytes, `shared/src/voice-audio.ts`);
+the daemon stores PCM either way. A model without native audio waits for the
+transcript. It reads a message that is only a recording as
+`[Voice message] <words>`, or with the file's path when it has no words.
+History entries list a message's recordings in `metadata.voice` (id, length,
+levels for a waveform). `get_voice_clip` with an `id` answers `voice_clip` with
+the audio for playback.
+
 For an idle conversation ending in repeated errors, `trim_conversation` with
 `mode: "duplicate-errors"` and a positive `count` removes up to that many
 earlier copies of the final system error. It stops at a different system
