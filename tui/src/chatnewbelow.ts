@@ -1,13 +1,12 @@
 /**
- * The chat's "new message below" row (docs/owner-chat.md): while he reads
- * further up, each message sent to him below is counted in one accent row:
- * `↓ 1 new message`. It goes when he reaches the bottom.
+ * The chat's "new message below" label (docs/owner-chat.md): while he reads
+ * further up, messages sent to him below are counted on the line above the
+ * prompt, which covers no text: `── ↓ 1 new message ──`. It goes when he
+ * reaches the bottom.
  */
 
 import { chatPingsFor } from "./ping";
 import { chatViewActive, type RenderState } from "./state";
-import { theme } from "./theme";
-import { termWidth } from "./textwidth";
 
 export interface ChatNewBelow {
   convId: string;
@@ -28,8 +27,8 @@ export function noteChatMessageBelow(
   state.chatNewBelow = { convId: event.summary.id, count: count + 1 };
 }
 
-/** The row to draw over the bottom of the history pane, or null. Clears the count at the bottom. */
-export function chatNewBelowRow(state: RenderState, width: number): string | null {
+/** The label for the prompt separator, or null. Clears the count at the bottom. */
+export function chatNewBelowLabel(state: RenderState): string | null {
   const below = state.chatNewBelow;
   if (!below) return null;
   if (below.convId !== state.convId || state.scrollOffset <= 0) {
@@ -37,8 +36,5 @@ export function chatNewBelowRow(state: RenderState, width: number): string | nul
     return null;
   }
   if (!chatViewActive(state)) return null;
-  const label = `↓ ${below.count} new message${below.count === 1 ? "" : "s"}`;
-  const left = Math.max(0, Math.floor((width - termWidth(label)) / 2));
-  const right = Math.max(0, width - left - termWidth(label));
-  return `${" ".repeat(left)}${theme.accent}${label}${theme.reset}${" ".repeat(right)}`;
+  return `↓ ${below.count} new message${below.count === 1 ? "" : "s"}`;
 }

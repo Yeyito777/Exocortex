@@ -22,7 +22,7 @@ import { theme } from "./theme";
 import { loginRequiredNotice, showLoginRequired, takePendingAuthSend } from "./pendingauth";
 import { handleMessageComplete, handleSystemMessage, handleToolResult, handleUserMessage } from "./events/streaming";
 import { pushDisplayEntries } from "./events/display";
-import { chatNewBelowRow, noteChatMessageBelow } from "./chatnewbelow";
+import { chatNewBelowLabel, noteChatMessageBelow } from "./chatnewbelow";
 import { applyChatConversationScroll } from "./conversationscroll/chat";
 import { render } from "./render";
 import { invalidateFrame } from "./frame";
@@ -1187,7 +1187,7 @@ describe("on screen", () => {
     expect(loading.findIndex(row => row.includes("hello"))).toBe(loadingSeparator - 2);
   });
 
-  test("scrolled up, the new-message row covers the history pane's last row", () => {
+  test("scrolled up, the new-message count sits on the line above the prompt and covers no text", () => {
     const state = chatState();
     state.cols = 80;
     state.rows = 20;
@@ -1195,10 +1195,14 @@ describe("on screen", () => {
     for (let i = 0; i < 12; i++) state.messages.push(user(`question ${i}`), reply(`answer ${i}`, true));
     screenOf(state);
     state.scrollOffset = 6;
+    const before = screenOf(state);
     noteChatMessageBelow(state, { summary: { id: state.convId!, ownerChat: true }, ownerMessage: true });
     const shown = screenOf(state);
-    const separator = shown.findIndex((row, index) => index > 2 && /^─{20,}/.test(row));
-    expect(shown[separator - 1]!.trim()).toBe("↓ 1 new message");
+    const line = shown.findIndex(row => row.includes("new message"));
+    expect(shown[line]).toMatch(/^─+ ↓ 1 new message ─+$/);
+    expect(shown[line]).toHaveLength(80);
+    expect(before[line]).toBe("─".repeat(80));
+    expect(shown.toSpliced(line, 1)).toEqual(before.toSpliced(line, 1));
   });
 
   test("the new-chat screen's sidebar keeps the chat view's streaming dots and unread counts", () => {
@@ -1667,42 +1671,40 @@ describe("a message to him below while he reads further up", () => {
   const update = (state: RenderState, extra: { ownerMessage?: boolean; ownerTurnFailed?: boolean }) =>
     noteChatMessageBelow(state, { summary: { id: state.convId!, ownerChat: true }, ...extra });
 
-  test("one accent row counts what landed below, with no key hint, and goes at the bottom", () => {
+  test("the label counts what landed below, with no key hint, and goes at the bottom", () => {
     const state = chatState();
     state.messages.push(...day());
     update(state, { ownerMessage: true });
-    expect(chatNewBelowRow(state, 60)).toBeNull();
+    expect(chatNewBelowLabel(state)).toBeNull();
 
     state.scrollOffset = 12;
     update(state, { ownerMessage: true });
-    expect(stripAnsi(chatNewBelowRow(state, 60)!).trim()).toBe("↓ 1 new message");
+    expect(chatNewBelowLabel(state)).toBe("↓ 1 new message");
     update(state, { ownerMessage: true });
     update(state, { ownerTurnFailed: true });
     // A quiet turn's end is not a message to him.
     noteChatMessageBelow(state, { summary: { id: state.convId!, ownerChat: true } });
-    const row = chatNewBelowRow(state, 60)!;
-    expect(stripAnsi(row).trim()).toBe("↓ 2 new messages");
-    expect(stripAnsi(row)).toHaveLength(60);
+    expect(chatNewBelowLabel(state)).toBe("↓ 2 new messages");
 
     // Ctrl+O's view counts nothing and shows nothing.
     state.showAllMessages = true;
-    expect(chatNewBelowRow(state, 60)).toBeNull();
+    expect(chatNewBelowLabel(state)).toBeNull();
     state.showAllMessages = false;
 
     state.scrollOffset = 0;
-    expect(chatNewBelowRow(state, 60)).toBeNull();
+    expect(chatNewBelowLabel(state)).toBeNull();
     state.scrollOffset = 12;
-    expect(chatNewBelowRow(state, 60)).toBeNull();
+    expect(chatNewBelowLabel(state)).toBeNull();
   });
 
   test("another conversation's message, or one left behind, shows nothing here", () => {
     const state = chatState();
     state.scrollOffset = 5;
     noteChatMessageBelow(state, { summary: { id: "elsewhere", ownerChat: true }, ownerMessage: true });
-    expect(chatNewBelowRow(state, 60)).toBeNull();
+    expect(chatNewBelowLabel(state)).toBeNull();
     update(state, { ownerMessage: true });
     state.convId = "other";
-    expect(chatNewBelowRow(state, 60)).toBeNull();
+    expect(chatNewBelowLabel(state)).toBeNull();
   });
 });
 
@@ -1949,6 +1951,22 @@ describe("his replies", () => {
     expect(state.replyTarget?.quote).toMatchObject({ id: "k3f9a", author: "owner" });
     expect(bar(state)).toMatch(/^────↩ Replying: you: x+…─+$/);
     expect(bar(state, 30)).toHaveLength(30);
+  });
+
+  test("the bar makes room for the count of messages below, and wins over it on a narrow screen", () => {
+    const state = day();
+    onRow(state, "Chapters 3 and 4.");
+    press(state, "r");
+    state.chatNewBelow = { convId: state.convId!, count: 2 };
+    state.scrollOffset = 9;
+    expect(bar(state)).toMatch(/^────↩ Replying: Chat: Chapters 3 and 4\.─+ ↓ 2 new messages ─+$/);
+    expect(bar(state)).toHaveLength(100);
+    expect(bar(state, 50)).toMatch(/^────↩ Replying: Chat: .+─ ↓ 2 new messages ─+$/);
+    expect(bar(state, 50)).toHaveLength(50);
+    expect(bar(state, 30)).toMatch(/^────↩ Replying: Chat: /);
+    expect(bar(state, 30)).toHaveLength(30);
+    state.scrollOffset = 0;
+    expect(bar(state)).not.toContain("new message");
   });
 
   test("rows that aren't a chat message don't take r", () => {

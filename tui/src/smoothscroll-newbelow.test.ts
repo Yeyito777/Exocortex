@@ -6,11 +6,11 @@ import { noteChatMessageBelow } from "./chatnewbelow";
 import { TerminalScreen } from "./testhelpers/terminalscreen";
 import { captureGlide, captureRender as capture, glides } from "./testhelpers/smoothframes";
 
-// The chat's "↓ N new messages" row (chatnewbelow.ts) is drawn over the
-// history pane's last row. With st's app-driven smooth scrolling (mode 2032)
-// it must stay put while the history glides under it: never inside a moving
-// rectangle (st would slide it with the history and then snap it back, and
-// keep a copy of it in the strip a glide uncovers) and never under an image.
+// The chat's "↓ N new messages" (chatnewbelow.ts) is drawn on the line above
+// the prompt. With st's app-driven smooth scrolling (mode 2032) it must stay
+// put while the history glides above it: never inside a moving rectangle (st
+// would slide it with the history and then snap it back), and the history
+// keeps its last row.
 
 let now = 0;
 let screen: TerminalScreen;
@@ -88,8 +88,8 @@ beforeEach(() => {
 });
 afterEach(() => setScrollRegionsEnabled(null));
 
-describe("the new-message row while the history glides", () => {
-  test("scrolling up and down under it: it never moves with the history", () => {
+describe("the new-message count while the history glides", () => {
+  test("scrolling up and down: it never moves with the history, which keeps its whole pane", () => {
     const state = chatState();
     state.scrollOffset = 12;
     frames(state);
@@ -97,7 +97,7 @@ describe("the new-message row while the history glides", () => {
     landBelow(state);
     frames(state);
     const row = overlayRows();
-    expect(row).toEqual([paneBottom]);
+    expect(row).toEqual([paneBottom + 1]);
 
     for (const step of [3, 3, -3, -3, 6, -6]) {
       markScrollIntent(state);
@@ -106,12 +106,10 @@ describe("the new-message row while the history glides", () => {
       expect(overlayRows()).toEqual(row);
     }
     expect(violations).toEqual([]);
-    // The rows above it still glide.
-    expect(rects.length).toBeGreaterThan(0);
-    expect(Math.max(...rects.map(rect => rect.bottom))).toBe(row[0]! - 1);
+    expect(Math.max(...rects.map(rect => rect.bottom))).toBe(paneBottom);
   });
 
-  test("landing mid-glide: the rectangles stop short of it in the frame it appears, before that frame's region scroll", () => {
+  test("landing mid-glide: the history goes on gliding in its whole pane", () => {
     const state = chatState();
     state.scrollOffset = 12;
     frames(state);
@@ -120,18 +118,14 @@ describe("the new-message row while the history glides", () => {
     state.scrollOffset += 6;
     frames(state, 24);
     landBelow(state);
-    const out = capture(state);
-    feed(out);
-    expect(overlayRows()).toEqual([paneBottom]);
-    const rectAt = out.indexOf("\x1b]2032;r");
-    expect(rectAt).toBeGreaterThanOrEqual(0);
-    const scrollAt = out.search(/\x1b\[\d+;\d+r/);
-    if (scrollAt >= 0) expect(rectAt).toBeLessThan(scrollAt);
+    feed(capture(state));
+    expect(overlayRows()).toEqual([paneBottom + 1]);
     frames(state);
+    expect(Math.max(...rects.map(rect => rect.bottom))).toBe(paneBottom);
     expect(violations).toEqual([]);
   });
 
-  test("reaching the bottom: it goes, and the last row glides with the rest again", () => {
+  test("reaching the bottom: it goes", () => {
     const state = chatState();
     state.scrollOffset = 6;
     frames(state);

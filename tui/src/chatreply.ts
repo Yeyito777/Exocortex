@@ -6,6 +6,7 @@
  * of the prompt, or Esc in normal mode, drops it. docs/owner-chat.md.
  */
 
+import { chatNewBelowLabel } from "./chatnewbelow";
 import { waitingEntryOf } from "./chatorder";
 import { activeHistorySurface } from "./historysurface";
 import { voiceText, chatMessageId, isSentMessageEntry, type Message, type MessageQuote } from "./messages";
@@ -123,21 +124,37 @@ function agentName(state: Pick<RenderState, "convId" | "sidebar">): string {
   return state.sidebar.conversations.find(conv => conv.id === state.convId)?.title?.trim() || "agent";
 }
 
-/** The separator above the prompt; with a reply, Record's bar in it. */
+/** The separator above the prompt: with a reply, Record's bar in it; with messages below (chatnewbelow.ts), their count. */
 export function renderPromptSeparator(state: RenderState, width: number, color: string): string {
   const safeWidth = Math.max(0, width);
+  const below = chatNewBelowLabel(state);
+  // The label with a space and at least one dash on either side.
+  const belowWidth = below ? termWidth(below) + 4 : 0;
+  const reply = replyBar(state, safeWidth - belowWidth, color) ?? replyBar(state, safeWidth, color);
+  const used = reply?.width ?? 0;
+  let end = "─".repeat(safeWidth - used);
+  if (below && used + belowWidth <= safeWidth) {
+    const label = termWidth(below) + 2;
+    const at = Math.max(used + 1, Math.floor((safeWidth - label) / 2));
+    end = `${"─".repeat(at - used)} ${theme.reset}${theme.accent}${below}${theme.reset}${color} ${"─".repeat(safeWidth - at - label)}`;
+  }
+  return `${color}${reply?.text ?? ""}${end}${theme.reset}`;
+}
+
+/** The dashes before the reply bar and the bar, then the separator's `color` again; null without a reply or room for it. */
+function replyBar(state: RenderState, width: number, color: string): { text: string; width: number } | null {
   const target = currentReplyTarget(state);
-  if (!target || safeWidth === 0) return `${color}${"─".repeat(safeWidth)}${theme.reset}`;
+  if (!target) return null;
   const { quote } = target;
   const name = quote.author === "owner" ? "you" : agentName(state);
   const nameColor = quote.author === "owner" ? theme.accent : theme.text;
-  const left = Math.min(BAR_LEADING_DASHES, Math.max(0, safeWidth - 1));
-  const room = Math.max(0, safeWidth - left - (safeWidth - left > 1 ? 1 : 0));
   const head = `↩ Replying: ${name}: `;
+  const room = width - BAR_LEADING_DASHES - 1 - termWidth(head);
+  if (room < 0) return null;
   const words = sanitizeUntrustedText(quote.excerpt.replace(/\s+/g, " ").trim()) || "(earlier message)";
-  const summary = truncateToWidth(words, Math.max(0, Math.min(BAR_SUMMARY_WIDTH, room - termWidth(head))));
-  if (room <= 0 || termWidth(head) > room) return `${color}${"─".repeat(safeWidth)}${theme.reset}`;
-  const shown = `${theme.muted}↩ Replying: ${nameColor}${name}: ${theme.text}${summary}${theme.reset}`;
-  const right = Math.max(0, safeWidth - left - termWidth(head + summary));
-  return `${color}${"─".repeat(left)}${shown}${theme.reset}${color}${"─".repeat(right)}${theme.reset}`;
+  const summary = truncateToWidth(words, Math.min(BAR_SUMMARY_WIDTH, room));
+  return {
+    text: `${"─".repeat(BAR_LEADING_DASHES)}${theme.muted}↩ Replying: ${nameColor}${name}: ${theme.text}${summary}${theme.reset}${color}`,
+    width: BAR_LEADING_DASHES + termWidth(head + summary),
+  };
 }

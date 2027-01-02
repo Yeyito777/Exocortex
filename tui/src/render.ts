@@ -17,7 +17,6 @@ import type { PromptImage } from "./imagepaste";
 import type { UserMessageAutomation } from "./messages";
 import { ownerWords } from "./turncollapse";
 import { getViewStart, getViewStartFor } from "./chatscroll";
-import { chatNewBelowRow } from "./chatnewbelow";
 import { arrivalDurationMs, smoothScrollerFor, type ScrollRect } from "./smoothscroll";
 import {
   applyChatConversationScroll,
@@ -1926,13 +1925,7 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
     bottomBefore.set(state, bottom);
   } else bottomBefore.delete(state);
 
-  // Chat view, read further up: a message to him landed below. Its row stays
-  // put while the history glides under it: the moving rectangles, image clip
-  // regions and images stop at the row above it (paneBottom).
-  const newBelow = messageAreaHeight > 1 ? chatNewBelowRow(state, chatW) : null;
-  const newBelowRow = newBelow ? messageAreaStart + messageAreaHeight - 1 : null;
-  if (newBelow) appendRowWrite(ctx, newBelowRow!, chatCol, ctx.bgLine(newBelow));
-  const paneBottom = newBelowRow !== null ? newBelowRow - 1 : messageAreaStart + messageAreaHeight - 1;
+  const paneBottom = messageAreaStart + messageAreaHeight - 1;
 
   // ── Right-hand column: Tasks, Subscriptions, Scratchpad (top-right float, one right edge) ──
   state.layout.taskPanelMaxScroll = taskPanel?.maxScroll ?? 0;
@@ -2101,7 +2094,7 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   const covers = [...imageCovers, modal?.rect, queuePromptOverlay?.rect, editMessageOverlay?.rect, sidebarMenuOverlay?.rect, accountsOverlay?.rect, instructionsOverlay?.rect, resourcesOverlay?.rect].filter((rect): rect is ScreenRect => !!rect);
   const collectedImages = kittyHistory || mathImagesActive()
     ? collectHistoryImages({
-      viewportRows: newBelowRow !== null ? state.layout.historyViewportRows.slice(0, paneBottom - messageAreaStart + 1) : state.layout.historyViewportRows,
+      viewportRows: state.layout.historyViewportRows,
       lineAnchors,
       messageAreaStart,
       chatCol,
@@ -2180,11 +2173,8 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
     ? freeMessageBand(messageAreaStart, messageAreaStart + messageAreaHeight - 1, floatRows)
     : legacyScrollRegion;
 
-  const movingBand = scrollRegion && Math.min(scrollRegion.end, paneBottom) >= scrollRegion.start
-    ? { start: scrollRegion.start, end: Math.min(scrollRegion.end, paneBottom) }
-    : null;
-  const smoothRects = smooth && movingBand
-    ? smoothScrollRects(movingBand, chatCol, chatW, column ? chatCol + chatW - column.width : null, messageAreaStart + panelFlowHeight)
+  const smoothRects = smooth && scrollRegion
+    ? smoothScrollRects(scrollRegion, chatCol, chatW, column ? chatCol + chatW - column.width : null, messageAreaStart + panelFlowHeight)
     : [];
   flushFrame(frameOwner, {
     convId: state.convId,

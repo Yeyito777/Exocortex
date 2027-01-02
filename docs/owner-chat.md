@@ -425,9 +425,9 @@ Four depths, each a superset of the one before:
   read as broken). While its draft is open, nothing in the sidebar list is
   marked current; the cursor shows again in the sidebar.
 - While scrolled up in Chat, messages sent to him below the viewport
-  count in one accent row over the bottom of the history pane,
-  `↓ 1 new message` / `↓ 3 new messages`
-  (`chatnewbelow.ts`). It goes when he reaches the bottom.
+  count in accent on the line above the prompt, `── ↓ 3 new messages ──`
+  (`chatnewbelow.ts`), beside a reply's bar when there is one. It goes when he
+  reaches the bottom. Over the pane's last row it hid a line of text (Jan 2 2027).
 - Chat view, a reply taller than the pane lands at its first row when he was
   at the bottom (he never saw it stream in); one that fits follows the bottom
   (both slide in slowly enough to follow, [scroll regions](scroll-regions.md);
