@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { homedir } from "node:os";
+import { basename } from "node:path";
 import { evaluateToolCallSafety, formatSafetyBlock, getToolDenylist } from "./safety";
 import type { SafetyConfig } from "@exocortex/shared/config";
 
@@ -78,6 +80,21 @@ describe("safety denylist", () => {
       file_path: "/tmp/do-not-write/file.txt",
       content: "hello",
     }, safety).allowed).toBe(false);
+  });
+
+  test("a denied path in a command is found however the home directory is written", () => {
+    const denied: SafetyConfig = { enabled: true, bash: [`*${homedir()}/Private/list.txt*`] };
+    const allowed = (command: string) => evaluateToolCallSafety("bash", { command }, denied).allowed;
+    for (const path of [
+      `${homedir()}/Private/list.txt`, "~/Private/list.txt", "$HOME/Private/list.txt", "${HOME}/Private/list.txt",
+      '"$HOME"/Private/list.txt', `~${basename(homedir())}/Private/list.txt`, "~/Private//./list.txt", "~/Priv\\ate/'list'.txt",
+    ]) {
+      expect([path, allowed(`head -3 ${path} | cut -c1-9`)]).toEqual([path, false]);
+      expect([path, allowed(`FILE=${path}`)]).toEqual([path, false]);
+    }
+    for (const command of ["ls ~/Private", "cat ~/Other/list.txt", "cat /srv/~/Private/list.txt", "echo $HOMER/Private/list.txt", "cat a~/Private/list.txt"]) {
+      expect([command, allowed(command)]).toEqual([command, true]);
+    }
   });
 
   test("formatted block includes grouped reason", () => {

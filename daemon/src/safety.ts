@@ -10,8 +10,9 @@
  * Path-taking tools are also matched on the path they will actually touch
  * (resolved against the turn's cwd, `~` expanded, symlinks followed), and a
  * grep/glob search root is refused when a denied path lies under it. Bash is
- * matched on its command text only, which is best-effort: a shell can always
- * spell a path in a way no text pattern anticipates.
+ * matched on its command text only, with `~` and `$HOME` also written out and
+ * quotes taken away. That is best-effort: a shell can always spell a path in a
+ * way no text pattern anticipates.
  */
 
 import { realpathSync } from "node:fs";
@@ -129,9 +130,20 @@ function primaryInputStrings(toolName: string, input: Record<string, unknown>): 
   return values;
 }
 
+/** A command with the home directory written out and without quotes: `cat ~/"a b"` reads /home/x/a b. */
+function spelledOut(command: string, home = homedir()): string {
+  return command
+    .replace(/["'\\]/g, "")
+    .replace(/\$\{HOME\}|\$HOME\b/g, () => home)
+    .replace(/(^|[^\w.~/-])~(?=\/|\s|$)/g, (_, before: string) => before + home)
+    .replaceAll(`~${basename(home)}/`, () => `${home}/`)
+    .replace(/\/(?:\.?\/)+/g, "/");
+}
+
 function targetStrings(toolName: string, input: Record<string, unknown>): string[] {
   const values = [
     ...primaryInputStrings(toolName, input),
+    ...(toolName.toLowerCase() === "bash" && typeof input.command === "string" ? [spelledOut(input.command)] : []),
     ...collectStringValues(input),
     JSON.stringify(input),
   ].filter((value): value is string => typeof value === "string");
