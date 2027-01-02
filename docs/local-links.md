@@ -8,12 +8,17 @@ History supports clickable local links, including links in tables:
 - `[Report](<reports/final report.pdf>)` — angle brackets allow spaces.
 - `[Report](file:///tmp/final%20report.pdf)` — local file URLs and
   percent-encoded paths are decoded before opening.
+- `[Report](sandbox:/mnt/data/report.pdf)` — how OpenAI models link a file they
+  made; opens `/mnt/data/report.pdf` on the conversation's host.
+- `[Lemma](notes/proof.md#lemma)` and `[Line](src/main.rs:12)` — open the file,
+  without going to the section or line.
 
 Click a label, or navigate onto it in history with Ctrl+N and press Enter.
 Wrapped labels retain the full destination.
 
 Local links use matching `openers.rules` from `config/config.json`.
 Files without a matching rule and folders fall back to `xdg-open`.
+A link to a file that does not exist says so instead of opening a viewer.
 HTTP(S) links still use `openers.url`.
 Other URI schemes, remote file URLs, and control characters are rejected.
 
@@ -49,7 +54,7 @@ Shell commands can use `{path:sh}` or `{target:sh}` for quoted substitutions.
 
 Without a text rule, bare paths are recognized by configured extensions.
 With a text rule, qualified bare paths (`/absolute`, `~/home`, `./relative`,
-`../relative`, and `file:///…`) are also recognized, including inside code
+`../relative`, `file:///…`, and `sandbox:/…`) are also recognized, including inside code
 blocks and across hard-wrapped rows. Content is inspected **only when opening**,
 not while navigating history. Use Markdown links for paths with spaces or
 unqualified names: `[Build file](Makefile)`.

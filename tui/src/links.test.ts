@@ -76,6 +76,7 @@ describe("link parsing and rendering", () => {
       "NFC-Findings/", "NFC-Findings/README.md", "./notes.txt", "../notes.md",
       "/tmp/notes.md", "~/notes.md", "file:///tmp/notes%20one.md",
       "notes%20one.md", "reports/result_(final).json",
+      "sandbox:/mnt/data/SharedOrbit.pdf", "notes/reflection.md#jump-spacing", "/src/main.rs:12",
     ]) {
       const source = `[Local report](${target})`;
       expect(inlineLinkAt(source, 0)?.target).toBe(target);

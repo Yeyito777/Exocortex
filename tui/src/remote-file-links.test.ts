@@ -184,7 +184,11 @@ describe("SSH file links", () => {
     expect(s.local).toEqual([["https://example.com/report", null]]);
     s.route({ alias: null, conversationId: "local-conversation" });
     s.controller.open("reports/file.md");
-    expect(s.local[1]).toEqual(["reports/file.md", "local-conversation"]);
+    expect(s.local).toHaveLength(1);
+    expect(s.notices).toEqual([expect.stringMatching(/^File not found: .*local-conversation\/reports\/file\.md$/)]);
+    const file = `sandbox:${import.meta.path}#top`;
+    s.controller.open(file);
+    expect(s.local[1]).toEqual([file, "local-conversation"]);
     expect(s.requests).toHaveLength(0);
   });
 

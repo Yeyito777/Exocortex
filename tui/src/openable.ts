@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { conversationWorkspaceDir } from "@exocortex/shared/paths";
@@ -103,7 +104,7 @@ function readOpenersConfig(): NormalizedOpenersConfig {
   return { url, rules };
 }
 
-const LOCAL_PATH_RE = /(?:file:\/\/(?:localhost)?\/|~\/|\.{1,2}\/|\/)[^\s<>"`]+/gi;
+const LOCAL_PATH_RE = /(?:file:\/\/(?:localhost)?\/|sandbox:\/|~\/|\.{1,2}\/|\/)[^\s<>"`]+/gi;
 
 function trimTrailingTargetPunctuation(target: string): string {
   let end = target.length;
@@ -269,6 +270,14 @@ export function openCommandDetached(command: OpenCommand): Promise<boolean> {
       resolve(false);
     }
   });
+}
+
+/** The path a local link names when nothing is there: viewers fail silently or start an empty file. */
+export function missingLinkPath(target: string, conversationId: string | null): string | null {
+  const localPath = localPathFromTarget(target);
+  if (localPath === null) return null;
+  const path = resolve(conversationId ? conversationWorkspaceDir(conversationId) : process.cwd(), expandUserPath(localPath));
+  return existsSync(path) ? null : path;
 }
 
 /** History links belong to the conversation, not the terminal's launch directory. */

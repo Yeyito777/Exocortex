@@ -118,8 +118,8 @@ describe("configured text-file rules", () => {
     writeExocortexConfig({ openers: { url: null, rules: [
       { text: true, command: "custom-editor", args: ["{path}"] },
     ] } });
-    expect(findOpenableTargetMatches("Files: /remote/Makefile ./src/main.rs ~/notes/.env file:///remote/a%20b.json.").map(m => m.target))
-      .toEqual(["/remote/Makefile", "./src/main.rs", "~/notes/.env", "file:///remote/a%20b.json"]);
+    expect(findOpenableTargetMatches("Files: /remote/Makefile ./src/main.rs ~/notes/.env file:///remote/a%20b.json sandbox:/mnt/data/a.pdf.").map(m => m.target))
+      .toEqual(["/remote/Makefile", "./src/main.rs", "~/notes/.env", "file:///remote/a%20b.json", "sandbox:/mnt/data/a.pdf"]);
     expect(canOpenLinkTarget("remote/file.rs")).toBe(true);
     expect(canOpenLinkTarget("https://example.com")).toBe(false);
     expect(findOpenableTargetMatches("https://example.com/file.rs javascript:/remote/file.rs")).toEqual([]);
@@ -236,6 +236,7 @@ describe("openable target command resolution", () => {
   test("opens image and pdf paths with show", () => {
     expect(resolveOpenCommand("/tmp/reference.png")).toEqual({ command: "show", args: ["/tmp/reference.png"] });
     expect(resolveOpenCommand("/tmp/reference.pdf")).toEqual({ command: "show", args: ["/tmp/reference.pdf"] });
+    expect(resolveOpenCommand("sandbox:/mnt/data/reference.pdf")).toEqual({ command: "show", args: ["/mnt/data/reference.pdf"] });
   });
 
   test("opens links with xdg-open", () => {

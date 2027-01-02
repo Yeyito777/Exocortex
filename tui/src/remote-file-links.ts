@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import { runtimeDir } from "@exocortex/shared/paths";
 import type { Event, FileLinkResolvedEvent } from "./protocol";
 import { isWebUrl, localPathFromTarget } from "./links";
-import { openCommandDetached, openConversationTarget, openTargetDetached, resolveRemoteOpenCommand, type OpenCommand } from "./openable";
+import { missingLinkPath, openCommandDetached, openConversationTarget, openTargetDetached, resolveRemoteOpenCommand, type OpenCommand } from "./openable";
 import { validateSshAlias } from "@exocortex/shared/ssh-transport";
 import { isEditableTextFile } from "./text-file";
 
@@ -122,6 +122,11 @@ export class RemoteFileLinkController {
     const context = this.dependencies.context();
     if (!context.alias || isWebUrl(target)) {
       // Web links always open on the TUI host, even over /ssh.
+      const missing = isWebUrl(target) ? null : missingLinkPath(target, context.conversationId);
+      if (missing) {
+        this.dependencies.notify(`File not found: ${missing}`);
+        return;
+      }
       (this.dependencies.openLocal ?? openConversationTarget)(target, isWebUrl(target) ? null : context.conversationId);
       return;
     }
