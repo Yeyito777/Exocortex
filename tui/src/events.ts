@@ -93,7 +93,8 @@ function showDrawing(state: RenderState, convId: string, hash: string): void {
   const conversation = conversationById(state.sidebar, convId);
   const previous = conversation?.scratchpad;
   if (!conversation || previous === hash) return;
-  editConversation(state.sidebar, conversation, { scratchpad: hash });
+  // The sidebar shows nothing of it, so its caches stay as they are (editConversation would drop them every frame).
+  conversation.scratchpad = hash;
   if (previous && isDrawingHash(previous) && focusedConversation(state)?.scratchpad !== previous) state.scratchpads.drop(previous);
 }
 

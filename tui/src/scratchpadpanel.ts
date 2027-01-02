@@ -190,18 +190,24 @@ export function focusedScratchpadLines(state: RenderState): ScratchpadLine[] {
 }
 
 let drawnFor: string | null = null;
+let drawnIn: string | null = null;
 let drawn: Drawing | null = null;
 
-/** The focused conversation's scratchpad.ansi, when that is what it shows and its contents are here. */
+/**
+ * The focused conversation's scratchpad.ansi, when that is what it shows. Its
+ * summary can name a newer drawing than the one here while a script draws
+ * faster than they come: the last one stays until then.
+ */
 export function focusedDrawing(state: RenderState): Drawing | null {
   const hash = focusedConversation(state)?.scratchpad;
   if (!hash || !isDrawingHash(hash)) return null;
   const content = state.scratchpads.get(hash);
-  if (content === undefined) return null;
+  if (content === undefined) return drawnIn === state.convId && drawn?.width ? drawn : null;
   if (hash !== drawnFor) {
     drawn = parseDrawing(content);
     drawnFor = hash;
   }
+  drawnIn = state.convId;
   return drawn?.width ? drawn : null;
 }
 

@@ -602,11 +602,33 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       const held = sent.get(convId) ?? (known.has(entry.hash) ? entry.hash : undefined);
       if (held === entry.hash && !subscribing) return;
       sent.set(convId, entry.hash);
+      if (client.capabilities.has("drawings-shown")) {
+        client.drawingsUnshown = (client.drawingsUnshown ?? 0) + 1;
+        server.sendTo(client, { type: "scratchpad_updated", convId, content: entry.content, hash: entry.hash, ack: true });
+        return;
+      }
     } else {
       if (known.has(entry.hash)) return;
       known.add(entry.hash);
     }
     server.sendTo(client, { type: "scratchpad_updated", convId, content: entry.content, hash: entry.hash });
+  };
+  /**
+   * Drawings have no set rate: a client gets the next as soon as it showed the last. One more is on its way
+   * meanwhile, so a slow link isn't idle between them.
+   */
+  const DRAWINGS_UNDER_WAY = 2;
+  const takesDrawing = (client: ConnectedClient, convId: string) => client.subscriptions.has(convId)
+    && (client.capabilities.has("drawings-shown") ? (client.drawingsUnshown ?? 0) < DRAWINGS_UNDER_WAY : client.socket.writableLength === 0);
+  const drawingsShown = (client: ConnectedClient, convIds: readonly string[]) => {
+    client.drawingsUnshown = Math.max(0, (client.drawingsUnshown ?? 0) - convIds.length);
+    for (const convId of new Set(convIds)) {
+      // What was drawn while it could take no more.
+      void scratchpads.check(convId).then(() => {
+        const entry = scratchpads.get(convId);
+        if (entry && isDrawingHash(entry.hash) && takesDrawing(client, convId)) sendScratchpad(client, convId, entry);
+      });
+    }
   };
   /** A conversation's drawings reach clients that don't have it open, and its summary everyone, at most this often. */
   const DRAWING_SUMMARY_MS = 1_000;
@@ -624,13 +646,14 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   const scratchpads = createScratchpadIndex({
     workspacesDir: conversationWorkspacesDir,
     activeConversationIds: listStreamingConversationIds,
+    takesDrawing: convId => scratchpadClients().some(client => takesDrawing(client, convId)),
     onChange: (convId, entry, previous) => {
       const now = Date.now();
       const told = drawingsTold.get(convId);
       const redrawn = entry !== null && isDrawingHash(entry.hash) && isDrawingHash(previous);
       if (redrawn && told && (told.timer || now - told.at < DRAWING_SUMMARY_MS)) {
         for (const client of scratchpadClients()) {
-          if (client.subscriptions.has(convId)) sendScratchpad(client, convId, entry);
+          if (takesDrawing(client, convId)) sendScratchpad(client, convId, entry);
         }
         told.timer ??= setTimeout(() => {
           told.timer = null;
@@ -3257,7 +3280,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
               || capability === "history-chat-ranges"
               || capability === "history-revisions"
               || capability === "history-push"
-              || capability === "turn-catchup") client.capabilities.add(capability);
+              || capability === "turn-catchup" || capability === "drawings-shown") client.capabilities.add(capability);
         }
         if (cmd.capabilities.includes("scratchpad") && !client.app && !client.providerProxyLink
             && !client.capabilities.has("scratchpad")) {
@@ -5667,6 +5690,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
 
       case "accounts":
         accountsWatch.handle(client, cmd);
+        break;
+
+      case "drawings_shown":
+        if (client.capabilities.has("drawings-shown") && Array.isArray(cmd.convIds)) drawingsShown(client, cmd.convIds);
         break;
 
       case "resources_breakdown":

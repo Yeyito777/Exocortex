@@ -280,7 +280,7 @@ describe("scratchpad through a real daemon", () => {
     }
   });
 
-  test("drawings go at once to who has the conversation open, and its summary follows at most once a second", async () => {
+  test("drawings go at once to who has the conversation open, as fast as it shows them; its summary follows at most once a second", async () => {
     const socketPath = join(tempDir(), "daemon.sock");
     const convId = `scratchpad-ansi-e2e-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     create(convId, "openai", "gpt-5.4");
@@ -293,9 +293,13 @@ describe("scratchpad through a real daemon", () => {
     commandHandler = createHandler(server);
     await commandHandler.startScratchpads();
     await server.start();
+    let showing = true;
     const connect = async () => {
       const events: Event[] = [];
-      const client = new DaemonClient(event => { events.push(event); }, socketPath);
+      const client = new DaemonClient(event => {
+        events.push(event);
+        if (showing && event.type === "scratchpad_updated" && event.ack) client.drawingsShown([event.convId]);
+      }, socketPath);
       await client.connect();
       client.ping();
       await until(() => events.some(event => event.type === "conversations_list"));
@@ -321,6 +325,19 @@ describe("scratchpad through a real daemon", () => {
       expect(inBetween).toBeLessThan(8);
       await until(() => elsewhere.drawings().at(-1) === "frame 1" && elsewhere.summaries().at(-1) === drawingHash("frame 1"));
       expect(elsewhere.summaries().length).toBeLessThan(8);
+
+      // One that stops showing them gets no more than a few; the newest as soon as it goes on.
+      showing = false;
+      await Bun.sleep(1_050);
+      open.events.length = 0;
+      let frame = 100;
+      const writer = setInterval(() => draw(`frame ${++frame}`), 2);
+      await until(() => frame >= 160);
+      clearInterval(writer);
+      expect(open.drawings().length).toBeLessThan(8);
+      showing = true;
+      open.client.drawingsShown(open.drawings().map(() => convId));
+      await until(() => open.drawings().at(-1) === `frame ${frame}`);
     } finally {
       open.client.disconnect();
       elsewhere.client.disconnect();

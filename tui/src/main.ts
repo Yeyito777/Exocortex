@@ -529,11 +529,15 @@ const cpuMs = () => { const { user, system } = process.cpuUsage(); return (user 
  */
 const wasStopped = (wallMs: number, usedMs: number) => wallMs >= 10_000 && usedMs < wallMs / 100;
 
+/** Conversations of the scratchpad drawings that came since the last frame and want an answer. */
+const drawingsToShow: string[] = [];
+
 function performRender(): number {
   scheduleInstructionsPrefetch();
   const cpuBefore = PERFORMANCE_PROFILING_ENABLED ? cpuMs() : 0;
   const renderStartedAt = performance.now();
   const framePresented = stallSpan("render", renderFrames);
+  if (drawingsToShow.length > 0) daemon?.drawingsShown(drawingsToShow.splice(0));
   switchedDrafts.observePrompt(promptDrafts, state);
   const renderMs = performance.now() - renderStartedAt;
   // A page that landed before the history had a layout keeps paging from its first frame.
@@ -647,6 +651,8 @@ function renderDelayForEvent(event: Event): number {
     // What a key or the view asked for.
     case "display_blocks_loaded":
     case "tool_outputs_loaded":
+    // A script's drawing: the daemon sends the next once this frame is out.
+    case "scratchpad_updated":
       return 0;
     default:
       return FRAME_DELAY_MS;
@@ -874,6 +880,7 @@ const requestedVoice = new Set<string>();
 
 function onDaemonEvent(event: Event): void {
   const eventStartedAt = PERFORMANCE_PROFILING_ENABLED ? performance.now() : 0;
+  if (event.type === "scratchpad_updated" && event.ack) drawingsToShow.push(event.convId);
   let interruptedDictation = false;
   if (event.type === "ssh_status" && event.state === "connected" && event.switched) {
     voiceTranscripts.clear();

@@ -8,8 +8,8 @@
  * disk cache) paints the card together with the summary, before any open.
  *
  * The index is kept current, cheapest first:
- * - fs.watch on the workspaces of conversations a client follows (at most one
- *   read every `debounceMs`, so a file rewritten all the time keeps showing),
+ * - fs.watch on the workspaces of conversations a client follows: a drawing is
+ *   read at once, as long as a client can take it; the text a moment later,
  * - a stat every second of those, of running conversations and of ones that
  *   ran in the last half minute (agents write it during turns),
  * - a stat of every workspace's file every half minute (a background command,
@@ -30,8 +30,8 @@ export const DRAWING_FILE = "scratchpad.ansi";
 
 /** Files a sweep looks up at a time: few, so other work gets the disk and the I/O threads too. */
 const SWEEP_PARALLEL = 4;
-/** `goneMs`: a drawing found blank or missing is looked at again this much later, as a script may be rewriting it. */
-const DEFAULT_TIMING = { debounceMs: 50, pollMs: 1_000, sweepMs: 30_000, lingerMs: 30_000, goneMs: 250 };
+/** `goneMs`: how long a drawing has to stay blank or missing to count as gone, as a script may be rewriting it. */
+const DEFAULT_TIMING = { debounceMs: 100, pollMs: 1_000, sweepMs: 30_000, lingerMs: 30_000, goneMs: 250 };
 let timing = DEFAULT_TIMING;
 
 /** Shrink the index's waits in tests; call with no argument to restore them. */
@@ -91,6 +91,8 @@ export interface ScratchpadIndexDeps {
   activeConversationIds: () => Iterable<string>;
   /** The scratchpad of `convId` changed from the one hashed `previous`: `entry` null when it is gone. */
   onChange: (convId: string, entry: { content: string; hash: string } | null, previous: string | undefined) => void;
+  /** Whether a client can take a new drawing of `convId` now; when one can again, `check` looks. Always, without it. */
+  takesDrawing?: (convId: string) => boolean;
 }
 
 export function createScratchpadIndex(deps: ScratchpadIndexDeps) {
@@ -127,10 +129,12 @@ export function createScratchpadIndex(deps: ScratchpadIndexDeps) {
     const known = entries.get(convId);
     if (known ? known.signature === found.signature : empty.get(convId) === found.signature) return;
     let contents = await read(convId, found);
-    if (isDrawingHash(known?.hash) && !isDrawingHash(contents?.hash)) {
-      await Bun.sleep(timing.goneMs);
-      found = await stats(convId);
-      contents = await read(convId, found);
+    if (isDrawingHash(known?.hash)) {
+      for (const until = Date.now() + timing.goneMs; !isDrawingHash(contents?.hash) && Date.now() < until && !stopped;) {
+        await Bun.sleep(5);
+        found = await stats(convId);
+        contents = await read(convId, found);
+      }
     }
     if (stopped) return;
     const { signature } = found;
@@ -214,7 +218,11 @@ export function createScratchpadIndex(deps: ScratchpadIndexDeps) {
     try {
       const watcher = watch(join(deps.workspacesDir(), convId), { persistent: false }, (_kind, filename) => {
         // Some platforms omit the name; then any change in the workspace may be it.
-        if (filename && filename.toString() !== SCRATCHPAD_FILE && filename.toString() !== DRAWING_FILE) return;
+        if (filename?.toString() === DRAWING_FILE) {
+          if (watched.get(convId) === entry && (deps.takesDrawing?.(convId) ?? true)) void check(convId);
+          return;
+        }
+        if (filename && filename.toString() !== SCRATCHPAD_FILE) return;
         entry.debounce ??= setTimeout(() => {
           entry.debounce = null;
           if (watched.get(convId) === entry) void check(convId);

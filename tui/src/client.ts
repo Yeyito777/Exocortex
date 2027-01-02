@@ -59,6 +59,7 @@ const CLIENT_CAPABILITIES: ClientCapability[] = [
   "history-push",
   "machine-resources",
   "scratchpad",
+  "drawings-shown",
 ];
 
 export type EventHandler = (event: Event) => void;
@@ -1541,6 +1542,11 @@ export class DaemonClient {
       ...(options.convId ? { convId: options.convId } : {}),
     });
     return reqId;
+  }
+
+  /** The scratchpad drawings dealt with since the last call, by conversation: the daemon then sends newer ones. */
+  drawingsShown(convIds: string[]): void {
+    this.send({ type: "drawings_shown", convIds });
   }
 
   /** The resources breakdown; `watch` keeps it coming while the card is open. Returns the request id. */

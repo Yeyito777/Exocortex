@@ -381,7 +381,7 @@ export interface PrewarmConversationCommand {
  * and against the client's liveBase, and leaves the blocks out of a streaming
  * conversation's subscription catch-up (the loaded event has them).
  */
-export type ClientCapability = "queue-image-reuse" | "targeted-unwind" | "sidebar-reorder-delta" | "sidebar-state-patch" | "history-block-pagination" | "token-stats-on-demand" | "sidebar-digest-sync" | "update-status-push" | "sidebar-incremental" | "client-exec-alive" | "history-folded-elision" | "history-chat-ranges" | "history-revisions" | "history-push" | "turn-catchup" | "machine-resources" | "scratchpad";
+export type ClientCapability = "queue-image-reuse" | "targeted-unwind" | "sidebar-reorder-delta" | "sidebar-state-patch" | "history-block-pagination" | "token-stats-on-demand" | "sidebar-digest-sync" | "update-status-push" | "sidebar-incremental" | "client-exec-alive" | "history-folded-elision" | "history-chat-ranges" | "history-revisions" | "history-push" | "turn-catchup" | "machine-resources" | "scratchpad" | "drawings-shown";
 
 /** Answered with token_stats carrying the same reqId. Older daemons answer with an Unknown command error. */
 export interface GetTokenStatsCommand {
@@ -1542,6 +1542,16 @@ export interface ResourcesBreakdownCommand {
   watch: boolean;
 }
 
+/**
+ * From drawings-shown clients: the conversation of each scratchpad_updated
+ * with `ack` now dealt with. A few unanswered ones hold back the next, so a
+ * script's drawings come as fast as the client shows them and never pile up.
+ */
+export interface DrawingsShownCommand {
+  type: "drawings_shown";
+  convIds: string[];
+}
+
 export type ClaudeAccountState =
   /** Signed in with a Claude subscription and able to take turns. */
   | "ready"
@@ -1928,6 +1938,7 @@ export type Command =
   | AccountCommand
   | AccountsCommand
   | ResourcesBreakdownCommand
+  | DrawingsShownCommand
   | ConsumeUsageResetCommand
   | AnnounceResetCommand
   | LogoutCommand
@@ -2421,6 +2432,8 @@ export interface ScratchpadUpdatedEvent {
   content: string | null;
   /** scratchpadHash(content) or drawingHash(content); absent from older daemons. */
   hash?: string;
+  /** To drawings-shown clients: answer with `drawings_shown` once this is on screen (or won't be). */
+  ack?: true;
 }
 
 /**

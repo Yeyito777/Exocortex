@@ -30,7 +30,7 @@ around it:
 - Its widest row and its last row set its size. The chat beside it keeps at
   least 30 columns; what is wider than the rest is cut, and one taller than the
   message area scrolls with the wheel. The Tasks card is 50 columns wide.
-- Rewriting the file redraws it, up to about 20 times a second while the
+- Rewriting the file redraws it at once, as often as it changes, while the
   conversation is open. A script that writes a temporary file and renames it
   over this one never shows half a drawing.
 - At most 256 KB.
@@ -100,8 +100,8 @@ file), on a fresh TUI start and when switching conversations:
   a client follows (also `fs.watch`ed), running ones and ones that ran in the
   last 30 s, and of every workspace every 30 s. Only a changed stat reads the
   file, cut to the last whole line within 16 KB (`scratchpad.ansi`: 256 KB). A
-  watched file is read at most every 50 ms, and a drawing that is suddenly blank
-  is looked at again 250 ms later, as a script may be rewriting it.
+  drawing counts as gone once it stays blank for 250 ms, as a script may be
+  rewriting it.
 - **Summaries** carry a 12-hex-digit hash of the contents (`scratchpad`; a
   drawing's starts with `ansi:`), absent for a missing or blank file. A change re-sends the summary like any
   other summary change.
@@ -118,6 +118,10 @@ file), on a fresh TUI start and when switching conversations:
   hash names, or nothing until they are here: never another version.
 - **A drawing that replaces another** goes at once to clients that have the
   conversation open, which show it as it arrives and let go of the last one.
+  There is no set rate: a client answers each with `drawings_shown` once it is
+  on screen, and two unanswered ones hold back the next, so drawings come as
+  fast as the client and its link take them and the newest is never behind a
+  queue. While no client can take one, the file isn't read either.
   Other clients and the summary follow at most once a second. A drawing is sent
   again on every subscribe, as big ones push each other out of what a TUI holds.
 - **Drawings** are read onto a grid and drawn back from it

@@ -362,7 +362,10 @@ answer `error`.
 With the `scratchpad` capability (and `scratchpadHashes`, the contents it
 holds), the client gets the scratchpad contents it lacks: `scratchpads` in the
 bootstrap ahead of the conversation list, and `scratchpad_updated` ahead of the
-summary whose `scratchpad` hash changed, or on a subscribe. See
+summary whose `scratchpad` hash changed, or on a subscribe. With the
+`drawings-shown` capability too, drawings come with `ack: true`, and the client
+answers each with `drawings_shown` (`convIds`, one entry per drawing) once it is
+on screen; without answers it gets one a second. See
 [Scratchpad](scratchpad.md).
 
 ## Sending a prompt exactly once

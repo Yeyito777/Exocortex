@@ -151,6 +151,16 @@ describe("a drawing in the column", () => {
     expect(state.scratchpads.has(drawingHash("a"))).toBe(false);
   });
 
+  test("the last one stays while the summary names a newer one that isn't here yet, in its own conversation only", () => {
+    const state = stateWith("one");
+    const shown = () => layoutSidePanels(state, 100, 30).scratchpad?.lines.map(stripAnsi);
+    expect(shown()).toEqual(["one"]);
+    for (const row of state.sidebar.conversations) row.scratchpad = drawingHash("newer");
+    expect(shown()).toEqual(["one"]);
+    state.convId = "other";
+    expect(shown()).toBeUndefined();
+  });
+
   test("one as big as the daemon sends is kept and shown", () => {
     const row = `${"\x1b[38;2;100;100;100;48;2;200;200;200m▀".repeat(60)}\n`;
     const state = stateWith(row.repeat(Math.floor(DRAWING_MAX_BYTES / Buffer.byteLength(row))));
