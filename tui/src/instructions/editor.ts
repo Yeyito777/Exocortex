@@ -7,7 +7,7 @@
 
 import type { KeyEvent } from "../input";
 import { processKey, copyToClipboard, pasteFromClipboard } from "../vim";
-import { hasPending } from "../vim/types";
+import { hasPending, sideJumpCols } from "../vim/types";
 import { isLinewiseClipboardText } from "../vim/clipboard";
 import { clampInsert, clampNormal, lineStartOf, nextGraphemeEnd, previousGraphemeStart } from "../vim/buffer";
 import { putLines } from "../vim/operators";
@@ -277,6 +277,7 @@ function applyVimKey(key: KeyEvent, editor: InstructionsEditorState, onAsyncEdit
     key = { type: "char", char: arrowMotion };
   }
   const prevMode = vim.mode;
+  vim.sideJump = sideJumpCols(editor.viewWidth);
   const result = processKey(key, vim, "prompt", editor.buffer, editor.cursor);
   if (editor.readOnly && refusedWhenReadOnly(result)) return refuseEdit(editor);
 

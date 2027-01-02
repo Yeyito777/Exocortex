@@ -103,6 +103,8 @@ export type Action =
   | "history_dollar"
   | "history_half_up"
   | "history_half_down"
+  | "history_far_left"
+  | "history_far_right"
   | "history_gg"
   | "history_G"
   | "history_yy"

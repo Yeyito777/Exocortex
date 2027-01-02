@@ -1258,8 +1258,8 @@ export class DaemonClient {
     this.send({ type: "rename_conversation", convId, title });
   }
 
-  createFolder(name: string, parentId: string | null, items: SidebarItemRef[]): void {
-    this.send({ type: "create_folder", name, parentId, items });
+  createFolder(name: string, parentId: string | null, items: SidebarItemRef[], after?: SidebarItemRef): void {
+    this.send({ type: "create_folder", name, parentId, items, ...(after ? { after } : {}) });
   }
 
   renameFolder(folderId: string, name: string): void {

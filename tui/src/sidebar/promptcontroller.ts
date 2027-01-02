@@ -31,7 +31,12 @@ export function handleSidebarPromptKey(sidebar: SidebarState, key: KeyEvent): Si
     if (prompt.purpose === "create_folder") {
       if (!input) return { type: "handled" };
       sidebar.pendingFocusFolder = { name: input, parentId: sidebar.currentFolderId };
-      return { type: "create_folder", name: input, parentId: sidebar.currentFolderId, items: prompt.items };
+      const cursor = sidebar.selectedItem;
+      return {
+        type: "create_folder", name: input, parentId: sidebar.currentFolderId, items: prompt.items,
+        // Right below the cursor; with items it takes the first one's place.
+        ...(cursor && cursor.type !== "up" && !prompt.items.length ? { after: { type: cursor.type, id: cursor.id } } : {}),
+      };
     }
     if (prompt.purpose === "move_items") {
       const raw = input.trim();

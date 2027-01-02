@@ -15,6 +15,7 @@ import { setActiveJob, replaceCurrentStreamingBlocks, setStreamingCommittedBlock
 import { CONTEXT_COMPACTION_FINISHED_KIND, CONTEXT_COMPACTION_FINISHED_TEXT, LEGACY_CALL_STATUS_KIND, historyPrefixHash } from "./messages";
 import { isSqliteConversationStore, load as loadPersisted, loadUnwindQueueTombstones } from "./persistence";
 import { ensureConversationWorkspace } from "./workspace-service";
+import type { SidebarItemRef } from "./protocol";
 
 const legacyFileTest = isSqliteConversationStore() ? test.skip : test;
 const IDS: string[] = [];
@@ -173,6 +174,29 @@ describe("folders", () => {
     } finally {
       hidden.mockRestore();
     }
+  });
+
+  test("a new folder goes right below the row it is asked for", () => {
+    const project = createFolder("Below")!;
+    FOLDER_IDS.push(project.id);
+    const fixed = mkId("fixed"), last = mkId("last"), first = mkId("first");
+    for (const id of [fixed, last, first]) create(id, "openai", "gpt-5.4", id, undefined, false, project.id);
+    pin(fixed, true);
+    const make = (name: string, after?: SidebarItemRef) => {
+      const folder = createFolder(name, project.id, [], true, false, after)!;
+      FOLDER_IDS.push(folder.id);
+      return folder;
+    };
+    const middle = make("middle", { type: "conversation", id: first });
+    const under = make("under", { type: "folder", id: middle.id });
+    const bottom = make("bottom", { type: "conversation", id: last });
+    const top = make("top", { type: "conversation", id: fixed });
+    const elsewhere = make("elsewhere", { type: "folder", id: project.id });
+    const rows = [
+      ...[elsewhere, top, middle, under, bottom].map(folder => ({ id: folder.name, order: folder.sortOrder })),
+      ...[first, last].map(id => ({ id, order: getSummary(id)!.sortOrder })),
+    ].sort((a, b) => a.order - b.order).map(row => row.id);
+    expect(rows).toEqual(["elsewhere", "top", first, "middle", "under", last, "bottom"]);
   });
 
   test("turn notices only inspect activity for conversations in a project folder", () => {

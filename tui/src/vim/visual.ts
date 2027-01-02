@@ -8,7 +8,7 @@
 
 import type { KeyEvent } from "../input";
 import type { VimState, VimCommand, VimContext, VimResult } from "./types";
-import { resetPending, keyString } from "./types";
+import { resetPending, countJump, keyString } from "./types";
 import { lookupCommand, isPrefix } from "./keymap";
 import { resolveMotion, findCharCount, reverseFindKind, type FindKind } from "./motions";
 import { resolveTextObject, isTextObjectKey } from "./textobjects";
@@ -159,6 +159,7 @@ function executeVisualCommand(
     case "motion": {
       // Motion extends selection by moving cursor (anchor stays)
       const motionFn = resolveMotion(cmd.name);
+      if (cmd.jump) countJump(vim);
       const count = vim.count ?? 1;
       resetPending(vim);
       if (!motionFn) return { type: "noop" };

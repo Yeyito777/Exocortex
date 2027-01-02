@@ -23,7 +23,7 @@ import {
   scrollWithCursorInViewport,
 } from "./viewportscroll";
 import { copyToClipboard } from "./vim/clipboard";
-import { keyString, resetPending } from "./vim/types";
+import { keyString, resetPending, sideJumpCols } from "./vim/types";
 import { isTextObjectKey } from "./vim/textobjects";
 import { resolveHistoryTextObject } from "./historytextobjects";
 import { appendPromptQuoteBlock } from "./promptstate";
@@ -150,6 +150,29 @@ export function stripStep(surface: Pick<HistorySurface, "cursor" | "lines" | "li
   return { row: cur.row, col: target ?? cur.col };
 }
 
+/** One h or l. */
+function sideStep(surface: HistorySurface, direction: -1 | 1): HistoryCursor {
+  return stripStep(surface, direction)
+    ?? (direction < 0 ? charLeft : charRight)(surface.cursor, surface.lines, surface.wrapContinuation);
+}
+
+/** Shift+H/L's characters: an eighth of the chat's width, as Shift+J/K go an eighth of its height. */
+export function shiftHlCols(state: RenderState): number {
+  return sideJumpCols(state.layout.chatWidth || state.cols);
+}
+
+/** Shift+H / Shift+L: that many h/l presses. */
+function moveHistoryShiftHl(surface: HistorySurface, direction: -1 | 1, cols: number): void {
+  let cursor = surface.cursor;
+  for (let step = 0; step < cols; step++) {
+    const next = sideStep({ ...surface, cursor }, direction);
+    if (next.row === cursor.row && next.col === cursor.col) break;
+    cursor = next;
+  }
+  surface.setCursor(cursor);
+  resetHistoryCurswant(surface);
+}
+
 function moveHistoryLine(surface: HistorySurface, direction: -1 | 1): void {
   const desiredCol = surface.curswant ?? surface.cursor.col;
   surface.setCursor(direction < 0
@@ -207,12 +230,14 @@ export function applyHistoryAction(action: Action, state: RenderState): boolean 
   const navigationRow = messageNavigationOriginRow(action, state, surface, cur.row);
 
   switch (action) {
-    case "history_left":    surface.setCursor(stripStep(surface, -1) ?? charLeft(cur, lines, wrapCont)); resetHistoryCurswant(surface); break;
-    case "history_right":   surface.setCursor(stripStep(surface, 1) ?? charRight(cur, lines, wrapCont)); resetHistoryCurswant(surface); break;
+    case "history_left":    surface.setCursor(sideStep(surface, -1)); resetHistoryCurswant(surface); break;
+    case "history_right":   surface.setCursor(sideStep(surface, 1)); resetHistoryCurswant(surface); break;
     case "history_up":      moveHistoryLine(surface, -1); break;
     case "history_down":    moveHistoryLine(surface, 1); break;
     case "history_half_up":   moveHistoryShiftJk(surface, 1); break;
     case "history_half_down": moveHistoryShiftJk(surface, -1); break;
+    case "history_far_left":  moveHistoryShiftHl(surface, -1, shiftHlCols(state)); break;
+    case "history_far_right": moveHistoryShiftHl(surface, 1, shiftHlCols(state)); break;
     case "history_w":       surface.setCursor(wordForward(cur, lines)); resetHistoryCurswant(surface); break;
     case "history_b":       surface.setCursor(wordBackward(cur, lines)); resetHistoryCurswant(surface); break;
     case "history_e":       surface.setCursor(wordEnd(cur, lines)); resetHistoryCurswant(surface); break;

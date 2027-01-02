@@ -444,6 +444,15 @@ function nextPinnedOrderInFolder(folderId: string | null, excludeId?: string): n
   return bottomPinnedOrder(placementCandidates(folderId, true), excludeId ?? "");
 }
 
+/** Between an unpinned row and the one below it; null when it is not such a row of this folder. */
+function orderBelow(item: SidebarItemRef, folderId: string | null): number | null {
+  const entries = sidebarEntries(folderId).filter(entry => !entry.pinned);
+  const index = entries.findIndex(entry => entry.type === item.type && entry.id === item.id);
+  if (index === -1) return null;
+  const next = entries[index + 1];
+  return next ? (entries[index].sortOrder + next.sortOrder) / 2 : entries[index].sortOrder + 1;
+}
+
 function saveFolderState(): void {
   // Folder ancestry determines the instructions pinned into render snapshots.
   renderSnapshotCache.clear();
@@ -3226,6 +3235,7 @@ export function createFolder(
   items: SidebarItemRef[] = [],
   recordUndo = true,
   muted = false,
+  after?: SidebarItemRef,
 ): FolderSummary | null {
   const cleanName = name.trim();
   if (!cleanName) return null;
@@ -3250,7 +3260,8 @@ export function createFolder(
     muted,
     sortOrder: selectedOrders.length > 0
       ? Math.min(...selectedOrders)
-      : pinned ? nextPinnedOrderInFolder(safeParent) : nextUnpinnedOrderInFolder(safeParent),
+      : pinned ? nextPinnedOrderInFolder(safeParent)
+      : (after && orderBelow(after, safeParent)) ?? nextUnpinnedOrderInFolder(safeParent),
   };
   folders.set(folder.id, folder);
   saveFolderState();

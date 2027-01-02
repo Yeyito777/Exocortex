@@ -2762,7 +2762,7 @@ function sendSidebarMutation(result: KeyResult): void {
       daemon.cloneConversation(result.convId);
       break;
     case "create_folder":
-      daemon.createFolder(result.name, result.parentId, result.items);
+      daemon.createFolder(result.name, result.parentId, result.items, result.after);
       break;
     case "rename_folder":
       daemon.renameFolder(result.folderId, result.name);

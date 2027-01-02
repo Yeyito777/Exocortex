@@ -1248,6 +1248,19 @@ describe("sidebar folders", () => {
     expect(state.sidebar.visualAnchor).toBeNull();
   });
 
+  test("a folder made without a selection goes below the row under the cursor", () => {
+    const state = createInitialState();
+    state.sidebar.open = true;
+    state.panelFocus = "sidebar";
+    state.vim.mode = "normal";
+    state.sidebar.conversations = [conversation("conv-a", 1), conversation("conv-b", 2)];
+    state.sidebar.selectedItem = { type: "conversation", id: "conv-b" };
+    for (const char of "fNew") handleFocusedKey({ type: "char", char }, state);
+    expect(handleFocusedKey({ type: "enter" }, state)).toEqual({
+      type: "create_folder", name: "New", parentId: null, items: [], after: { type: "conversation", id: "conv-b" },
+    });
+  });
+
   test("creating a folder does not move the sidebar into that new folder", () => {
     const state = createInitialState();
     state.sidebar.open = true;

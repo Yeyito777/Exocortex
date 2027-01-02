@@ -21,7 +21,7 @@ export type SidebarKeyResult =
   | { type: "move_sidebar_item"; item: SidebarItemRef; direction: "up" | "down"; reqId?: string }
   | ({ type: "move_sidebar_items"; items: SidebarItemRef[]; parentId: string | null; before?: SidebarItemRef; reqId?: string } & MoveSidebarItemsOptions)
   | { type: "clone_conversation"; convId: string }
-  | { type: "create_folder"; name: string; parentId: string | null; items: SidebarItemRef[] }
+  | { type: "create_folder"; name: string; parentId: string | null; items: SidebarItemRef[]; after?: SidebarItemRef }
   | { type: "rename_folder"; folderId: string; name: string }
   | { type: "move_to_done"; moves: { items: SidebarItemRef[]; parentId: string | null; reqId?: string }[]; create: SidebarItemRef[]; notice?: string }
   | { type: "unhandled" };

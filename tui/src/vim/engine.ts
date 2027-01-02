@@ -13,7 +13,7 @@ import type { KeyEvent } from "../input";
 import type {
   VimState, VimResult, VimContext, VimMode, VimCommand, BufferEdit,
 } from "./types";
-import { resetPending, hasPending, keyString } from "./types";
+import { resetPending, countJump, hasPending, keyString } from "./types";
 import { lookupCommand, isPrefix } from "./keymap";
 import {
   resolveMotion, reverseFindKind, firstNonBlank, wordEnd, type FindKind,
@@ -214,6 +214,7 @@ function handleNormalMode(
     // f/F after operator — handled above
     const cmd = lookupCommand(vim.mode, context, ks);
     if (cmd && cmd.type === "motion") {
+      if (cmd.jump) countJump(vim);
       const result = executeOperatorMotion(vim.pendingOperator, cmd.name, vim, buffer, cursor);
       resetPending(vim);
       return result;
@@ -260,6 +261,7 @@ function executeCommand(
   buffer: string,
   cursor: number,
 ): VimResult {
+  if (cmd.type === "motion" && cmd.jump) countJump(vim);
   const count = vim.count ?? 1;
 
   switch (cmd.type) {

@@ -40,6 +40,7 @@ import {
   handleHistoryCursorAction,
   placeAtVisibleBottom,
   scrollHalfPageWithCursor, scrollFullPageWithCursor, scrollLineWithStickyCursor,
+  shiftHlCols,
 } from "./historycursor";
 import { movePromptCursorVerticalWithCurswant } from "./promptrows";
 import { handleMessageTextObject } from "./vim/message";
@@ -119,6 +120,7 @@ export function processVimKey(
     }
   }
 
+  state.vim.sideJump = shiftHlCols(state);
   const result = processKey(key, state.vim, context, state.inputBuffer, state.cursorPos);
 
   switch (result.type) {

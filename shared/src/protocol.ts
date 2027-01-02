@@ -1050,6 +1050,8 @@ export interface CreateFolderCommand {
   parentId?: string | null;
   /** Optional items to move into the new folder, preserving the given order. */
   items?: SidebarItemRef[];
+  /** Without items: the row in the same parent the folder goes right below; on top of the unpinned ones otherwise. */
+  after?: SidebarItemRef;
 }
 
 export interface RenameFolderCommand {

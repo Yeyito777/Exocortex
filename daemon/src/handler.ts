@@ -4377,7 +4377,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       case "create_folder": {
         const items = cmd.items ?? [];
         const publish = prepareSidebarPatch(items, "contents");
-        const folder = convStore.createFolder(cmd.name, cmd.parentId ?? null, items);
+        const folder = convStore.createFolder(cmd.name, cmd.parentId ?? null, items, true, false, cmd.after);
         if (folder) {
           server.sendTo(client, { type: "ack", reqId: cmd.reqId });
           publish(folder.id);

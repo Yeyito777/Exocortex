@@ -33,6 +33,8 @@ export interface VimState {
   count: number | null;
   /** Count typed before a pending operator (the 2 in "2d3w"); multiplies the motion count. */
   operatorCount: number | null;
+  /** Characters Shift+H/L move; the caller knows the width and sets it before each key. */
+  sideJump: number;
   /** Anchor position for visual mode selection. */
   visualAnchor: number;
   /** Waiting for a character after f/F/t/T. */
@@ -52,6 +54,7 @@ export function createVimState(): VimState {
     pendingKeys: "",
     count: null,
     operatorCount: null,
+    sideJump: 1,
     visualAnchor: 0,
     pendingFind: null,
     lastFind: null,
@@ -70,6 +73,16 @@ export function resetPending(vim: VimState): void {
   vim.pendingFind = null;
   vim.pendingReplace = false;
   // lastFind is intentionally NOT cleared — ; and , need it across commands
+}
+
+/** Shift+H/L are h/l, an eighth of the width at a time. */
+export function sideJumpCols(width: number): number {
+  return Math.max(1, Math.floor(width / 8));
+}
+
+/** Makes the count that of a Shift+H/L. */
+export function countJump(vim: VimState): void {
+  vim.count = (vim.count ?? 1) * vim.sideJump;
 }
 
 /** Whether a command is half-typed (operator, prefix, count, find or replace). */
@@ -130,7 +143,7 @@ export interface BufferEdit {
 // ── Keymap command types ───────────────────────────────────────────
 
 export type VimCommand =
-  | { type: "motion"; name: string }
+  | { type: "motion"; name: string; jump?: boolean }
   | { type: "operator"; name: string }
   | { type: "mode_change"; mode: VimMode; cursor?: "before" | "after" | "bol" | "eol" }
   | { type: "action"; action: Action }
