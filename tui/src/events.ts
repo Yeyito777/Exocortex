@@ -8,7 +8,7 @@
 
 import { editConversation } from "./sidebar/version";
 import type { QueuedMessage, RenderState } from "./state";
-import { clearElidedBlockRequests, clearToolOutputRequests, clearPendingAI, clearStreamingTailMessages, pushSystemMessage, releaseLocalStop } from "./state";
+import { clearElidedBlockRequests, clearToolOutputRequests, clearPendingAI, clearStreamingTailMessages, focusedConversation, pushSystemMessage, releaseLocalStop } from "./state";
 import { handleInstructionsEvent } from "./instructions/controller";
 import { buildTokenStatsViewMessage } from "./commands/tokens";
 import { theme } from "./theme";
@@ -76,7 +76,8 @@ import { formatChronoResult } from "./chronoschedule";
 import { turnRequestDirectSendId, turnRequestStartedAt } from "./request-ids";
 import { applyMachineResources, machineResourcesBootstrapped } from "./machine-resources";
 import { handleResourcesBreakdownEvent, isResourcesBreakdownError } from "./resourcespanel";
-import { scratchpadHash } from "@exocortex/shared/scratchpad";
+import { conversationById } from "./sidebar/state";
+import { isDrawingHash, scratchpadHash } from "@exocortex/shared/scratchpad";
 import { releaseLadderOnError } from "./modelladder";
 
 export type { DaemonActions } from "./events/types";
@@ -85,6 +86,15 @@ export function browserOpenCommand(url: string, platform: NodeJS.Platform = proc
   if (platform === "darwin") return ["open", url];
   if (platform === "win32") return ["cmd", "/c", "start", "", url];
   return ["xdg-open", url];
+}
+
+/** A drawing shows as it comes, ahead of the summary naming it (up to a second later); the one it replaces is let go. */
+function showDrawing(state: RenderState, convId: string, hash: string): void {
+  const conversation = conversationById(state.sidebar, convId);
+  const previous = conversation?.scratchpad;
+  if (!conversation || previous === hash) return;
+  editConversation(state.sidebar, conversation, { scratchpad: hash });
+  if (previous && isDrawingHash(previous) && focusedConversation(state)?.scratchpad !== previous) state.scratchpads.drop(previous);
 }
 
 /** Whether `reqId` belongs to the turn-starting command that created the current pendingAI. */
@@ -343,7 +353,11 @@ export function handleEvent(
 
     case "scratchpad_updated":
       // Summaries say which contents a conversation shows; these are only held.
-      if (event.content !== null) state.scratchpads.put(event.hash ?? scratchpadHash(event.content), event.content);
+      if (event.content !== null) {
+        const hash = event.hash ?? scratchpadHash(event.content);
+        state.scratchpads.put(hash, event.content);
+        if (isDrawingHash(hash)) showDrawing(state, event.convId, hash);
+      }
       break;
 
     case "scratchpads":

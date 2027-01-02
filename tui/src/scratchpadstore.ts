@@ -13,7 +13,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import { SCRATCHPAD_MAX_BYTES } from "@exocortex/shared/scratchpad";
+import { DRAWING_MAX_BYTES, isDrawingHash } from "@exocortex/shared/scratchpad";
 
 export interface ScratchpadStoreLimits {
   maxEntries: number;
@@ -23,12 +23,15 @@ export interface ScratchpadStoreLimits {
 export const DEFAULT_SCRATCHPAD_STORE_LIMITS: ScratchpadStoreLimits = { maxEntries: 512, maxBytes: 2 * 1024 * 1024 };
 const FORMAT = 1;
 const WRITE_DELAY_MS = 1_000;
+/** A script may draw many times a second for hours: drawings alone are written this seldom. */
+const DRAWING_WRITE_DELAY_MS = 60_000;
 
 export class ScratchpadStore {
   /** Contents by hash, least recently used first. */
   private contents = new Map<string, string>();
   private bytes = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private writeAt = 0;
   private dirty = false;
 
   /** `path` null: memory only. */
@@ -67,11 +70,19 @@ export class ScratchpadStore {
       this.get(hash);
       return false;
     }
-    if (Buffer.byteLength(content) > SCRATCHPAD_MAX_BYTES * 2) return false;
+    if (Buffer.byteLength(content) > DRAWING_MAX_BYTES * 2) return false;
     this.set(hash, content);
     this.evict();
-    this.schedule();
+    this.schedule(isDrawingHash(hash) ? Math.max(DRAWING_WRITE_DELAY_MS, this.writeDelayMs) : this.writeDelayMs);
     return true;
+  }
+
+  /** Let go of contents nothing shows any more, ahead of their turn. */
+  drop(hash: string): void {
+    const content = this.contents.get(hash);
+    if (content === undefined) return;
+    this.contents.delete(hash);
+    this.bytes -= Buffer.byteLength(content);
   }
 
   /** Hashes held, most recently used first (the daemon is told of these). */
@@ -114,10 +125,13 @@ export class ScratchpadStore {
     return JSON.stringify({ format: FORMAT, entries: [...this.contents] });
   }
 
-  private schedule(): void {
+  private schedule(delayMs: number): void {
     if (!this.path) return;
     this.dirty = true;
-    if (this.timer) return;
+    const at = Date.now() + delayMs;
+    if (this.timer && this.writeAt <= at) return;
+    if (this.timer) clearTimeout(this.timer);
+    this.writeAt = at;
     this.timer = setTimeout(() => {
       this.timer = null;
       if (!this.dirty || !this.path) return;
@@ -129,7 +143,7 @@ export class ScratchpadStore {
         .then(() => writeFile(tmp, json))
         .then(() => rename(tmp, path))
         .catch(() => { /* the next change or exit writes again */ });
-    }, this.writeDelayMs);
+    }, delayMs);
     this.timer.unref?.();
   }
 }

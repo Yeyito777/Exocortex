@@ -81,6 +81,8 @@ export interface ConnectedClient {
   app?: AppClientInfo;
   /** With scratchpad: hashes of the scratchpad contents this client holds (it said so, or was sent them). */
   scratchpadHashes?: Set<string>;
+  /** With scratchpad: the drawing last sent to this client for each conversation, by hash. */
+  scratchpadDrawings?: Map<string, string>;
   /** Large queue payloads last written to this socket, by stable queue id. */
   queueImages?: Map<string, string[]>;
 }

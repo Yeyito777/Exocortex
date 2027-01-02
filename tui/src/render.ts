@@ -61,7 +61,7 @@ import {
   isTaskPanelExpanded,
   taskPanelHoverTarget,
 } from "./activitypanel";
-import { focusedScratchpadLines, isScratchpadExpanded, layoutSidePanels } from "./scratchpadpanel";
+import { hasFocusedScratchpad, isScratchpadExpanded, layoutSidePanels } from "./scratchpadpanel";
 import type { SideCard } from "./sidecards";
 import { trimAnsiLeadingSpaces, wrapAnsiLine } from "./ansiwrap";
 import { renderBtwPanel } from "./btw/panel";
@@ -1694,7 +1694,7 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   if (state.subscriptionsExpansion && (!isSubscriptionsExpanded(state) || !hasFocusedConversationIntegrations(state))) {
     state.subscriptionsExpansion = null;
   }
-  if (state.scratchpadExpansion && (!isScratchpadExpanded(state) || focusedScratchpadLines(state).length === 0)) {
+  if (state.scratchpadExpansion && (!isScratchpadExpanded(state) || !hasFocusedScratchpad(state))) {
     state.scratchpadExpansion = null;
   }
   const taskLayout = layoutSidePanels(state, chatW, messageAreaHeight);
@@ -1934,6 +1934,7 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   state.layout.subscriptionsToggleable = subscriptions?.toggleable ?? false;
   state.layout.scratchpadMaxScroll = scratchpad?.maxScroll ?? 0;
   state.layout.scratchpadToggleable = scratchpad?.toggleable ?? false;
+  state.layout.scratchpadDrawn = scratchpad?.drawn ?? false;
   if (state.taskPanelExpansion && taskPanel) state.taskPanelExpansion.scroll = taskPanel.scroll;
   if (state.subscriptionsExpansion && subscriptions) state.subscriptionsExpansion.scroll = subscriptions.scroll;
   if (state.scratchpadExpansion && scratchpad) state.scratchpadExpansion.scroll = scratchpad.scroll;

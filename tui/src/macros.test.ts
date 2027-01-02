@@ -60,7 +60,7 @@ describe("macro expansion", () => {
 
   test("/scratchpad clear and update expand to their own prompts", () => {
     expect(getMacroArgs()["/scratchpad"]?.map(arg => arg.name)).toEqual(["clear", "update"]);
-    expect(expandMacros("/scratchpad clear")).toBe("Clear your scratchpad: empty scratchpad.md.");
+    expect(expandMacros("/scratchpad clear")).toBe("Clear your scratchpad: delete scratchpad.ansi and scratchpad.md.");
     expect(expandMacros("/scratchpad update")).toBe("Update your scratchpad: tick off what's done, add what's new and drop what no longer matters.");
   });
 

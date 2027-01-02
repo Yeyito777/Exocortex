@@ -2406,18 +2406,20 @@ export interface ResourcesBreakdownEvent {
 }
 
 /**
- * A conversation's scratchpad.md (in its workspace) changed, for scratchpad
+ * A conversation's scratchpad (in its workspace) changed, for scratchpad
  * clients: sent before the conversation_updated whose summary carries the new
  * hash, to clients not known to hold these contents yet, and when a client
- * subscribes to a conversation whose contents it lacks. `content` is null when
- * the file is missing or blank (older daemons); it is cut to the last whole
- * line within SCRATCHPAD_MAX_BYTES. See docs/scratchpad.md.
+ * subscribes to a conversation whose contents it lacks. A drawing
+ * (isDrawingHash) that replaces another is shown as it comes: its summary may
+ * follow up to a second later. `content` is null when the file is missing or
+ * blank (older daemons); it is cut to the last whole line within
+ * SCRATCHPAD_MAX_BYTES or DRAWING_MAX_BYTES. See docs/scratchpad.md.
  */
 export interface ScratchpadUpdatedEvent {
   type: "scratchpad_updated";
   convId: string;
   content: string | null;
-  /** scratchpadHash(content); absent from older daemons. */
+  /** scratchpadHash(content) or drawingHash(content); absent from older daemons. */
   hash?: string;
 }
 

@@ -99,11 +99,11 @@ export function taskPanelLinkAt(state: RenderState, col: number, row: number): s
   return state.layout.taskPanelLinks.find(link => link.row === row && col >= link.left && col <= link.right)?.convId ?? null;
 }
 
-/** The card whose header row (the Shift+click fold target) is at (col, row), as last drawn; null under a modal overlay. */
+/** The card whose header row (the Shift+click fold target) is at (col, row), as last drawn; null on a drawing (it has none) and under a modal overlay. */
 export function cardHeaderAt(state: RenderState, col: number, row: number): SideCard | null {
   if (sideCardsBlocked(state)) return null;
-  const { taskPanelRect, subscriptionsRect, scratchpadRect } = state.layout;
-  const cards: Array<[SideCard, typeof taskPanelRect]> = [["tasks", taskPanelRect], ["subscriptions", subscriptionsRect], ["scratchpad", scratchpadRect]];
+  const { taskPanelRect, subscriptionsRect, scratchpadRect, scratchpadDrawn } = state.layout;
+  const cards: Array<[SideCard, typeof taskPanelRect]> = [["tasks", taskPanelRect], ["subscriptions", subscriptionsRect], ["scratchpad", scratchpadDrawn ? null : scratchpadRect]];
   return cards.find(([, rect]) => rect && rect.top === row && col >= rect.left && col <= rect.right)?.[0] ?? null;
 }
 

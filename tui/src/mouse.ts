@@ -70,12 +70,12 @@ function isInsideScratchpad(col: number, row: number, state: RenderState): boole
   return isInsideRect(col, row, state.layout.scratchpadRect);
 }
 
-/** The card of the right-hand column at (col, row), and whether that cell is on its header row. */
+/** The card of the right-hand column at (col, row), and whether that cell is on its header row (anywhere on a drawing, which has none). */
 function sideCardAt(col: number, row: number, state: RenderState): { card: SideCard; header: boolean } | null {
   const { taskPanelRect, subscriptionsRect, scratchpadRect } = state.layout;
   const hits: Array<[SideCard, typeof taskPanelRect]> = [["tasks", taskPanelRect], ["subscriptions", subscriptionsRect], ["scratchpad", scratchpadRect]];
   for (const [card, rect] of hits) {
-    if (rect && isInsideRect(col, row, rect)) return { card, header: row === rect.top };
+    if (rect && isInsideRect(col, row, rect)) return { card, header: row === rect.top || (card === "scratchpad" && state.layout.scratchpadDrawn) };
   }
   return null;
 }
@@ -447,7 +447,7 @@ export function handleMouseEvent(ev: MouseEvent, state: RenderState): KeyResult 
       scrollSubscriptions(state, -delta);
       return { type: "handled" };
     }
-    if (isInsideScratchpad(col, row, state) && isScratchpadExpanded(state) && layout.scratchpadMaxScroll > 0) {
+    if (isInsideScratchpad(col, row, state) && (isScratchpadExpanded(state) || layout.scratchpadDrawn) && layout.scratchpadMaxScroll > 0) {
       scrollScratchpad(state, -delta);
       return { type: "handled" };
     }

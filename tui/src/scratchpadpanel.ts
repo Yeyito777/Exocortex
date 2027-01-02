@@ -1,16 +1,20 @@
 /**
- * The Scratchpad card: the focused conversation's scratchpad.md
- * (docs/scratchpad.md), as its summary names it (by hash, like Tasks ride on
- * the summary) from the contents held (scratchpadstore.ts), drawn
- * read-only at the bottom of the right-hand column, below the Tasks and
+ * The Scratchpad card: the focused conversation's scratchpad.ansi or
+ * scratchpad.md (docs/scratchpad.md), as its summary names it (by hash, like
+ * Tasks ride on the summary) from the contents held (scratchpadstore.ts),
+ * drawn read-only at the bottom of the right-hand column, below the Tasks and
  * Subscriptions cards (or at its top without them).
  *
- * A small markdown subset: `#` headings, `- [ ]` and `- [x]` to-dos, `-`
+ * A scratchpad.ansi is shown as drawn (scratchpaddrawing.ts), at its own size
+ * and with nothing around it, cut to the space there is; the wheel scrolls one
+ * taller than that, and Shift+click anywhere on it folds it.
+ *
+ * A scratchpad.md is a small markdown subset: `#` headings, `- [ ]` and `- [x]` to-dos, `-`
  * bullets and plain notes, with `**text**` in the warning colour and
  * `~~text~~` struck through. Blank lines
  * are dropped. The header counts open to-dos (none shown without checkboxes).
  *
- * It behaves like the Tasks card: collapsed, one truncated row per line,
+ * That one behaves like the Tasks card: collapsed, one truncated row per line,
  * capped in height with a last row counting the lines left out; a click
  * expands it to every line, wrapped, as wide as the Tasks card would grow,
  * scrolling when it outgrows the pane. At most one card of the column is
@@ -35,6 +39,8 @@ import {
   type PanelPalette,
   type TaskPanelRender,
 } from "./activitypanel";
+import { isDrawingHash } from "@exocortex/shared/scratchpad";
+import { drawingRow, parseDrawing, type Drawing } from "./scratchpaddrawing";
 import { collapseOtherExpansions, isCardFolded } from "./sidecards";
 import { focusedConversation, type RenderState } from "./state";
 import { sliceByWidth, termWidth } from "./textwidth";
@@ -72,6 +78,8 @@ export interface ScratchpadRender {
   maxScroll: number;
   /** A click changes the card: it is expanded, or collapsed with a line or part of one left out. */
   toggleable: boolean;
+  /** A scratchpad.ansi, unfolded: every cell is the drawing's own. */
+  drawn?: boolean;
 }
 
 /**
@@ -172,13 +180,33 @@ let parsed: ScratchpadLine[] = [];
  */
 export function focusedScratchpadLines(state: RenderState): ScratchpadLine[] {
   const hash = focusedConversation(state)?.scratchpad;
-  const content = hash ? state.scratchpads.get(hash) : undefined;
+  const content = hash && !isDrawingHash(hash) ? state.scratchpads.get(hash) : undefined;
   if (!content) return [];
   if (content !== parsedFor) {
     parsed = parseScratchpad(content);
     parsedFor = content;
   }
   return parsed;
+}
+
+let drawnFor: string | null = null;
+let drawn: Drawing | null = null;
+
+/** The focused conversation's scratchpad.ansi, when that is what it shows and its contents are here. */
+export function focusedDrawing(state: RenderState): Drawing | null {
+  const hash = focusedConversation(state)?.scratchpad;
+  if (!hash || !isDrawingHash(hash)) return null;
+  const content = state.scratchpads.get(hash);
+  if (content === undefined) return null;
+  if (hash !== drawnFor) {
+    drawn = parseDrawing(content);
+    drawnFor = hash;
+  }
+  return drawn?.width ? drawn : null;
+}
+
+export function hasFocusedScratchpad(state: RenderState): boolean {
+  return focusedDrawing(state) !== null || focusedScratchpadLines(state).length > 0;
 }
 
 export function isScratchpadExpanded(state: RenderState): boolean {
@@ -193,8 +221,10 @@ export function toggleScratchpadExpansion(state: RenderState): void {
   if (state.scratchpadExpansion) collapseOtherExpansions(state, "scratchpad");
 }
 
-/** Scroll the expanded card by `delta` rows within what the last frame could show; true when it moved. */
+/** Scroll the expanded card, or a drawing, by `delta` rows within what the last frame could show; true when it moved. */
 export function scrollScratchpad(state: RenderState, delta: number): boolean {
+  // A drawing has nothing to expand: this only holds its scroll.
+  if (state.convId && !isScratchpadExpanded(state) && focusedDrawing(state)) state.scratchpadExpansion = { convId: state.convId, scroll: 0 };
   const expansion = state.scratchpadExpansion;
   if (!expansion || !isScratchpadExpanded(state)) return false;
   return scrollExpansion(expansion, state.layout.scratchpadMaxScroll, delta);
@@ -313,10 +343,10 @@ function lineRows(palette: PanelPalette, line: ScratchpadLine, innerWidth: numbe
  */
 const scratchpadPanelCache = new WeakMap<RenderState, { key: unknown[]; panel: ScratchpadRender | null }>();
 
-/** The Scratchpad card, built again only when its lines, expansion, size or colours changed: scroll frames reuse it. */
+/** The Scratchpad card, built again only when its contents, expansion, size or colours changed: scroll frames reuse it. */
 export function renderScratchpadPanel(state: RenderState, chatWidth: number, maxHeight: number): ScratchpadRender | null {
   const key: unknown[] = [
-    focusedScratchpadLines(state), chatWidth, maxHeight, isScratchpadExpanded(state), state.scratchpadExpansion?.scroll,
+    focusedDrawing(state) ?? focusedScratchpadLines(state), chatWidth, maxHeight, isScratchpadExpanded(state), state.scratchpadExpansion?.scroll,
     isCardFolded(state, "scratchpad"), state.externalToolStyles, state.toolRegistry, theme.name,
   ];
   const cached = scratchpadPanelCache.get(state);
@@ -326,12 +356,24 @@ export function renderScratchpadPanel(state: RenderState, chatWidth: number, max
   return panel;
 }
 
+function buildDrawing(state: RenderState, drawing: Drawing, chatWidth: number, maxHeight: number): ScratchpadRender | null {
+  const width = Math.min(drawing.width, chatWidth);
+  const height = Math.min(drawing.height, maxHeight);
+  if (width < 1 || height < 1) return null;
+  const maxScroll = drawing.height - height;
+  const scroll = Math.max(0, Math.min(maxScroll, state.scratchpadExpansion?.scroll ?? 0));
+  const lines = Array.from({ length: height }, (_, row) => drawingRow(drawing, scroll + row, width));
+  return { width, lines, scroll, maxScroll, toggleable: false, drawn: true };
+}
+
 function buildScratchpadPanel(state: RenderState, chatWidth: number, maxHeight: number): ScratchpadRender | null {
+  const drawing = focusedDrawing(state);
+  if (drawing && !isCardFolded(state, "scratchpad")) return buildDrawing(state, drawing, chatWidth, maxHeight);
   const lines = focusedScratchpadLines(state);
   const folded = isCardFolded(state, "scratchpad");
   const expanded = isScratchpadExpanded(state) && !folded;
   const panelHeight = folded ? 1 : expanded ? maxHeight : Math.min(maxHeight, MAX_SCRATCHPAD_PANEL_HEIGHT);
-  if (lines.length === 0 || chatWidth < MIN_PANEL_WIDTH || panelHeight < (folded ? 1 : 3)) return null;
+  if ((lines.length === 0 && !drawing) || chatWidth < MIN_PANEL_WIDTH || panelHeight < (folded ? 1 : 3)) return null;
 
   const collapsedWidth = Math.min(MAX_PANEL_WIDTH, chatWidth);
   if (folded) {
@@ -402,7 +444,7 @@ function smallestCardHeight(lines: number, folded: boolean): number {
 export function layoutSidePanels(state: RenderState, chatWidth: number, maxHeight: number, now = Date.now()): SidePanelsLayout {
   const availablePanelWidth = chatWidth - MIN_TASK_PANEL_HISTORY_WIDTH - TASK_PANEL_HISTORY_GAP;
   const subscriptionsReserve = smallestCardHeight(focusedConversationIntegrations(state).length, isCardFolded(state, "subscriptions"));
-  const scratchpadReserve = smallestCardHeight(focusedScratchpadLines(state).length, isCardFolded(state, "scratchpad"));
+  const scratchpadReserve = smallestCardHeight(focusedDrawing(state)?.height ?? focusedScratchpadLines(state).length, isCardFolded(state, "scratchpad"));
   const heightFor = (left: number, reserve: number, folded: boolean) =>
     reserve > 0 && left - reserve >= (folded ? 1 : 3) ? left - reserve : left;
 

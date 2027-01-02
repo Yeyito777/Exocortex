@@ -1,15 +1,43 @@
 # Scratchpad
 
-Each conversation can keep a `scratchpad.md` in its workspace (its working
-directory, `config/data/workspaces/<conversation-id>/`, see
-[Conversation workspaces](conversation-workspaces.md)). Agents edit it with
-their normal file tools; the TUI shows it read-only as a Scratchpad card in the
-right-hand column, below the Tasks and Subscriptions cards (or at the column's
-top without them). A missing or blank file shows no card. The `/scratchpad` macro
-asks the agent to set one up; `/scratchpad update` and `/scratchpad clear` ask it to
-bring it up to date or empty it.
+Each conversation has a part of the screen for its agent: the Scratchpad, in the
+TUI's right-hand column below the Tasks and Subscriptions cards (or at the
+column's top without them). It shows one of two files in the conversation's
+workspace (its working directory,
+`config/data/workspaces/<conversation-id>/`, see
+[Conversation workspaces](conversation-workspaces.md)), which agents and their
+scripts write like any other:
 
-## Writing it
+- **`scratchpad.ansi`** is shown as drawn: the agent decides everything.
+- **`scratchpad.md`** is a plain list in Exocortex's own card, shown when there
+  is no `scratchpad.ansi`.
+
+With both missing or blank nothing shows. The `/scratchpad` macro asks the agent
+to set one up; `/scratchpad update` and `/scratchpad clear` ask it to bring it up
+to date or empty it.
+
+## scratchpad.ansi
+
+What a terminal would show for the file, cell for cell, with nothing added
+around it:
+
+- Any characters, and any color and text style (SGR escapes: 16, 256 and 24-bit
+  colors, text and background). Cells and colors left alone have the app's text
+  color and background.
+- Every space and blank row counts. Lines never wrap.
+- Cursor moves and erases work. Titles, links, images and terminal modes are
+  ignored.
+- Its widest row and its last row set its size. The chat beside it keeps at
+  least 30 columns; what is wider than the rest is cut, and one taller than the
+  message area scrolls with the wheel. The Tasks card is 50 columns wide.
+- Rewriting the file redraws it, up to about 20 times a second while the
+  conversation is open. A script that writes a temporary file and renames it
+  over this one never shows half a drawing.
+- At most 256 KB.
+
+Shift+click anywhere on it folds it to a header row, and again unfolds it.
+
+## scratchpad.md
 
 It is a to-do list for the user, not a status board. Plain words, one line per
 item, at most about eight open items. Leave out IDs, file paths, exact
@@ -24,7 +52,7 @@ day.
 - [ ] OK bigger E orders (40 shares), ~+$10–15/day
 ```
 
-## Format
+### Format
 
 A small markdown subset, one item per line:
 
@@ -50,7 +78,7 @@ no count when the file has no checkboxes.
 Claude main renews Nov 8.
 ```
 
-## In the TUI
+### In the TUI
 
 Collapsed, the card shows one row per line, truncated, up to the same height
 cap as Tasks, and a last row `▸ N more` counting the lines left out. A click
@@ -68,12 +96,14 @@ the Tasks card, before any open, locally and over `/ssh` (the remote daemon's
 file), on a fresh TUI start and when switching conversations:
 
 - **The daemon** (`daemon/src/scratchpad.ts`) indexes every conversation's
-  file: all of them at start, then a stat every second of the conversations
+  files: all of them at start, then a stat every second of the conversations
   a client follows (also `fs.watch`ed), running ones and ones that ran in the
   last 30 s, and of every workspace every 30 s. Only a changed stat reads the
-  file, cut to the last whole line within 16 KB.
-- **Summaries** carry a 12-hex-digit hash of the contents (`scratchpad`),
-  absent for a missing or blank file. A change re-sends the summary like any
+  file, cut to the last whole line within 16 KB (`scratchpad.ansi`: 256 KB). A
+  watched file is read at most every 50 ms, and a drawing that is suddenly blank
+  is looked at again 250 ms later, as a script may be rewriting it.
+- **Summaries** carry a 12-hex-digit hash of the contents (`scratchpad`; a
+  drawing's starts with `ansi:`), absent for a missing or blank file. A change re-sends the summary like any
   other summary change.
 - **Contents** travel apart, keyed by hash, only to clients that lack them:
   `scratchpads` in the bootstrap, ahead of the conversation list (the shown
@@ -86,6 +116,12 @@ file), on a fresh TUI start and when switching conversations:
   used out), so a fresh start paints from it with its first summaries (over
   `/ssh`, the cached sidebar list). The card shows the contents the summary's
   hash names, or nothing until they are here: never another version.
+- **A drawing that replaces another** goes at once to clients that have the
+  conversation open, which show it as it arrives and let go of the last one.
+  Other clients and the summary follow at most once a second. A drawing is sent
+  again on every subscribe, as big ones push each other out of what a TUI holds.
+- **Drawings** are read onto a grid and drawn back from it
+  (`tui/src/scratchpaddrawing.ts`), so none can reach outside its own cells.
 
 Measured on whale's daemon (Nov 7): 3884 conversations, a 1.97 MB sidebar
 list; the 5 scratchpads add 140 bytes to it (28 per conversation that has

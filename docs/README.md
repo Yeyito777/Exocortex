@@ -28,8 +28,9 @@ selects another daemon without moving client-side UI operations to that host.
 - [Owner chat](owner-chat.md): top-level conversations as a chat; the agent
   reaches you with `send_user_message`, on your phone when you're away
 - [Goals](goals.md)
-- [Scratchpad](scratchpad.md): `scratchpad.md` in a conversation's workspace,
-  shown below the Tasks panel
+- [Scratchpad](scratchpad.md): `scratchpad.ansi` (shown as drawn) or
+  `scratchpad.md` (a plain list) in a conversation's workspace, shown below the
+  Tasks panel
 - [Delegation models](delegation-models.md)
 - [Local links](local-links.md)
 - [Inline images](inline-images.md)

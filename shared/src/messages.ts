@@ -1296,8 +1296,9 @@ export interface ConversationSummary {
   /** Durable external notification subscriptions targeting this conversation. */
   integrations?: ExternalIntegrationSummary[];
   /**
-   * Hash (scratchpadHash) of the conversation's scratchpad.md; absent when it
-   * is missing or blank. Its contents come in scratchpads/scratchpad_updated.
+   * Hash of the conversation's scratchpad.ansi (drawingHash) or scratchpad.md
+   * (scratchpadHash); absent when both are missing or blank. Its contents come
+   * in scratchpads/scratchpad_updated.
    */
   scratchpad?: string;
   /**

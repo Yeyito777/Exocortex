@@ -187,7 +187,7 @@ function macroDefinitions(environment: MacroEnvironment | null = localMacroEnvir
   {
     name: "/scratchpad", desc: "Set up your scratchpad", expansion: "Set up your scratchpad for this conversation: what I need to do or keep track of, and keep it updated as things change.",
     args: [
-      { name: "clear", desc: "Empty the scratchpad", expansion: "Clear your scratchpad: empty scratchpad.md." },
+      { name: "clear", desc: "Empty the scratchpad", expansion: "Clear your scratchpad: delete scratchpad.ansi and scratchpad.md." },
       { name: "update", desc: "Bring the scratchpad up to date", expansion: "Update your scratchpad: tick off what's done, add what's new and drop what no longer matters." },
     ],
   },

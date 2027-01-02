@@ -141,6 +141,7 @@ import { relaysDir } from "./providers/anthropic/relay-client";
 import { shellRunnerOwners } from "./tools/shell-runner";
 import { currentCodexServer } from "./providers/openai/codex/server";
 import { isAppCommand, StartupGate } from "./startup-gate";
+import { isDrawingHash } from "@exocortex/shared/scratchpad";
 import { createScratchpadIndex, setActiveScratchpadIndex } from "./scratchpad";
 import { conversationWorkspacesDir } from "@exocortex/shared/paths";
 import { DISPLAY_BLOCKS_RESPONSE_BYTES, HISTORY_PAGE_BYTE_BUDGET, INITIAL_HISTORY_TURNS, MAX_DISPLAY_BLOCK_RANGES, MAX_HISTORY_REQUEST_TURNS, buildHistoryUpdatedEvents, isValidHistoryViewport, isValidInitialBackfill, compactHistoryImages, pageDisplayHistory, type HistoryViewport, type HistoryWindowOptions } from "./history-pagination";
@@ -585,31 +586,63 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     codexConversation: threadId => currentCodexServer()?.threadConversations.get(threadId),
   });
   /**
-   * The Scratchpad panel (scratchpad.ts): every conversation's scratchpad.md,
-   * its hash in the summaries, its contents sent to scratchpad clients that
-   * lack them (the bootstrap, a change, a subscribe).
+   * The Scratchpad panel (scratchpad.ts): every conversation's scratchpad, its
+   * hash in the summaries, its contents sent to scratchpad clients that lack
+   * them (the bootstrap, a change, a subscribe).
    */
   const scratchpadClients = (): ConnectedClient[] => typeof server.clientList === "function"
     ? server.clientList().filter(client => client.capabilities?.has("scratchpad"))
     : [];
-  const sendScratchpad = (client: ConnectedClient, convId: string, entry: { content: string; hash: string }) => {
+  const sendScratchpad = (client: ConnectedClient, convId: string, entry: { content: string; hash: string }, subscribing = false) => {
     const known = client.scratchpadHashes ??= new Set();
-    if (known.has(entry.hash)) return;
-    known.add(entry.hash);
+    if (isDrawingHash(entry.hash)) {
+      // A client keeps a conversation's newest drawing only (a script may draw many a second), and big ones
+      // push each other out of what it holds: only the last one sent counts as held, and opening sends it again.
+      const sent = client.scratchpadDrawings ??= new Map();
+      const held = sent.get(convId) ?? (known.has(entry.hash) ? entry.hash : undefined);
+      if (held === entry.hash && !subscribing) return;
+      sent.set(convId, entry.hash);
+    } else {
+      if (known.has(entry.hash)) return;
+      known.add(entry.hash);
+    }
     server.sendTo(client, { type: "scratchpad_updated", convId, content: entry.content, hash: entry.hash });
+  };
+  /** A conversation's drawings reach clients that don't have it open, and its summary everyone, at most this often. */
+  const DRAWING_SUMMARY_MS = 1_000;
+  const drawingsTold = new Map<string, { at: number; timer: ReturnType<typeof setTimeout> | null }>();
+  /** The contents first, so the summary's new hash never names contents a client lacks. */
+  const tellScratchpad = (convId: string, entry: { content: string; hash: string } | null) => {
+    if (entry) {
+      const hidden = isHiddenConversation(convId);
+      for (const client of scratchpadClients()) {
+        if (!hidden || client.subscriptions.has(convId)) sendScratchpad(client, convId, entry);
+      }
+    }
+    broadcastConversationUpdated(server, convId);
   };
   const scratchpads = createScratchpadIndex({
     workspacesDir: conversationWorkspacesDir,
     activeConversationIds: listStreamingConversationIds,
-    onChange: (convId, entry) => {
-      // The contents first, so the summary's new hash never names contents a client lacks.
-      if (entry) {
-        const hidden = isHiddenConversation(convId);
+    onChange: (convId, entry, previous) => {
+      const now = Date.now();
+      const told = drawingsTold.get(convId);
+      const redrawn = entry !== null && isDrawingHash(entry.hash) && isDrawingHash(previous);
+      if (redrawn && told && (told.timer || now - told.at < DRAWING_SUMMARY_MS)) {
         for (const client of scratchpadClients()) {
-          if (!hidden || client.subscriptions.has(convId)) sendScratchpad(client, convId, entry);
+          if (client.subscriptions.has(convId)) sendScratchpad(client, convId, entry);
         }
+        told.timer ??= setTimeout(() => {
+          told.timer = null;
+          told.at = Date.now();
+          tellScratchpad(convId, scratchpads.get(convId));
+        }, DRAWING_SUMMARY_MS - (now - told.at));
+        return;
       }
-      broadcastConversationUpdated(server, convId);
+      if (told?.timer) clearTimeout(told.timer);
+      if (redrawn) drawingsTold.set(convId, { at: now, timer: null });
+      else drawingsTold.delete(convId);
+      tellScratchpad(convId, entry);
     },
   });
   setActiveScratchpadIndex(scratchpads);
@@ -647,7 +680,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         // What is known now; onChange tells of anything newer.
         void scratchpads.check(convId);
         const entry = scratchpads.get(convId);
-        if (entry) sendScratchpad(client, convId, entry);
+        if (entry) sendScratchpad(client, convId, entry, true);
       })
     : () => {};
 
@@ -5850,6 +5883,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       machineResources.dispose();
       resourcesBreakdown.dispose();
       stopScratchpadSubscriptions();
+      for (const { timer } of drawingsTold.values()) if (timer) clearTimeout(timer);
+      drawingsTold.clear();
       scratchpads.stop();
       setActiveScratchpadIndex(null);
       unsubscribeConnectivity();

@@ -172,6 +172,8 @@ export interface LayoutCache {
   scratchpadMaxScroll: number;
   /** A click on the Scratchpad card toggles its expansion: false while the collapsed card already shows everything. */
   scratchpadToggleable: boolean;
+  /** The Scratchpad card is a drawing (scratchpaddrawing.ts): it has no header, all of it is the fold target. */
+  scratchpadDrawn: boolean;
   /** Screen rectangle of the status line's usage block; a click there opens the Accounts screen. */
   usageBlockRect: { top: number; bottom: number; left: number; right: number } | null;
   /** Screen rectangle of the status line's resources block; a click there opens or closes the resources breakdown. */
@@ -1029,7 +1031,7 @@ export function createInitialState(): RenderState {
     sidebar: createSidebarState(loadSidebarFolderViewPreference()),
     sidebarOpenChosen: false,
     vim: createVimState(),
-    layout: { totalLines: 0, messageAreaHeight: 0, historyWidth: 0, chatWidth: 0, taskPanelRect: null, taskPanelMaxScroll: 0, taskPanelToggleable: false, taskPanelLinks: [], subscriptionsRect: null, subscriptionsMaxScroll: 0, subscriptionsToggleable: false, scratchpadRect: null, scratchpadMaxScroll: 0, scratchpadToggleable: false, usageBlockRect: null, resourcesBlockRect: null, historyViewportRows: [], chatCol: 1, sepAbove: 0, firstInputRow: 0, sepBelow: 0 },
+    layout: { totalLines: 0, messageAreaHeight: 0, historyWidth: 0, chatWidth: 0, taskPanelRect: null, taskPanelMaxScroll: 0, taskPanelToggleable: false, taskPanelLinks: [], subscriptionsRect: null, subscriptionsMaxScroll: 0, subscriptionsToggleable: false, scratchpadRect: null, scratchpadMaxScroll: 0, scratchpadToggleable: false, scratchpadDrawn: false, usageBlockRect: null, resourcesBlockRect: null, historyViewportRows: [], chatCol: 1, sepAbove: 0, firstInputRow: 0, sepBelow: 0 },
     deferredHistoryRender: null,
     pendingSend: { active: false, text: "" },
     unconfirmedSends: [],
